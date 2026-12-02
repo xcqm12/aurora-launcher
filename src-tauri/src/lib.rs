@@ -5,6 +5,7 @@ mod content;
 mod launch;
 mod loaders;
 mod lyrics;
+mod moddb;
 mod music;
 mod multiplayer;
 mod packs;
@@ -176,6 +177,8 @@ struct JavaRuntime {
 #[derive(Debug, Serialize)]
 struct SearchResult {
     source: String,
+    #[serde(default)]
+    precise: bool,
     id: String,
     name: String,
     description: String,
@@ -1070,6 +1073,40 @@ async fn mcim_cf_translation_names(
     names
 }
 
+fn modrinth_hit_to_search_result(hit: &serde_json::Value, precise: bool) -> SearchResult {
+    SearchResult {
+        source: "Modrinth".into(),
+        precise,
+        id: hit
+            .get("project_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .into(),
+        name: hit
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .into(),
+        description: hit
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .into(),
+        icon_url: hit
+            .get("icon_url")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        downloads: hit
+            .get("downloads")
+            .and_then(|v| v.as_u64())
+            .unwrap_or_default(),
+        url: format!(
+            "https://modrinth.com/project/{}",
+            hit.get("slug").and_then(|v| v.as_str()).unwrap_or_default()
+        ),
+    }
+}
+
 #[tauri::command]
 async fn search_modrinth(
     app: tauri::AppHandle,
@@ -1108,42 +1145,43 @@ async fn search_modrinth(
     }
     let response =
         response.ok_or_else(|| format!("Modrinth 搜索失败：{last_error}"))?;
-    Ok(response
-        .get("hits")
-        .and_then(|v| v.as_array())
-        .into_iter()
-        .flatten()
-        .map(|x| SearchResult {
-            source: "Modrinth".into(),
-            id: x
-                .get("project_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .into(),
-            name: x
-                .get("title")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .into(),
-            description: x
-                .get("description")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .into(),
-            icon_url: x
-                .get("icon_url")
-                .and_then(|v| v.as_str())
-                .map(str::to_string),
-            downloads: x
-                .get("downloads")
-                .and_then(|v| v.as_u64())
-                .unwrap_or_default(),
-            url: format!(
-                "https://modrinth.com/project/{}",
-                x.get("slug").and_then(|v| v.as_str()).unwrap_or_default()
-            ),
-        })
-        .collect())
+    let mut results: Vec<SearchResult> = Vec::new();
+    // 中文精准匹配：自建中文名库反查 Modrinth（见 moddb.rs），命中置顶。
+    // 失败静默——精准匹配是增强，不阻塞常规搜索。
+    if contains_cjk(&query) {
+        if let Some(db) = moddb::moddb_entries(&app).await {
+            let names = moddb::collect_english_names(&moddb::moddb_lookup(&db, &query));
+            let facets = [
+                project_type
+                    .as_deref()
+                    .map(|kind| format!("[[\"project_type:{kind}\"]]")),
+                game_version
+                    .as_deref()
+                    .map(|version| format!("[[\"versions:{version}\"]]")),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(",");
+            let facets = (!facets.is_empty()).then_some(facets);
+            for hit in moddb::precise_modrinth_hits(&client, &names, facets).await {
+                let type_ok = project_type
+                    .as_deref()
+                    .map(|kind| hit.get("project_type").and_then(|v| v.as_str()) == Some(kind))
+                    .unwrap_or(true);
+                if type_ok {
+                    results.push(modrinth_hit_to_search_result(&hit, true));
+                }
+            }
+        }
+    }
+    for x in response.get("hits").and_then(|v| v.as_array()).into_iter().flatten() {
+        let result = modrinth_hit_to_search_result(x, false);
+        if !results.iter().any(|r| r.id == result.id) {
+            results.push(result);
+        }
+    }
+    Ok(results)
 }
 
 #[tauri::command]
@@ -1214,6 +1252,7 @@ async fn search_curseforge(
         .flatten()
         .map(|x| SearchResult {
             source: "CurseForge".into(),
+            precise: false,
             id: x
                 .get("id")
                 .and_then(|v| v.as_u64())
@@ -2100,6 +2139,8 @@ struct DiscoverItem {
     loaders: Vec<String>,
     url: String,
     kind: String,
+    #[serde(default)]
+    precise: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -2193,7 +2234,94 @@ fn cf_sort_field(sort: &str) -> u32 {
     }
 }
 
+fn modrinth_hit_to_discover_item(
+    hit: &serde_json::Value,
+    project_type: &str,
+    kind: &str,
+    precise: bool,
+) -> DiscoverItem {
+    let categories: Vec<String> = hit
+    .get("categories")
+    .and_then(|value| value.as_array())
+    .into_iter()
+    .flatten()
+    .filter_map(|value| value.as_str().map(str::to_string))
+    .collect();
+    let loaders = categories
+    .iter()
+    .filter(|value| {
+    matches!(
+    value.as_str(),
+    "fabric"
+    | "forge"
+    | "neoforge"
+    | "quilt"
+    | "liteloader"
+    | "iris"
+    | "optifine"
+    | "rift"
+    )
+    })
+    .cloned()
+    .collect();
+    let slug = hit
+    .get("slug")
+    .and_then(|value| value.as_str())
+    .unwrap_or_default()
+    .to_string();
+    DiscoverItem {
+    source: "Modrinth".into(),
+    precise,
+    id: hit
+    .get("project_id")
+    .and_then(|value| value.as_str())
+    .unwrap_or_default()
+    .into(),
+    url: format!("https://modrinth.com/{project_type}/{slug}"),
+    slug,
+    name: hit
+    .get("title")
+    .and_then(|value| value.as_str())
+    .unwrap_or_default()
+    .into(),
+    description: hit
+    .get("description")
+    .and_then(|value| value.as_str())
+    .unwrap_or_default()
+    .into(),
+    icon_url: hit
+    .get("icon_url")
+    .and_then(|value| value.as_str())
+    .map(str::to_string),
+    downloads: hit
+    .get("downloads")
+    .and_then(|value| value.as_u64())
+    .unwrap_or_default(),
+    follows: hit
+    .get("follows")
+    .and_then(|value| value.as_u64())
+    .unwrap_or_default(),
+    updated: hit
+    .get("date_modified")
+    .and_then(|value| value.as_str())
+    .unwrap_or_default()
+    .into(),
+    categories,
+    game_versions: hit
+    .get("versions")
+    .and_then(|value| value.as_array())
+    .into_iter()
+    .flatten()
+    .filter_map(|value| value.as_str().map(str::to_string))
+    .collect(),
+    loaders,
+    kind: kind.into(),
+    }
+
+}
+
 async fn modrinth_discover(
+    app: &tauri::AppHandle,
     client: &reqwest::Client,
     kind: &str,
     query: &str,
@@ -2258,90 +2386,32 @@ async fn modrinth_discover(
         .get("total_hits")
         .and_then(|value| value.as_u64())
         .unwrap_or_default();
-    let items = response
+    let mut items: Vec<DiscoverItem> = response
         .get("hits")
         .and_then(|value| value.as_array())
         .into_iter()
         .flatten()
-        .map(|hit| {
-            let categories: Vec<String> = hit
-                .get("categories")
-                .and_then(|value| value.as_array())
-                .into_iter()
-                .flatten()
-                .filter_map(|value| value.as_str().map(str::to_string))
-                .collect();
-            let loaders = categories
-                .iter()
-                .filter(|value| {
-                    matches!(
-                        value.as_str(),
-                        "fabric"
-                            | "forge"
-                            | "neoforge"
-                            | "quilt"
-                            | "liteloader"
-                            | "iris"
-                            | "optifine"
-                            | "rift"
-                    )
-                })
-                .cloned()
-                .collect();
-            let slug = hit
-                .get("slug")
-                .and_then(|value| value.as_str())
-                .unwrap_or_default()
-                .to_string();
-            DiscoverItem {
-                source: "Modrinth".into(),
-                id: hit
-                    .get("project_id")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or_default()
-                    .into(),
-                url: format!("https://modrinth.com/{project_type}/{slug}"),
-                slug,
-                name: hit
-                    .get("title")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or_default()
-                    .into(),
-                description: hit
-                    .get("description")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or_default()
-                    .into(),
-                icon_url: hit
-                    .get("icon_url")
-                    .and_then(|value| value.as_str())
-                    .map(str::to_string),
-                downloads: hit
-                    .get("downloads")
-                    .and_then(|value| value.as_u64())
-                    .unwrap_or_default(),
-                follows: hit
-                    .get("follows")
-                    .and_then(|value| value.as_u64())
-                    .unwrap_or_default(),
-                updated: hit
-                    .get("date_modified")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or_default()
-                    .into(),
-                categories,
-                game_versions: hit
-                    .get("versions")
-                    .and_then(|value| value.as_array())
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|value| value.as_str().map(str::to_string))
-                    .collect(),
-                loaders,
-                kind: kind.into(),
-            }
-        })
+        .map(|hit| modrinth_hit_to_discover_item(hit, project_type, kind, false))
         .collect();
+    // 中文精准匹配：自建中文名库反查 Modrinth（见 moddb.rs），命中置顶。
+    // 失败静默——精准匹配是增强，不阻塞常规浏览。
+    if contains_cjk(query) {
+        if let Some(db) = moddb::moddb_entries(app).await {
+            let names = moddb::collect_english_names(&moddb::moddb_lookup(&db, query));
+            let facets = facets.join(",");
+            let facets = (!facets.is_empty()).then_some(facets);
+            let precise_hits = moddb::precise_modrinth_hits(client, &names, facets).await;
+            for hit in precise_hits {
+                if hit.get("project_type").and_then(|v| v.as_str()) != Some(project_type) {
+                    continue;
+                }
+                let item = modrinth_hit_to_discover_item(&hit, project_type, kind, true);
+                if !items.iter().any(|existing| existing.id == item.id) {
+                    items.push(item);
+                }
+            }
+        }
+    }
     Ok((items, total))
 }
 
@@ -2478,6 +2548,7 @@ async fn curseforge_discover(
                 .to_string();
             DiscoverItem {
                 source: "CurseForge".into(),
+                precise: false,
                 id: item
                     .get("id")
                     .and_then(|value| value.as_u64())
@@ -2578,6 +2649,7 @@ async fn discover_resources(
             notes.push("Modrinth 没有世界分类，世界请从 CurseForge 或本地导入。".into());
         } else {
             match modrinth_discover(
+                &app,
                 &client,
                 &kind,
                 &query,
@@ -2628,10 +2700,21 @@ async fn discover_resources(
             }
         }
     }
+    // 精准命中（moddb 中文名反查）永远排在最前，其余按原排序。
     if sort == "downloads" || sort == "relevance" {
-        items.sort_by(|left, right| right.downloads.cmp(&left.downloads));
+        items.sort_by(|left, right| {
+            right
+                .precise
+                .cmp(&left.precise)
+                .then_with(|| right.downloads.cmp(&left.downloads))
+        });
     } else {
-        items.sort_by(|left, right| right.updated.cmp(&left.updated));
+        items.sort_by(|left, right| {
+            right
+                .precise
+                .cmp(&left.precise)
+                .then_with(|| right.updated.cmp(&left.updated))
+        });
     }
     Ok(DiscoverPage {
         items,

@@ -1,4 +1,9 @@
-# Aurora Launcher v0.7.1.9
+# Aurora Launcher v0.7.2
+
+- **模组中文名精准匹配**：中文搜索「旅人」「旅行标题」等关键词，现在能直接命中 Traveler's Titles 这类以中文名收录的模组，精准结果置顶并带「精准」徽章。原理：MCIM 搜索只索引翻译后的简介文本，中文名命中不可靠；现自建「MC百科中文名 ↔ 平台项目」映射库（约 4700 条主流模组，构建管线 `scripts/build-mcmod-db.py`，发布于分发站），启动器自动下载缓存（14 天刷新），按「完全相等 > 前缀 > 包含 > 相似度」打分，再用英文名反查 Modrinth 官方接口。映射库下载失败只影响精准匹配，常规搜索不受影响。
+- 数据地址：`mcdles.us.ci/download/moddb.json.gz`（主）与 `mc.qlm.bbroot.com`（备用，待网关注册生效）；数据为事实性名称映射，版权归 MC百科，已在致谢中标注。
+
+# Aurora Launcher v0.7.1.9（历史）
 
 - **修复：中文搜索 CurseForge 来源仍会混入无关热门模组**——v0.7.1.8 的相关性校验只覆盖了 MCIM 镜像候选；实测发现官方 CurseForge 接口对中文关键词同样返回无关全量列表（`searchFilter=背包` 返回 JEI / GeckoLib / Mouse Tweaks 等，`totalCount=10000+`）。现把相关性校验扩展到**所有** CurseForge 候选（镜像 / 官方 / 自定义代理）：结果里没有任何条目命中查询词即整批拒收——「全部」来源下 Modrinth 的中文结果照常展示，仅 CurseForge 来源的中文搜索会得到明确提示（建议改用 Modrinth 来源或英文关键词），不再展示垃圾列表。
 - 实测截图过程中发现并修复；中文搜索推荐用法不变：发现页直接输中文，Modrinth（MCIM 翻译索引）命中率最高。

@@ -17,6 +17,7 @@ export type Instance = {
 export type LoaderInfo = { id: string; name: string; kind: string; support: string };
 export type SearchResult = {
   source: string;
+  precise?: boolean;
   id: string;
   name: string;
   description: string;
@@ -72,7 +73,8 @@ export type DiscoverItem = {
   loaders: string[];
   url: string;
   kind: string;
-};
+  precise?: boolean;
+};;
 
 export type UpdateAsset = {
   name: string;

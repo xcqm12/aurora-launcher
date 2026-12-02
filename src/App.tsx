@@ -1070,6 +1070,7 @@ function ResourceRow({
       <div className="resource-main">
         <div className="resource-title">
           <h3>{item.name}</h3>
+          {item.precise && <span className="pill mini precise-badge">精准</span>}
           <span className={`source-badge ${item.source.toLowerCase()}`}>{item.source}</span>
         </div>
         <p>{item.description || "暂无简介"}</p>

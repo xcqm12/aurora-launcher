@@ -60,6 +60,9 @@ import {
   ContentKind,
   ContentSummary,
   CurseForgeFile,
+  UpdateAsset,
+  UpdateCheck,
+  UpdateProgress,
   DiscoverItem,
   Instance,
   LoaderCatalog,
@@ -3451,6 +3454,55 @@ function SettingsPage({
   const [busy, setBusy] = useState<string | null>(null);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState("");
+  const [updateCheck, setUpdateCheck] = useState<UpdateCheck | null>(null);
+  const [updateBusy, setUpdateBusy] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
+  const [updateResult, setUpdateResult] = useState("");
+  const [updateDone, setUpdateDone] = useState("");
+
+  const runUpdateCheck = async () => {
+    setUpdateBusy(true);
+    setUpdateResult("");
+    setUpdateDone("");
+    try {
+      const result = await api.checkForUpdate();
+      setUpdateCheck(result);
+      setUpdateResult(
+        result.update_available
+          ? `发现新版本 v${result.latest}（当前 v${result.current}）`
+          : `已是最新版本 v${result.current}`,
+      );
+    } catch (error) {
+      setUpdateResult(String(error));
+    } finally {
+      setUpdateBusy(false);
+    }
+  };
+
+  const downloadUpdateAsset = async (asset: UpdateAsset) => {
+    setUpdateBusy(true);
+    setUpdateProgress({ filename: asset.name, downloaded: 0, total: asset.size });
+    setUpdateDone("");
+    try {
+      const result = await api.downloadUpdate(asset);
+      setUpdateDone(`已下载并校验通过（SHA256 一致）：${result.path}`);
+      await api.openUpdateFolder();
+    } catch (error) {
+      setUpdateResult(String(error));
+    } finally {
+      setUpdateBusy(false);
+      setUpdateProgress(null);
+    }
+  };
+
+  useEffect(() => {
+    const unlisten = listen<UpdateProgress>("update-progress", (event) => {
+      setUpdateProgress(event.payload);
+    });
+    return () => {
+      void unlisten.then((fn) => fn());
+    };
+  }, []);
 
   const loadAccounts = async () => {
     try {
@@ -4427,6 +4479,74 @@ function SettingsPage({
           <span>地区限制</span>
           <strong>{info?.region_locked ? "当前发行版已限制下载" : "无限制"}</strong>
         </div>
+        <div className="settings-actions" style={{ justifyContent: "flex-start" }}>
+          <button
+            className="ghost-button"
+            onClick={() => void runUpdateCheck()}
+            disabled={updateBusy}
+          >
+            {updateBusy ? <LoaderCircle className="spin" size={15} /> : <RefreshCw size={15} />} 检查更新
+          </button>
+          {updateCheck?.update_available &&
+            updateCheck.assets.map((asset) => (
+              <button
+                key={asset.name}
+                className="ghost-button"
+                onClick={() => void downloadUpdateAsset(asset)}
+                disabled={updateBusy}
+              >
+                <Download size={15} /> 下载{asset.name.includes("portable") ? "便携版" : "安装版"} ·{" "}
+                {formatBytes(asset.size)}
+              </button>
+            ))}
+          {updateCheck?.update_available && (
+            <>
+              <button className="ghost-button" onClick={() => void api.openUpdateFolder()}>
+                <FolderOpen size={15} /> 打开更新目录
+              </button>
+              {updateCheck.release_url && (
+                <button
+                  className="ghost-button"
+                  onClick={() => void api.openExternal(updateCheck.release_url)}
+                >
+                  <ExternalLink size={15} /> Release 页
+                </button>
+              )}
+            </>
+          )}
+        </div>
+        {updateResult && <p className="security-note">{updateResult}</p>}
+        {updateProgress && (
+          <div className="download-progress">
+            <div className="progress-track">
+              <div
+                className="progress-fill"
+                style={{
+                  width: `${
+                    updateProgress.total > 0
+                      ? Math.min(100, Math.round((updateProgress.downloaded / updateProgress.total) * 100))
+                      : 0
+                  }%`,
+                }}
+              />
+            </div>
+            <span>
+              更新下载
+              {updateProgress.total > 0
+                ? ` · ${Math.round((updateProgress.downloaded / updateProgress.total) * 100)}% · ${formatBytes(updateProgress.downloaded)} / ${formatBytes(updateProgress.total)}`
+                : ""}
+            </span>
+          </div>
+        )}
+        {updateDone && <p className="security-note">{updateDone}</p>}
+        {updateCheck?.update_available && updateCheck.notes && (
+          <details>
+            <summary>该版本更新内容</summary>
+            <pre className="security-note" style={{ whiteSpace: "pre-wrap" }}>
+              {updateCheck.notes}
+            </pre>
+          </details>
+        )}
       </section>
     </div>
   );

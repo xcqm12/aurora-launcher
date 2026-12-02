@@ -50,6 +50,9 @@ jobs:
         env:
           AURORA_MS_CLIENT_ID: ${{ secrets.AURORA_MS_CLIENT_ID }}
           AURORA_GITHUB_TOKEN: ${{ secrets.AURORA_GITHUB_TOKEN }}
+          # 编译期注入 tag 全量版本（四段小版本期间 package.json 停在大版本），
+          # 启动器在线更新的版本比较用。
+          AURORA_BUILD_VERSION: ${{ github.ref_name }}
 
       - name: Collect artifacts
         shell: pwsh

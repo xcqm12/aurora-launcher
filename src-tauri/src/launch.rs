@@ -1,4 +1,4 @@
-use crate::{hide_console, safe_filename, write_atomic};
+use crate::{hide_console, launcher_user_agent, safe_filename, write_atomic};
 use futures::stream::{self, StreamExt};
 use serde::Deserialize;
 use serde_json::Value;
@@ -1267,13 +1267,13 @@ pub async fn prepare(
     report(&format!("读取版本 {}", ctx.version_id));
     let bootstrap_client = if ctx.proxy.trim().is_empty() {
         reqwest::Client::builder()
-            .user_agent("AuroraLauncher/0.3")
+            .user_agent(&launcher_user_agent())
             .timeout(std::time::Duration::from_secs(20))
             .build()
             .map_err(|e| e.to_string())?
     } else {
         reqwest::Client::builder()
-            .user_agent("AuroraLauncher/0.3")
+            .user_agent(&launcher_user_agent())
             .timeout(std::time::Duration::from_secs(20))
             .proxy(reqwest::Proxy::all(&ctx.proxy).map_err(|e| e.to_string())?)
             .build()
@@ -1306,13 +1306,13 @@ pub async fn prepare(
 
     let client = if ctx.proxy.trim().is_empty() {
         reqwest::Client::builder()
-            .user_agent("AuroraLauncher/0.3")
+            .user_agent(&launcher_user_agent())
             .timeout(std::time::Duration::from_secs(120))
             .build()
             .map_err(|e| e.to_string())?
     } else {
         reqwest::Client::builder()
-            .user_agent("AuroraLauncher/0.3")
+            .user_agent(&launcher_user_agent())
             .timeout(std::time::Duration::from_secs(120))
             .proxy(reqwest::Proxy::all(ctx.proxy.trim()).map_err(|e| e.to_string())?)
             .build()

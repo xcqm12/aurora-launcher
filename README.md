@@ -2,6 +2,12 @@
 
 Windows 优先的 Minecraft 启动器，Rust + Tauri 2 + React 19：真正的游戏启动与加载器自动安装、微软正版/LittleSkin/离线登录、整合包导入导出、实例内容管理、镜像加速、EasyTier 联机。历史版本更新记录见 [RELEASE_NOTES.md](RELEASE_NOTES.md)。
 
+## 0.7.1.8 更新内容
+
+- **修复中文搜索**：MCIM CurseForge 镜像服务端忽略 `searchFilter`、返回无关全量列表，现做响应相关性校验自动回落，CurseForge 中文结果再补 MCIM 官方中文名（中文名（英文名））。
+- **新增在线更新**：设置 → 关于 → 检查更新，从 GitHub Release 比对四段全量版本，一键下载本变体安装包并做 SHA256 校验；不会自动运行安装器。
+- User-Agent 统一 `AuroraLauncher/<版本号>` 并完成 MCIM 接入登记。
+
 ## 0.7.1.5 更新内容
 
 - **修复：网易云移动端分享链接抓不到歌单**：`music.163.com/#/my/m/music/playlist?id=…` 的 id 藏在片段里、不随 HTTP 请求发出，改为先解析原链接再决定是否跟随重定向（实测 69 首歌单抓取成功）。
@@ -256,7 +262,7 @@ CI 会构建 standard 与 cn-restricted、可选签名、生成 SHA256SUMS 并�
 ## 发布
 
 - 仓库：<https://github.com/xcqm12/aurora-launcher>
-- 最新 Release：<https://github.com/xcqm12/aurora-launcher/releases/tag/v0.7.1.3>
+- 最新 Release：<https://github.com/xcqm12/aurora-launcher/releases/tag/v0.7.1.8>
 - 分发下载页：<http://mcdles.us.ci/>
 
 ## 微软登录（对齐 PCL2 / HMCL / lmaml 教程）

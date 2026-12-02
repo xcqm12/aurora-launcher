@@ -1,0 +1,339 @@
+//! 启动器在线更新：从 GitHub Release 检查新版本、下载到数据目录 `updates/`
+//! 并校验 SHA256。下载完成后不自动运行安装器/替换自身（运行中的 exe 被
+//! 锁定，且静默执行安装包越过用户授权）——完成后打开所在文件夹，由用户
+//! 手动执行。
+
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::path::PathBuf;
+use tauri::Emitter;
+
+use crate::{data_dir, download_bytes_retry, github_api_request, http_client};
+
+const LATEST_RELEASE_API: &str =
+    "https://api.github.com/repos/xcqm12/aurora-launcher/releases/latest";
+
+#[derive(Debug, Serialize, Clone)]
+pub(crate) struct UpdateAsset {
+    name: String,
+    url: String,
+    size: u64,
+    sha256: Option<String>,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub(crate) struct UpdateCheck {
+    current: String,
+    latest: String,
+    update_available: bool,
+    release_url: String,
+    notes: String,
+    assets: Vec<UpdateAsset>,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub(crate) struct UpdateDownload {
+    path: String,
+    sha256: String,
+    size: u64,
+}
+
+#[derive(Debug, Serialize, Clone)]
+struct UpdateProgress {
+    filename: String,
+    downloaded: u64,
+    total: u64,
+}
+
+/// 实际构建版本：CI 打 tag 时注入 AURORA_BUILD_VERSION（四段小版本期间
+/// CARGO_PKG_VERSION 停在大版本号不变，更新比较必须用 tag 全量版本）。
+/// 未注入（本地开发构建）时回落 CARGO_PKG_VERSION。
+pub(crate) fn build_version() -> String {
+    option_env!("AURORA_BUILD_VERSION")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.trim_start_matches('v').to_string())
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
+}
+
+/// `x.y.z` → 数字段列表（`v` 前缀与非数字段容错，按 0 计）。
+fn parse_version(text: &str) -> Vec<u64> {
+    text.trim()
+        .trim_start_matches('v')
+        .split('.')
+        .map(|part| part.trim().parse::<u64>().unwrap_or(0))
+        .collect()
+}
+
+/// 逐段比较版本号（长度不足补 0）：`0.7.1.9 > 0.7.1.8`、`0.7.2 > 0.7.1.9`、
+/// 相等返回 false。
+fn version_newer(candidate: &str, current: &str) -> bool {
+    let candidate = parse_version(candidate);
+    let current = parse_version(current);
+    for index in 0..candidate.len().max(current.len()) {
+        let left = candidate.get(index).copied().unwrap_or(0);
+        let right = current.get(index).copied().unwrap_or(0);
+        if left != right {
+            return left > right;
+        }
+    }
+    false
+}
+
+/// SHA256SUMS.txt（`<sha256>  <文件名>`，sha256sum 标准格式）里找资产的
+/// 哈希；格式不合法的行忽略。
+fn sha256_for_asset(sums: &str, asset_name: &str) -> Option<String> {
+    for line in sums.lines() {
+        let mut parts = line.splitn(2, ' ');
+        let hash = parts.next()?.trim();
+        let file = parts.next()?.trim();
+        if file == asset_name
+            && hash.len() == 64
+            && hash.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return Some(hash.to_lowercase());
+        }
+    }
+    None
+}
+
+fn updates_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let dir = data_dir(app)?.join("updates");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建更新目录：{e}"))?;
+    Ok(dir)
+}
+
+#[tauri::command]
+pub(crate) async fn check_for_update(app: tauri::AppHandle) -> Result<UpdateCheck, String> {
+    let client = http_client(&app)?;
+    let response = github_api_request(&client, LATEST_RELEASE_API)
+        .send()
+        .await
+        .map_err(|e| format!("无法访问 GitHub Release：{e}"))?;
+    if !response.status().is_success() {
+        return Err(format!("GitHub 返回 HTTP {}", response.status().as_u16()));
+    }
+    let value: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|e| format!("Release 响应解析失败：{e}"))?;
+    let latest = value
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .trim()
+        .trim_start_matches('v')
+        .to_string();
+    if latest.is_empty() {
+        return Err("Release 响应缺少 tag_name".into());
+    }
+    let current = build_version();
+    let release_url = value
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    // Release 正文就是 RELEASE_NOTES.md，截一段展示足够。
+    let notes: String = value
+        .get("body")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .chars()
+        .take(1500)
+        .collect();
+    // 只列当前发行版变体的资产（锁区版 ↔ cn-restricted，标准版 ↔ standard）。
+    let variant = if crate::region_lock_enabled() {
+        "cn-restricted"
+    } else {
+        "standard"
+    };
+    let mut assets = Vec::new();
+    let mut sums_text = String::new();
+    if let Some(list) = value.get("assets").and_then(|v| v.as_array()) {
+        for asset in list {
+            let name = asset
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let url = asset
+                .get("browser_download_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let size = asset.get("size").and_then(|v| v.as_u64()).unwrap_or_default();
+            if name == "SHA256SUMS.txt" {
+                if let Ok(text) = github_api_request(&client, &url).send().await {
+                    if text.status().is_success() {
+                        if let Ok(body) = text.text().await {
+                            sums_text = body;
+                        }
+                    }
+                }
+                continue;
+            }
+            if name.contains(variant) && !url.is_empty() {
+                assets.push(UpdateAsset {
+                    name,
+                    url,
+                    size,
+                    sha256: None,
+                });
+            }
+        }
+    }
+    for asset in &mut assets {
+        asset.sha256 = sha256_for_asset(&sums_text, &asset.name);
+    }
+    let update_available = version_newer(&latest, &current);
+    Ok(UpdateCheck {
+        current,
+        latest,
+        update_available,
+        release_url,
+        notes,
+        assets,
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn download_update(
+    app: tauri::AppHandle,
+    name: String,
+    url: String,
+    size: u64,
+    sha256: Option<String>,
+) -> Result<UpdateDownload, String> {
+    // 只接受官方 Release 的下载地址，防止把任意 URL 写进本地文件。
+    let allowed = url.starts_with("https://github.com/xcqm12/aurora-launcher/releases/download/")
+        || url.starts_with("https://objects.githubusercontent.com/");
+    if !allowed {
+        return Err("更新下载地址不在官方 Release 域名内".into());
+    }
+    // 文件名只保留安全字符（资产名都是 `Aurora-Launcher-…-*.exe` 形态）。
+    let safe_name: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || "-._".contains(*c))
+        .collect();
+    if safe_name.is_empty() || safe_name.starts_with('.') {
+        return Err("非法的更新文件名".into());
+    }
+    let dir = updates_dir(&app)?;
+    let target = dir.join(&safe_name);
+    // 清掉上一轮留下的旧安装包（可能已有校验通过的最终文件则保留）。
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            if entry.path() != target {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    let filename = safe_name.clone();
+    let emitter = app.clone();
+    let client = http_client(&app)?;
+    let total_hint = if size > 0 { size } else { 0 };
+    let bytes = download_bytes_retry(
+        || github_api_request(&client, &url),
+        "更新下载",
+        3,
+        move |downloaded, total| {
+            let _ = emitter.emit(
+                "update-progress",
+                UpdateProgress {
+                    filename: filename.clone(),
+                    downloaded,
+                    total: if total > 0 { total } else { total_hint },
+                },
+            );
+        },
+    )
+    .await?;
+    if bytes.len() > 512 * 1024 * 1024 {
+        return Err("更新文件超过 512 MiB 安全上限".into());
+    }
+    let digest = hex::encode(Sha256::digest(&bytes));
+    if let Some(expected) = sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.to_lowercase())
+    {
+        if digest != expected {
+            let _ = std::fs::remove_file(&target);
+            return Err(format!(
+                "更新文件 SHA256 校验失败（期望 {expected}，实际 {digest}）"
+            ));
+        }
+    }
+    std::fs::write(&target, &bytes).map_err(|e| format!("更新文件写入失败：{e}"))?;
+    Ok(UpdateDownload {
+        path: target.display().to_string(),
+        sha256: digest,
+        size: bytes.len() as u64,
+    })
+}
+
+#[tauri::command]
+pub(crate) fn open_update_folder(app: tauri::AppHandle) -> Result<(), String> {
+    let dir = updates_dir(&app)?;
+    tauri_plugin_opener::open_path(dir, None::<&str>)
+        .map_err(|e| format!("无法打开目录：{e}"))
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+
+    #[test]
+    fn version_compare_four_segments() {
+        assert!(version_newer("0.7.1.8", "0.7.1.7"));
+        assert!(version_newer("0.7.1.9", "0.7.1.8"));
+        assert!(!version_newer("0.7.1.8", "0.7.1.8"));
+        assert!(!version_newer("0.7.1.7", "0.7.1.8"));
+    }
+
+    #[test]
+    fn version_compare_mixed_lengths() {
+        // 四段小版本期间 tag 是 0.7.1.x，本地构建回落 0.7.1。
+        assert!(version_newer("0.7.1.1", "0.7.1"));
+        assert!(!version_newer("0.7.1", "0.7.1.1"));
+        // 第三段顺延（0.7.1 系列结束 → 0.7.2）大于所有四段。
+        assert!(version_newer("0.7.2", "0.7.1.9"));
+        assert!(!version_newer("0.7.1.9", "0.7.2"));
+        assert!(version_newer("0.8.0", "0.7.9.9"));
+    }
+
+    #[test]
+    fn version_compare_tolerates_prefix_and_junk() {
+        assert!(version_newer("v0.7.1.8", "0.7.1.7"));
+        assert!(!version_newer("v0.7.1.7", "0.7.1.7"));
+        // 数字段按数值比较（字符串比较会错判 "10" < "9"）。
+        assert!(version_newer("0.7.10", "0.7.9.9"));
+        // 预发布后缀所在的段解析失败按 0 计 → 视为不更新（保守正确）。
+        assert!(!version_newer("0.7.2-beta", "0.7.1.9"));
+        assert!(!version_newer("", "0.7.1"));
+    }
+
+    #[test]
+    fn sums_lookup_matches_name_exactly() {
+        let sums = format!(
+            "{}  Aurora-Launcher-0.7.1.8-standard-portable.exe\n{}  Aurora-Launcher-0.7.1.8-standard-x64-setup.exe\n",
+            "a".repeat(64),
+            "b".repeat(64)
+        );
+        let hash = sha256_for_asset(&sums, "Aurora-Launcher-0.7.1.8-standard-portable.exe");
+        assert_eq!(hash.as_deref(), Some("a".repeat(64).as_str()));
+        assert_eq!(sha256_for_asset(&sums, "missing.exe"), None);
+        // 哈希长度/字符不合法的行不采信。
+        let bad = "zz  Aurora-Launcher-0.7.1.8-standard-portable.exe\n";
+        assert_eq!(sha256_for_asset(bad, "Aurora-Launcher-0.7.1.8-standard-portable.exe"), None);
+    }
+
+    #[test]
+    fn build_version_falls_back_to_cargo_version() {
+        // 测试环境没有注入 AURORA_BUILD_VERSION；至少应与包版本同前三段。
+        let version = build_version();
+        let cargo = env!("CARGO_PKG_VERSION");
+        assert!(version == cargo || version.starts_with(&format!("{cargo}.")));
+    }
+}

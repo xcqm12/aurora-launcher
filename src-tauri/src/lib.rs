@@ -9,6 +9,7 @@ mod music;
 mod multiplayer;
 mod packs;
 mod playlists;
+mod update;
 mod yggdrasil;
 
 use base64::Engine;
@@ -317,7 +318,7 @@ fn normalized_proxy(value: &str) -> Result<String, String> {
 
 fn build_client(proxy: &str) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
-        .user_agent("AuroraLauncher/0.4")
+        .user_agent(&launcher_user_agent())
         .timeout(Duration::from_secs(45))
         .connect_timeout(Duration::from_secs(15));
     let proxy = normalized_proxy(proxy)?;
@@ -342,11 +343,17 @@ pub(crate) fn github_api_token() -> Option<String> {
         .or_else(|| option_env!("AURORA_GITHUB_TOKEN").map(|v| v.trim().to_string()).filter(|v| !v.is_empty()))
 }
 
+/// 启动器 User-Agent（MCIM 镜像登记格式「名称/版本号」，名称固定、版本随
+/// 发布更新；2026-11-29 已在 mcim-rust-api issue #12 登记）。
+pub(crate) fn launcher_user_agent() -> String {
+    format!("AuroraLauncher/{}", env!("CARGO_PKG_VERSION"))
+}
+
 /// 给 GitHub API 请求挂认证头（有 token 才挂）。
 pub(crate) fn github_api_request(client: &reqwest::Client, url: &str) -> reqwest::RequestBuilder {
     let builder = client
         .get(url)
-        .header("User-Agent", "AuroraLauncher/0.6")
+        .header("User-Agent", launcher_user_agent())
         .header("Accept", "application/vnd.github+json");
     match github_api_token() {
         Some(token) => builder.header("Authorization", format!("Bearer {token}")),
@@ -361,7 +368,7 @@ pub(crate) fn unix_now() -> u64 {
         .unwrap_or_default()
 }
 
-fn region_lock_enabled() -> bool {
+pub(crate) fn region_lock_enabled() -> bool {
     option_env!("AURORA_REGION_LOCK") == Some("CN")
 }
 
@@ -602,7 +609,7 @@ fn app_info(app: tauri::AppHandle) -> Result<AppInfo, String> {
     };
     Ok(AppInfo {
         name: "Aurora Launcher".into(),
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: update::build_version(),
         data_dir: dir.display().to_string(),
         curseforge_configured: mode != "disabled",
         curseforge_mode: mode.into(),
@@ -1002,6 +1009,66 @@ fn curseforge_search_candidates(query: &str, proxy_base: Option<&str>) -> Vec<St
     }
 }
 
+/// MCIM 的 CurseForge `/mods/search` 镜像目前对 `searchFilter` 不生效
+/// （服务端缓存缺陷：任意查询都返回全量列表，2026-11-29 实测，已反馈
+/// mcim-rust-api issue #12）。响应里若没有任何条目的名称/摘要包含查询
+/// 词，判定为镜像故障，跳过该候选继续官方兜底——否则 JEI/GeckoLib 这类
+/// 全站热门模组会淹没真实结果。
+fn cf_search_response_relevant(query: &str, value: &serde_json::Value) -> bool {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return true;
+    }
+    let Some(items) = value.get("data").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    items.iter().any(|item| {
+        ["name", "summary"].iter().any(|field| {
+            item.get(field)
+                .and_then(|v| v.as_str())
+                .is_some_and(|text| text.to_lowercase().contains(&needle))
+        })
+    })
+}
+
+/// 为中文查询的 CurseForge 结果叠加 MCIM 中文名（批量按 modId 翻译查询）。
+/// 翻译是增强而非依赖：请求失败静默返回空表，不影响搜索本身。
+async fn mcim_cf_translation_names(
+    client: &reqwest::Client,
+    mod_ids: &[u64],
+) -> HashMap<u64, String> {
+    if mod_ids.is_empty() {
+        return HashMap::new();
+    }
+    let mut names = HashMap::new();
+    let attempt = client
+        .post(format!("{MCIM_SEARCH_BASE}/translate/curseforge"))
+        .header("User-Agent", launcher_user_agent())
+        .json(&serde_json::json!({ "modids": mod_ids }))
+        .send()
+        .await;
+    if let Ok(response) = attempt {
+        if response.status().is_success() {
+            if let Ok(value) = response.json::<serde_json::Value>().await {
+                if let Some(list) = value.as_array() {
+                    for item in list {
+                        if let (Some(id), Some(name)) = (
+                            item.get("modId").and_then(|v| v.as_u64()),
+                            item.get("name")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|v| !v.is_empty()),
+                        ) {
+                            names.insert(id, name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    names
+}
+
 #[tauri::command]
 async fn search_modrinth(
     app: tauri::AppHandle,
@@ -1023,7 +1090,7 @@ async fn search_modrinth(
             request = request.query(&[("facets", format!("[[\"versions:{}\"]]", version))]);
         }
         match request
-            .header("User-Agent", "AuroraLauncher/0.4 (launcher)")
+            .header("User-Agent", launcher_user_agent())
             .send()
             .await
         {
@@ -1113,12 +1180,21 @@ async fn search_curseforge(
             request = request.query(&[("classId", c.to_string())]);
         }
         match request
-            .header("User-Agent", "AuroraLauncher/0.4")
+            .header("User-Agent", launcher_user_agent())
             .send()
             .await
         {
             Ok(resp) if resp.status().is_success() => match resp.json::<serde_json::Value>().await {
                 Ok(value) => {
+                    // MCIM 镜像 searchFilter 失效时返回与查询无关的全量列表，
+                    // 视为失败继续官方候选（见 cf_search_response_relevant）。
+                    if url.starts_with(MCIM_SEARCH_BASE)
+                        && !cf_search_response_relevant(&query, &value)
+                    {
+                        last_error =
+                            "MCIM 镜像未按查询过滤（服务端缓存缺陷），已跳过".into();
+                        continue;
+                    }
                     response = Some(value);
                     break;
                 }
@@ -1130,7 +1206,7 @@ async fn search_curseforge(
     }
     let response = response
         .ok_or_else(|| format!("CurseForge 搜索失败：{last_error}"))?;
-    Ok(response
+    let mut results: Vec<SearchResult> = response
         .get("data")
         .and_then(|v| v.as_array())
         .into_iter()
@@ -1168,7 +1244,21 @@ async fn search_curseforge(
                 .unwrap_or_default()
                 .into(),
         })
-        .collect())
+        .collect();
+    // 中文查询补一层 MCIM 官方翻译名（英文名保留在括号里，便于对照）。
+    if contains_cjk(&query) && !results.is_empty() {
+        let client = http_client(&app)?;
+        let ids: Vec<u64> = results.iter().filter_map(|x| x.id.parse().ok()).collect();
+        let names = mcim_cf_translation_names(&client, &ids).await;
+        for result in &mut results {
+            if let Ok(id) = result.id.parse::<u64>() {
+                if let Some(translated) = names.get(&id) {
+                    result.name = format!("{translated}（{}）", result.name);
+                }
+            }
+        }
+    }
+    Ok(results)
 }
 
 #[tauri::command]
@@ -1199,7 +1289,7 @@ async fn curseforge_files(
         request = request.query(&[("modLoaderType", loader.to_string())]);
     }
     let response = request
-        .header("User-Agent", "AuroraLauncher/0.4")
+        .header("User-Agent", launcher_user_agent())
         .send()
         .await
         .map_err(|e| format!("CurseForge 文件请求失败：{e}"))?;
@@ -1626,7 +1716,7 @@ async fn modrinth_versions(
         request = request.query(&[("loaders", format!("[\"{}\"]", l))]);
     }
     let values: Vec<serde_json::Value> = request
-        .header("User-Agent", "AuroraLauncher/0.4 (launcher)")
+        .header("User-Agent", launcher_user_agent())
         .send()
         .await
         .map_err(|e| e.to_string())?
@@ -2147,7 +2237,7 @@ async fn modrinth_discover(
         let attempt = client
             .get(&url)
             .query(&params)
-            .header("User-Agent", "AuroraLauncher/0.4")
+            .header("User-Agent", launcher_user_agent())
             .send()
             .await;
         match attempt {
@@ -2306,12 +2396,21 @@ async fn curseforge_discover(
             }
         }
         match request
-            .header("User-Agent", "AuroraLauncher/0.4")
+            .header("User-Agent", launcher_user_agent())
             .send()
             .await
         {
             Ok(resp) if resp.status().is_success() => match resp.json::<serde_json::Value>().await {
                 Ok(value) => {
+                    // MCIM 镜像 searchFilter 失效时返回与查询无关的全量列表，
+                    // 视为失败继续官方候选（见 cf_search_response_relevant）。
+                    if url.starts_with(MCIM_SEARCH_BASE)
+                        && !cf_search_response_relevant(query, &value)
+                    {
+                        last_error =
+                            "MCIM 镜像未按查询过滤（服务端缓存缺陷），已跳过".into();
+                        continue;
+                    }
                     response = Some(value);
                     break;
                 }
@@ -2332,7 +2431,7 @@ async fn curseforge_discover(
         .pointer("/pagination/totalCount")
         .and_then(|value| value.as_u64())
         .unwrap_or_default();
-    let items = response
+    let mut items: Vec<DiscoverItem> = response
         .get("data")
         .and_then(|value| value.as_array())
         .into_iter()
@@ -2422,6 +2521,18 @@ async fn curseforge_discover(
             }
         })
         .collect();
+    // 中文查询补一层 MCIM 官方翻译名（英文名保留在括号里，便于对照）。
+    if contains_cjk(query) && !items.is_empty() {
+        let ids: Vec<u64> = items.iter().filter_map(|x| x.id.parse().ok()).collect();
+        let names = mcim_cf_translation_names(client, &ids).await;
+        for item in &mut items {
+            if let Ok(id) = item.id.parse::<u64>() {
+                if let Some(translated) = names.get(&id) {
+                    item.name = format!("{translated}（{}）", item.name);
+                }
+            }
+        }
+    }
     Ok((items, total))
 }
 
@@ -3349,8 +3460,11 @@ mod github_token_tests {
             .unwrap();
         assert!(request.headers().get("Authorization").is_none());
         assert_eq!(
-            request.headers().get("User-Agent").unwrap(),
-            "AuroraLauncher/0.6"
+            request
+                .headers()
+                .get("User-Agent")
+                .and_then(|value| value.to_str().ok()),
+            Some(launcher_user_agent().as_str())
         );
         // 有 token：Authorization 为 Bearer 形式。
         std::env::set_var("AURORA_GITHUB_TOKEN", "ghp_test123");
@@ -3433,6 +3547,33 @@ mod tests {
             curseforge_search_candidates("backpack", None),
             vec![CURSEFORGE_SEARCH_URL]
         );
+    }
+
+    #[test]
+    fn mcim_cf_garbage_response_detected() {
+        // searchFilter 被服务端忽略时的典型形态：全量热门列表，
+        // 没有任何条目的名称/摘要包含查询词（2026-11-29 实测）。
+        let garbage = serde_json::json!({
+            "pagination": { "totalCount": 10000u64 },
+            "data": [
+                { "id": 1u64, "name": "GeckoLib", "summary": "A library mod" },
+                { "id": 2u64, "name": "Just Enough Items (JEI)", "summary": "Item and recipe viewer" }
+            ]
+        });
+        assert!(!cf_search_response_relevant("背包", &garbage));
+        assert!(!cf_search_response_relevant("Create", &garbage));
+        // 正常镜像响应：有条目包含查询词，判为可用。
+        let good = serde_json::json!({
+            "data": [ { "id": 3u64, "name": "旅行背包", "summary": "A backpack mod" } ]
+        });
+        assert!(cf_search_response_relevant("背包", &good));
+        // 匹配大小写不敏感（官方搜索同样不区分大小写）。
+        assert!(cf_search_response_relevant("jei", &garbage));
+        // 空查询是浏览模式，本来就没有过滤，不判废。
+        assert!(cf_search_response_relevant("", &garbage));
+        assert!(cf_search_response_relevant("  ", &garbage));
+        // data 缺失/非列表 → 视为不相关，走官方兜底。
+        assert!(!cf_search_response_relevant("背包", &serde_json::json!({})));
     }
 
     #[test]
@@ -3590,6 +3731,9 @@ pub fn run() {
             search_modrinth,
             search_curseforge,
             curseforge_files,
+            update::check_for_update,
+            update::download_update,
+            update::open_update_folder,
             install_curseforge_file,
             download_curseforge_file,
             install_modrinth_file,

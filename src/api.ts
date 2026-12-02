@@ -74,6 +74,27 @@ export type DiscoverItem = {
   kind: string;
 };
 
+export type UpdateAsset = {
+  name: string;
+  url: string;
+  size: number;
+  sha256?: string | null;
+};
+export type UpdateCheck = {
+  current: string;
+  latest: string;
+  update_available: boolean;
+  release_url: string;
+  notes: string;
+  assets: UpdateAsset[];
+};
+export type UpdateDownload = { path: string; sha256: string; size: number };
+export type UpdateProgress = {
+  filename: string;
+  downloaded: number;
+  total: number;
+};
+
 export type DiscoverPage = {
   items: DiscoverItem[];
   total: number;
@@ -319,6 +340,15 @@ export type AppInfo = {
 
 export const api = {
   info: () => invoke<AppInfo>("app_info"),
+  checkForUpdate: () => invoke<UpdateCheck>("check_for_update"),
+  downloadUpdate: (asset: UpdateAsset) =>
+    invoke<UpdateDownload>("download_update", {
+      name: asset.name,
+      url: asset.url,
+      size: asset.size,
+      sha256: asset.sha256 ?? null,
+    }),
+  openUpdateFolder: () => invoke<void>("open_update_folder"),
   instances: () => invoke<Instance[]>("list_instances"),
   loaders: () => invoke<LoaderInfo[]>("list_loaders"),
   java: () => invoke<{ path: string; version: string; vendor: string }[]>("detect_java"),

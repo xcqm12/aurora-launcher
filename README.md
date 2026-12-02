@@ -381,7 +381,7 @@ Aurora 依赖并受益于以下开源项目与公共服务（排名不分先后�
 - [EasyTier](https://github.com/EasyTier/EasyTier) — 去中心化虚拟组网，联机功能的核心。
 - [authlib-injector](https://github.com/yushijinhun/authlib-injector) 与 [LittleSkin](https://littleskin.cn/) — Yggdrasil 外置登录体系。
 - [LRCLIB](https://lrclib.net/) — 开源歌词库，音乐舱歌词的主要来源。
-- [HMCL](https://github.com/HMCL-dev/HMCL)、[PCL2](https://github.com/Hex-Dragon/PCL2) / PCL-CE — 启动流程、微软设备码登录对齐与联机原理的参考对象。
+- [HMCL](https://github.com/HMCL-dev/HMCL)、[PCL2](https://github.com/Hex-Dragon/PCL2) / [PCL-CE](https://github.com/PCL-Community/PCL-CE) — 启动流程、微软设备码登录对齐与联机原理的参考对象。
 - [Tauri](https://tauri.app/) / [Rust](https://www.rust-lang.org/) / [React](https://react.dev/) 及整个开源工具链。
 
 ## 免责声明

@@ -370,3 +370,26 @@ npx wrangler deploy
 
 - 部署后，锁区下载链接为 `https://qlmtest.dpdns.org/aurora/<文件名>`；GitHub Release 原链接仍公开，真正强制必须只发网关链接。
 - 若使用 Global API Key，需同时提供账号邮箱（`CLOUDFLARE_EMAIL`），并自行承担全账号权限风险；用后建议在面板轮换该 Key。
+
+## 致谢
+
+Aurora 依赖并受益于以下开源项目与公共服务（排名不分先后）：
+
+- [BMCLAPI](https://bmclapi2.bangbang93.com/) — Minecraft 下载镜像（版本清单、client jar、assets、libraries），国内下载加速的主力源。
+- [MCIM](https://mcimirror.top/) — 模组中文化索引与 Modrinth / CurseForge 镜像，中文搜索与「中文名（英文名）」翻译数据来源。
+- [Modrinth](https://modrinth.com/) / [CurseForge](https://www.curseforge.com/) — 模组、整合包、资源包、光影的公开元数据与文件来源。
+- [EasyTier](https://github.com/EasyTier/EasyTier) — 去中心化虚拟组网，联机功能的核心。
+- [authlib-injector](https://github.com/yushijinhun/authlib-injector) 与 [LittleSkin](https://littleskin.cn/) — Yggdrasil 外置登录体系。
+- [LRCLIB](https://lrclib.net/) — 开源歌词库，音乐舱歌词的主要来源。
+- [HMCL](https://github.com/HMCL-dev/HMCL)、[PCL2](https://github.com/Hex-Dragon/PCL2) / PCL-CE — 启动流程、微软设备码登录对齐与联机原理的参考对象。
+- [Tauri](https://tauri.app/) / [Rust](https://www.rust-lang.org/) / [React](https://react.dev/) 及整个开源工具链。
+
+## 免责声明
+
+1. Aurora Launcher 是独立的第三方 Minecraft 启动器，与 Mojang Studios / Microsoft 无关，不受其认可或支持；*Minecraft* 及相关名称是 Mojang Synergies AB 的商标。
+2. 本启动器**不提供、不分发、不修改 Minecraft 游戏本体**：所有游戏文件均从 Mojang 官方源或公开镜像按官方版本清单校验下载；游玩 Minecraft 需自行持有合法访问权限（正版或符合规则的访问方式）。
+3. 微软登录使用 Aurora 自有、已通过 Mojang appID 审核的 Client ID，不内置、不冒用任何第三方启动器的应用身份；客户端密钥（Secret）绝不入库。
+4. 第三方服务（BMCLAPI、MCIM、Modrinth、CurseForge、LittleSkin、LRCLIB、EasyTier 公共节点等）的可用性与内容由其运营方负责；樱花随机图接口返回的图片不受本项目控制，该功能默认关闭且可换成自建接口。
+5. 联机（EasyTier）为实验功能：在第三方服务器联机存在被反作弊判定或封号的风险，请遵守目标服务器的规则；AI 伙伴「小七」的人格设定是角色扮演，它不会也不应代替玩家操作游戏。
+6. 隐私边界：账户令牌、API Key 等敏感数据仅在本机 DPAPI 加密保存，本项目不收集、不上传任何用户数据；联网行为仅限启动器声明的公开接口与用户自行配置的服务。
+7. 本软件按 [MIT License](LICENSE) 提供，不附带任何明示或默示的担保；因使用本软件产生的任何后果（包括但不限于实例损坏、账户异常、联机封号）由使用者自行承担。

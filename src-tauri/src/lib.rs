@@ -1009,11 +1009,12 @@ fn curseforge_search_candidates(query: &str, proxy_base: Option<&str>) -> Vec<St
     }
 }
 
-/// MCIM 的 CurseForge `/mods/search` 镜像目前对 `searchFilter` 不生效
-/// （服务端缓存缺陷：任意查询都返回全量列表，2026-11-29 实测，已反馈
-/// mcim-rust-api issue #12）。响应里若没有任何条目的名称/摘要包含查询
-/// 词，判定为镜像故障，跳过该候选继续官方兜底——否则 JEI/GeckoLib 这类
-/// 全站热门模组会淹没真实结果。
+/// CurseForge 搜索响应相关性校验（对所有候选生效：MCIM 镜像 / 官方 /
+/// 自定义代理）。镜像对 `searchFilter` 不生效（服务端缓存缺陷，2026-11-29
+/// 实测，已反馈 mcim-rust-api issue #12）；官方接口对中文关键词同样返回
+/// 无关全量列表（2026-12-02 实测 total=10000+）。响应里若没有任何条目的
+/// 名称/摘要包含查询词，判定为垃圾结果直接拒收——否则 JEI/GeckoLib 这类
+/// 全站热门模组会淹没真实结果。空查询是浏览模式，不做校验。
 fn cf_search_response_relevant(query: &str, value: &serde_json::Value) -> bool {
     let needle = query.trim().to_lowercase();
     if needle.is_empty() {
@@ -1186,13 +1187,13 @@ async fn search_curseforge(
         {
             Ok(resp) if resp.status().is_success() => match resp.json::<serde_json::Value>().await {
                 Ok(value) => {
-                    // MCIM 镜像 searchFilter 失效时返回与查询无关的全量列表，
-                    // 视为失败继续官方候选（见 cf_search_response_relevant）。
-                    if url.starts_with(MCIM_SEARCH_BASE)
-                        && !cf_search_response_relevant(&query, &value)
-                    {
-                        last_error =
-                            "MCIM 镜像未按查询过滤（服务端缓存缺陷），已跳过".into();
+                    // 对所有 CurseForge 候选（MCIM 镜像、官方、自定义代理）
+                    // 做相关性校验：中文关键词下镜像会忽略 searchFilter、官方
+                    // 也返回无关全量列表（2026-12-02 实测 total=10000+），垃圾
+                    // 结果一律拒收，视为失败继续下一候选（见
+                    // cf_search_response_relevant）。
+                    if !cf_search_response_relevant(&query, &value) {
+                        last_error = "搜索结果与查询无关，已拒绝展示（CurseForge 对中文检索支持较差，建议改用 Modrinth 来源或英文关键词）".into();
                         continue;
                     }
                     response = Some(value);
@@ -2402,13 +2403,13 @@ async fn curseforge_discover(
         {
             Ok(resp) if resp.status().is_success() => match resp.json::<serde_json::Value>().await {
                 Ok(value) => {
-                    // MCIM 镜像 searchFilter 失效时返回与查询无关的全量列表，
-                    // 视为失败继续官方候选（见 cf_search_response_relevant）。
-                    if url.starts_with(MCIM_SEARCH_BASE)
-                        && !cf_search_response_relevant(query, &value)
-                    {
-                        last_error =
-                            "MCIM 镜像未按查询过滤（服务端缓存缺陷），已跳过".into();
+                    // 对所有 CurseForge 候选（MCIM 镜像、官方、自定义代理）
+                    // 做相关性校验：中文关键词下镜像会忽略 searchFilter、官方
+                    // 也返回无关全量列表（2026-12-02 实测 total=10000+），垃圾
+                    // 结果一律拒收，视为失败继续下一候选（见
+                    // cf_search_response_relevant）。
+                    if !cf_search_response_relevant(query, &value) {
+                        last_error = "搜索结果与查询无关，已拒绝展示（CurseForge 对中文检索支持较差，建议改用 Modrinth 来源或英文关键词）".into();
                         continue;
                     }
                     response = Some(value);

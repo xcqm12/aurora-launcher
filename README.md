@@ -74,7 +74,7 @@ node scripts/build-variant.mjs cn            # target/cn（锁区变体）
 
 ## 已知限制
 
-- CurseForge 导入/搜索需要 `console.curseforge.com` 的有效 API Key（中文搜索走 MCIM 镜像免 Key）；MCIM 镜像若故障会自动回落官方接口。
+- CurseForge 导入/搜索需要 `console.curseforge.com` 的有效 API Key（中文搜索走 MCIM 镜像免 Key）；镜像或官方接口返回与查询无关的结果时会被整体拒收（CurseForge 对中文检索支持较差，中文搜索推荐用 Modrinth 来源）。
 - 1.21.1 本地 asset index 与版本 JSON 声明不一致时会按严格校验重新下载，属预期行为。
 - LabyMod 4 是独立启动器，只提供官方下载页跳转；LiteLoader 仅支持 ≤1.12.2。
 - 真正的服务端锁区需要部署 region-gate 并只发布网关链接；`cn-restricted` 客户端检查只是提示，可被绕过。

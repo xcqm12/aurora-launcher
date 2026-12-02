@@ -1,3 +1,8 @@
+# Aurora Launcher v0.7.1.9
+
+- **修复：中文搜索 CurseForge 来源仍会混入无关热门模组**——v0.7.1.8 的相关性校验只覆盖了 MCIM 镜像候选；实测发现官方 CurseForge 接口对中文关键词同样返回无关全量列表（`searchFilter=背包` 返回 JEI / GeckoLib / Mouse Tweaks 等，`totalCount=10000+`）。现把相关性校验扩展到**所有** CurseForge 候选（镜像 / 官方 / 自定义代理）：结果里没有任何条目命中查询词即整批拒收——「全部」来源下 Modrinth 的中文结果照常展示，仅 CurseForge 来源的中文搜索会得到明确提示（建议改用 Modrinth 来源或英文关键词），不再展示垃圾列表。
+- 实测截图过程中发现并修复；中文搜索推荐用法不变：发现页直接输中文，Modrinth（MCIM 翻译索引）命中率最高。
+
 # Aurora Launcher v0.7.1.8
 
 - **修复：中文搜索 CurseForge 返回一堆无关热门模组**——MCIM 镜像的 `/curseforge/v1/mods/search` 服务端目前忽略 `searchFilter`（任意查询，中英文都复现，一律返回全量列表），这批无关结果按下载量排序后把真实命中完全淹没，看起来就是「中文搜索搜不到相关模组」。现对镜像响应做相关性校验：结果里没有任何条目命中查询词即判定镜像故障，自动回落官方接口（无 Key 时明确提示），不再展示无关列表；MCIM 修复后无需更新启动器即可自动恢复镜像加速（已在 mcim-rust-api issue #12 反馈上游）。Modrinth 的中文搜索镜像不受影响，继续照常工作。

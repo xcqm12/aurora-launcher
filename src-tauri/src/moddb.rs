@@ -17,8 +17,10 @@ use std::{
 use crate::{data_dir, http_client, launcher_user_agent, unix_now};
 
 /// 数据库发布地址（gzip JSON，构建管线生成）。
-const MODDB_URLS: [&str; 3] = [
+const MODDB_URLS: [&str; 5] = [
     "https://mcdles.us.ci/download/moddb.json.gz",
+    "https://cdn.jsdelivr.net/gh/xcqm12/aurora-launcher@main/moddb/moddb.json.gz",
+    "https://github.com/xcqm12/aurora-launcher/releases/download/v0.7.2/moddb.json.gz",
     "https://mc.qlm.bbroot.com/moddb.json.gz",
     "http://mc.qlm.bbroot.com/moddb.json.gz",
 ];

@@ -21,8 +21,8 @@ const MODDB_URLS: [&str; 5] = [
     "https://mcdles.us.ci/download/moddb.json.gz",
     "https://cdn.jsdelivr.net/gh/xcqm12/aurora-launcher@main/moddb/moddb.json.gz",
     "https://github.com/xcqm12/aurora-launcher/releases/download/v0.7.2/moddb.json.gz",
-    "https://mc.qlm.bbroot.com/moddb.json.gz",
-    "http://mc.qlm.bbroot.com/moddb.json.gz",
+    "https://mc.qlm.org.cn/moddb.json.gz",
+    "http://mc.qlm.org.cn/moddb.json.gz",
 ];
 /// 超过该时长（秒）后自动刷新（14 天）。
 const REFRESH_SECS: u64 = 14 * 24 * 3600;

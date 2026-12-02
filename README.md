@@ -7,6 +7,18 @@ Windows 优先的 Minecraft 启动器：Rust + Tauri 2 + React 19。真正的游
 - 分发下载页：<https://mcdles.us.ci/>
 - 历史版本更新记录：[RELEASE_NOTES.md](RELEASE_NOTES.md)
 
+## 预览
+
+| 总览 | 资源发现（中文搜索「背包」，Modrinth 来源） |
+| --- | --- |
+| ![总览](docs/images/screenshot-home.jpg) | ![中文搜索](docs/images/screenshot-discover-zh.jpg) |
+
+| 音乐舱 | 在线更新（设置 → 关于） |
+| --- | --- |
+| ![音乐舱](docs/images/screenshot-music.jpg) | ![在线更新](docs/images/screenshot-settings-update.jpg) |
+
+[![宣传视频](docs/images/promo-cover.jpg)](https://mcdles.us.ci/media/aurora-promo.mp4)　*▶ 点击封面观看宣传视频（mcdles.us.ci）*
+
 ## 功能一览
 
 - **实例与启动**：多实例管理（独立 libraries/assets/natives/mods 等），自动解析合并继承版本 JSON；Rust 原生下载管线（批次合一并行、并发 16、流式 SHA-1 校验、断流重试）。

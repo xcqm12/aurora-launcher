@@ -342,6 +342,7 @@ mod moddb_tests {
         }
     }
 
+
     #[test]
     fn decode_gzip_payload() {
         let payload = serde_json::json!({

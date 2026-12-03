@@ -66,14 +66,16 @@ def cache_path(name):
 
 
 def seed_matches(query):
-    """种子库子串匹配：以查询词结尾优先，其次名称长度。"""
-    out = []
+    """种子库子串匹配：以查询词结尾优先，组内保持种子表顺序
+    （人工按知名度排序，客户端只取前 8 个英文名做精准反查）。"""
+    ends, contains = [], []
     for cn, en in SEED:
         if query and query in cn:
-            ends = cn.endswith(query) and cn != query
-            out.append((0 if ends else 1, len(cn), cn, en))
-    out.sort()
-    return [(cn, en) for _, _, cn, en in out]
+            if cn.endswith(query) and cn != query:
+                ends.append((cn, en))
+            else:
+                contains.append((cn, en))
+    return ends + contains
 
 
 def get_cookie():

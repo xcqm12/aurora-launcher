@@ -1150,7 +1150,15 @@ async fn search_modrinth(
     // 失败静默——精准匹配是增强，不阻塞常规搜索。
     if contains_cjk(&query) {
         if let Some(db) = moddb::moddb_entries(&app).await {
-            let names = moddb::collect_english_names(&moddb::moddb_lookup(&db, &query));
+            let mut names = moddb::collect_english_names(&moddb::moddb_lookup(&db, &query));
+            // 库未命中（热门模组中文名可能缺收录）→ 运行时直连 MC百科搜索兜底
+            if names.len() < 2 {
+                for name in moddb::mcmod_live_english_names(&app, &query).await {
+                    if !names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+                        names.push(name);
+                    }
+                }
+            }
             // 精准反查只带 project_type、不带版本：目标模组可能不支持当前
             // 实例版本（如 1.20.1 实例搜 1.21.x 的 Traveler's Titles），
             // 用户看到精准命中后再自行切版本；带版本 facets 会把它过滤没。
@@ -2390,7 +2398,14 @@ async fn modrinth_discover(
     // 失败静默——精准匹配是增强，不阻塞常规浏览。
     if contains_cjk(query) {
         if let Some(db) = moddb::moddb_entries(app).await {
-            let names = moddb::collect_english_names(&moddb::moddb_lookup(&db, query));
+            let mut names = moddb::collect_english_names(&moddb::moddb_lookup(&db, query));
+            if names.len() < 2 {
+                for name in moddb::mcmod_live_english_names(app, query).await {
+                    if !names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+                        names.push(name);
+                    }
+                }
+            }
             // 同上：精准反查不带版本/加载器 facets，避免把目标模组过滤没。
             let facets = format!("[[\"project_type:{project_type}\"]]");
             let precise_hits = moddb::precise_modrinth_hits(client, &names, Some(facets)).await;

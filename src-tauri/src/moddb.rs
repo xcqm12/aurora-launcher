@@ -28,9 +28,13 @@ const MODDB_URLS: [&str; 5] = [
 /// 超过该时长（秒）后自动刷新（14 天）。
 const REFRESH_SECS: u64 = 14 * 24 * 3600;
 /// 每次搜索最多反查的英文名数量（Modrinth 请求数上限）。
-const MAX_LOOKUPS: usize = 4;
+/// 反查已并发（每请求 8s 超时），放宽到 8 让 MC百科兜底的多条主模组
+/// 都能进入反查（如「背包」同时覆盖 Traveler's Backpack 与 Sophisticated Backpacks）。
+const MAX_LOOKUPS: usize = 8;
 /// 最多返回的精准命中条数。
-const MAX_PRECISE: usize = 6;
+const MAX_PRECISE: usize = 8;
+/// 每个英文名最多贡献的命中条数（避免单一模组的衍生变体挤满列表）。
+const MAX_PER_NAME: usize = 2;
 
 #[derive(Debug, Clone)]
 pub(crate) struct ModDbEntry {
@@ -303,6 +307,7 @@ pub(crate) async fn precise_modrinth_hits(
         let Some(list) = value.get("hits").and_then(|v| v.as_array()) else {
             continue;
         };
+        let mut per_name = 0usize;
         for hit in list {
             let Some(id) = hit.get("project_id").and_then(|v| v.as_str()) else {
                 continue;
@@ -316,8 +321,12 @@ pub(crate) async fn precise_modrinth_hits(
             }
             seen_ids.push(id.to_string());
             hits.push(hit.clone());
+            per_name += 1;
             if hits.len() >= MAX_PRECISE {
                 return hits;
+            }
+            if per_name >= MAX_PER_NAME {
+                break;
             }
         }
     }
@@ -358,6 +367,10 @@ const MCMOD_SEARCH_URLS: [&str; 2] = [
     "https://mc.qlm.org.cn/search2/",
     "https://search.mcmod.cn/s",
 ];
+
+/// 自有解析服务（优先）：种子库 + MC百科搜索合并，返回 JSON 英文名列表。
+/// 一次请求拿全，比解析 HTML 快且稳定。
+const MCMOD_RESOLVE_URL: &str = "https://mc.qlm.org.cn/resolve";
 
 /// 运行时兜底缓存：query → (时间戳, 英文名列表)。存 data_dir 下，
 /// 防重复外呼；容量小（LRU 简化为按条目数截断）。
@@ -522,35 +535,114 @@ pub(crate) async fn mcmod_live_english_names(
         Ok(c) => c,
         Err(_) => return Vec::new(),
     };
-    // 依次尝试缓存代理与直连，任一成功即用
-    let mut html = String::new();
-    for base in MCMOD_SEARCH_URLS {
-        let response = client
-            .get(base)
-            .query(&[
-                ("key", query),
-                ("site", "all"),
-                ("filter", "0"),
-            ])
-            .header("User-Agent", launcher_user_agent())
-            .timeout(Duration::from_secs(12))
-            .send()
-            .await;
-        let Ok(resp) = response else { continue };
-        if !resp.status().is_success() {
-            continue;
+    // 优先走自有解析服务（种子库 + 搜索合并，JSON 直出）
+    let resolve_attempt = client
+        .get(MCMOD_RESOLVE_URL)
+        .query(&[("q", query)])
+        .header("User-Agent", launcher_user_agent())
+        .timeout(Duration::from_secs(12))
+        .send()
+        .await;
+    if let Ok(resp) = resolve_attempt {
+        if resp.status().is_success() {
+            if let Ok(value) = resp.json::<serde_json::Value>().await {
+                let names: Vec<String> = value
+                    .get("names")
+                    .and_then(|v| v.as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .take(MAX_LOOKUPS)
+                    .collect();
+                if !names.is_empty() {
+                    cache.insert(query.to_string(), (unix_now(), names.clone()));
+                    save_live_cache(app, &cache);
+                    return names;
+                }
+            }
         }
-        let Ok(text) = resp.text().await else { continue };
-        if text.contains("class/") {
-            html = text;
+    }
+
+    // 并发抓第 1、2 页（MC百科单页结果有限且排序每次有波动，双页合并
+    // 覆盖率更高），任一源成功即用；代理与直连按序兜底。
+    let mut parsed: Vec<(u32, String, Option<String>)> = Vec::new();
+    for base in MCMOD_SEARCH_URLS {
+        let fetch_page = |page: &'static str| {
+            let client = client.clone();
+            async move {
+                // 单页偶发返回极短错误页，重试一次
+                for attempt in 0..2 {
+                    let response = client
+                        .get(base)
+                        .query(&[
+                            ("key", query),
+                            ("site", "all"),
+                            ("filter", "0"),
+                            ("page", page),
+                        ])
+                        .header("User-Agent", launcher_user_agent())
+                        .timeout(Duration::from_secs(12))
+                        .send()
+                        .await;
+                    if let Ok(resp) = response {
+                        if resp.status().is_success() {
+                            if let Ok(text) = resp.text().await {
+                                if text.contains("class/") {
+                                    return text;
+                                }
+                            }
+                        }
+                    }
+                    if attempt == 0 {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                    }
+                }
+                String::new()
+            }
+        };
+        // MC百科搜索结果每页轮换（同一查询不同页/不同时刻给不同子集），
+        // 并发抓 6 页合并以获得稳定覆盖。
+        let pages = futures::future::join_all(
+            ["1", "2", "3", "4", "5", "6"]
+                .iter()
+                .map(|p| fetch_page(p)),
+        )
+        .await;
+        let mut found: Vec<(u32, String, Option<String>)> = Vec::new();
+        for html in pages {
+            if html.contains("class/") {
+                for entry in parse_mcmod_search_html(&html, 30) {
+                    if !found.iter().any(|(id, _, _)| *id == entry.0) {
+                        found.push(entry);
+                    }
+                }
+            }
+        }
+        if !found.is_empty() {
+            parsed = found;
             break;
         }
     }
-    if html.is_empty() {
+    if parsed.is_empty() {
         return Vec::new();
     }
-    let parsed = parse_mcmod_search_html(&html, 8);
-    // 只保留带英文名的条目（能反查 Modrinth），按出现顺序限量
+    // 排序启发式：中文名「以查询词结尾」的最相关（旅行者背包/精妙背包 之于
+    // 「背包」），其次「包含但不以查询词开头」（后缀类），再次其他。
+    let q: Vec<char> = query.chars().collect();
+    let rank = |cn: &str| -> u8 {
+        let chars: Vec<char> = cn.chars().collect();
+        let ends = chars.len() >= q.len() && chars[chars.len() - q.len()..] == q[..];
+        let starts = chars.len() >= q.len() && chars[..q.len()] == q[..];
+        if ends && !starts {
+            0
+        } else if ends {
+            1
+        } else {
+            2
+        }
+    };
+    parsed.sort_by_key(|(_, cn, _)| (rank(cn), cn.chars().count()));
+    // 只保留带英文名的条目（能反查 Modrinth），限量
     let names: Vec<String> = parsed
         .iter()
         .filter_map(|(_, _, en)| en.clone())
@@ -610,6 +702,89 @@ mod moddb_tests {
         );
         assert_eq!(parse_mcmod_title("Stack Size Tweaks"), None); // 无中文
         assert_eq!(parse_mcmod_title(""), None);
+    }
+
+
+    #[test]
+    fn resolve_service_backpack_finds_main_mods() {
+        // 网络测试：依赖 mc.qlm.org.cn 解析服务（本地/CI 无网时跳过）
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let client = reqwest::Client::new();
+            let resp = match client
+                .get(MCMOD_RESOLVE_URL)
+                .query(&[("q", "背包")])
+                .header("User-Agent", launcher_user_agent())
+                .timeout(Duration::from_secs(15))
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("skip: resolve service unreachable: {e}");
+                    return;
+                }
+            };
+            let value: serde_json::Value = resp.json().await.expect("json");
+            let names: Vec<String> = value
+                .get("names")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect();
+            println!("names={:?}", names);
+            assert!(names.iter().any(|n| n == "Traveler's Backpack"));
+            assert!(names.iter().any(|n| n == "Sophisticated Backpacks"));
+        });
+    }
+
+    // 复刻 mcmod_live_english_names 的取数逻辑（该函数依赖 AppHandle）
+    async fn mcmod_live_english_names_rt(client: &reqwest::Client, query: &str) -> Vec<String> {
+        for base in MCMOD_SEARCH_URLS {
+            let mut found: Vec<(u32, String, Option<String>)> = Vec::new();
+            for page in ["1", "2", "3", "4", "5", "6"] {
+                let r = client
+                    .get(base)
+                    .query(&[("key", query), ("site", "all"), ("filter", "0"), ("page", page)])
+                    .header("User-Agent", launcher_user_agent())
+                    .timeout(Duration::from_secs(12))
+                    .send()
+                    .await;
+                if let Ok(resp) = r {
+                    if resp.status().is_success() {
+                        if let Ok(text) = resp.text().await {
+                            if text.contains("class/") {
+                                for entry in parse_mcmod_search_html(&text, 30) {
+                                    if !found.iter().any(|(id, _, _)| *id == entry.0) {
+                                        found.push(entry);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !found.is_empty() {
+                let q: Vec<char> = query.chars().collect();
+                let rank = |cn: &str| -> u8 {
+                    let chars: Vec<char> = cn.chars().collect();
+                    let ends = chars.len() >= q.len() && chars[chars.len() - q.len()..] == q[..];
+                    let starts = chars.len() >= q.len() && chars[..q.len()] == q[..];
+                    if ends && !starts { 0 } else if ends { 1 } else { 2 }
+                };
+                found.sort_by_key(|(_, cn, _)| (rank(cn), cn.chars().count()));
+                let names: Vec<String> = found
+                    .iter()
+                    .filter_map(|(_, _, en)| en.clone())
+                    .take(MAX_LOOKUPS)
+                    .collect();
+                if !names.is_empty() {
+                    return names;
+                }
+            }
+        }
+        Vec::new()
     }
 
 

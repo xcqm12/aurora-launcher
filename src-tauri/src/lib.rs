@@ -1127,10 +1127,12 @@ async fn search_modrinth(
         };
         let db_matches = moddb::moddb_lookup(&db, &query);
         let mut names = moddb::collect_english_names(&db_matches);
-        // 库里没有精确/前缀级命中（最高分 < 80，只有「包含/相似」这类弱匹配）
-        // → 运行时直连 MC百科搜索兜底，英文名置于队首优先反查
+        // 库里没有精确命中（最高分 < 100）→ 运行时 MC百科搜索兜底。
+        // 注意前缀命中（80 分）也算不精确：「背包」会前缀命中一堆
+        // 「背包整理/背包显示」衍生模组，却漏掉「旅行者背包」「精妙背包」
+        // 这类主模组，所以不能因为 80 分就跳过兜底。兜底的英文名置队首。
         let top_score = db_matches.first().map(|m| m.score).unwrap_or(0);
-        if top_score < 80 {
+        if top_score < 100 {
             let mut live = moddb::mcmod_live_english_names(&app, &query).await;
             live.extend(names.iter().cloned());
             names = live;
@@ -2414,8 +2416,10 @@ async fn modrinth_discover(
         if let Some(db) = moddb::moddb_entries(app).await {
             let db_matches = moddb::moddb_lookup(&db, query);
             let mut names = moddb::collect_english_names(&db_matches);
+            // 无精确命中（<100）即兜底：前缀命中（80）会漏掉主模组，
+            // 见 search_modrinth 同名注释。
             let top_score = db_matches.first().map(|m| m.score).unwrap_or(0);
-            if top_score < 80 {
+            if top_score < 100 {
                 let mut live = moddb::mcmod_live_english_names(app, query).await;
                 live.extend(names.iter().cloned());
                 names = live;

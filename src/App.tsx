@@ -1169,6 +1169,7 @@ function FilePanel({
   const [depsLoading, setDepsLoading] = useState(false);
   const [depChecked, setDepChecked] = useState<Record<string, boolean>>({});
   const [depStatus, setDepStatus] = useState<Record<string, string>>({});
+  const [installedMods, setInstalledMods] = useState<string[]>([]);
 
   useEffect(() => {
     const unlisten = listen<ResourceProgressPayload>("resource-progress", (event) => {
@@ -1196,6 +1197,15 @@ function FilePanel({
     setDepStatus({});
     const wantDeps = item.source === "Modrinth" && item.kind === "mod";
     setDepsLoading(wantDeps);
+    // PCL 式前置检查：先索引实例 mods 目录（含 .jar.disabled），
+    // 前置已安装就跳过下载，完全离线也能通过依赖检查。
+    setInstalledMods([]);
+    api
+      .contentList(instance.id, "mod")
+      .then((items) => {
+        if (!cancelled) setInstalledMods(items.map((m) => m.name));
+      })
+      .catch(() => {});
     const loaderFilter = item.kind === "mod" ? modrinthLoaderFor(instance.loader) : undefined;
     if (item.source === "Modrinth") {
       api
@@ -1316,15 +1326,33 @@ function FilePanel({
       setBusyKey(null);
       return;
     }
-    // Modrinth 模组：自动补齐勾选的前置依赖（每个取与实例匹配的最新文件）
+    // Modrinth 模组：自动补齐勾选的前置依赖（PCL CE 流程）：
+    // 1) 实例 mods 目录已存在同名前缀 jar → 标记「已存在」跳过下载；
+    // 2) 缺失的才取与实例匹配的最新文件安装；失败在行内显示具体原因。
     let okCount = 0;
     const failures: string[] = [];
+    const norm = (v: string) => v.toLowerCase().replace(/[^a-z0-9]/g, "");
+    const installedNorm = installedMods.map((name) => norm(name));
     if (!manualOnly && entry.modrinth && entry.requiredDeps && entry.requiredDeps.length > 0) {
       const loaderFilter = modrinthLoaderFor(instance.loader);
       const ids = entry.requiredDeps.filter((id) => depChecked[id] !== false);
       for (let i = 0; i < ids.length; i++) {
         const id = ids[i];
-        const title = deps.find((d) => d.project_id === id)?.title ?? id;
+        const info = deps.find((d) => d.project_id === id);
+        const title = info?.title ?? id;
+        const slugNorm = norm(info?.slug || "");
+        const titleNorm = norm(info?.title || "");
+        setDepStatus((s) => ({ ...s, [id]: `检查中 ${i + 1}/${ids.length}` }));
+        const existing = installedNorm.find(
+          (name) =>
+            (slugNorm && name.includes(slugNorm)) ||
+            (titleNorm.length >= 6 && name.includes(titleNorm)),
+        );
+        if (existing) {
+          setDepStatus((s) => ({ ...s, [id]: "已存在（跳过）" }));
+          okCount++;
+          continue;
+        }
         setDepStatus((s) => ({ ...s, [id]: `安装中 ${i + 1}/${ids.length}` }));
         try {
           const versions = await api.modrinthVersions(id, instance.minecraft_version, loaderFilter);
@@ -1335,8 +1363,9 @@ function FilePanel({
           setDepStatus((s) => ({ ...s, [id]: "已安装" }));
           okCount++;
         } catch (e) {
-          setDepStatus((s) => ({ ...s, [id]: "失败" }));
-          failures.push(`${title}：${String(e)}`);
+          const reason = String(e).slice(0, 60);
+          setDepStatus((s) => ({ ...s, [id]: `失败：${reason}` }));
+          failures.push(`${title}：${reason}`);
         }
       }
     }
@@ -1346,7 +1375,7 @@ function FilePanel({
         ? "已下载到实例 downloads 目录；整合包/世界自动导入尚未接入"
         : "文件已校验并安装到实例") +
         (entry.requiredDeps && entry.requiredDeps.length > 0
-          ? `（前置 ${okCount}/${entry.requiredDeps.filter((id) => depChecked[id] !== false).length} 已装）`
+          ? `（前置 ${okCount}/${entry.requiredDeps.filter((id) => depChecked[id] !== false).length} 通过）`
           : "") +
         (failures.length > 0 ? `；前置失败：${failures.join("；")}` : ""),
     );
@@ -1433,7 +1462,7 @@ function FilePanel({
                     <small>{dep.description}</small>
                   </span>
                   {depStatus[dep.project_id] && (
-                    <small className={depStatus[dep.project_id].includes("失败") ? "dep-status dep-fail" : "dep-status"}>
+                    <small className={depStatus[dep.project_id].startsWith("失败") ? "dep-status dep-fail" : "dep-status"}>
                       {depStatus[dep.project_id]}
                     </small>
                   )}

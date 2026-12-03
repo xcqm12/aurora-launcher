@@ -1,0 +1,12 @@
+[Unit]
+Description=Aurora moddb sync (MC百科 模组 + 整合包)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+Nice=10
+IOSchedulingClass=idle
+ExecStart=/usr/bin/python3 /usr/local/bin/sync-mcmod-db.py --out /www/wwwroot/mc.qlm.org.cn/moddb.json.gz --cache /var/cache/aurora-moddb
+ExecStartPost=/bin/chown www:www /www/wwwroot/mc.qlm.org.cn/moddb.json.gz
+TimeoutStartSec=7200

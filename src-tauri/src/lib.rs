@@ -1125,7 +1125,8 @@ async fn search_modrinth(
         let Some(db) = moddb::moddb_entries(&app).await else {
             return Vec::new();
         };
-        let db_matches = moddb::moddb_lookup(&db, &query);
+        let db_matches =
+            moddb::moddb_lookup(&db, &query, project_type.as_deref());
         let mut names = moddb::collect_english_names(&db_matches);
         // 库里没有精确命中（最高分 < 100）→ 运行时 MC百科搜索兜底。
         // 注意前缀命中（80 分）也算不精确：「背包」会前缀命中一堆
@@ -1133,7 +1134,12 @@ async fn search_modrinth(
         // 这类主模组，所以不能因为 80 分就跳过兜底。兜底的英文名置队首。
         let top_score = db_matches.first().map(|m| m.score).unwrap_or(0);
         if top_score < 100 {
-            let mut live = moddb::mcmod_live_english_names(&app, &query).await;
+            let mut live = moddb::mcmod_live_english_names(
+                &app,
+                &query,
+                project_type.as_deref(),
+            )
+            .await;
             live.extend(names.iter().cloned());
             names = live;
         }
@@ -1186,7 +1192,7 @@ async fn search_modrinth(
     for hit in precise_hits {
         let type_ok = project_type
             .as_deref()
-            .map(|kind| hit.get("project_type").and_then(|v| v.as_str()) == Some(kind))
+            .map(|kind| modrinth_hit_matches_kind(&hit, kind))
             .unwrap_or(true);
         if type_ok {
             results.push(modrinth_hit_to_search_result(&hit, true));
@@ -2181,6 +2187,17 @@ fn modrinth_type(kind: &str) -> Option<&'static str> {
     }
 }
 
+/// 精准命中是否属于当前类型。Modrinth 的数据包在 API 里 project_type
+/// 返回 "mod"（以 datapack loader 发布），但 facets 按 datapack 检索，
+/// 这里按 URL 语义放行。
+fn modrinth_hit_matches_kind(hit: &serde_json::Value, kind: &str) -> bool {
+    let actual = hit
+        .get("project_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    actual == kind || (kind == "datapack" && actual == "mod")
+}
+
 fn modrinth_loader_name(loader: &str) -> Option<&'static str> {
     match loader {
         "fabric" | "legacyfabric" => Some("fabric"),
@@ -2414,27 +2431,37 @@ async fn modrinth_discover(
     // 失败静默——精准匹配是增强，不阻塞常规浏览。
     if contains_cjk(query) {
         if let Some(db) = moddb::moddb_entries(app).await {
-            let db_matches = moddb::moddb_lookup(&db, query);
+            let db_matches =
+                moddb::moddb_lookup(&db, query, Some(project_type));
             let mut names = moddb::collect_english_names(&db_matches);
             // 无精确命中（<100）即兜底：前缀命中（80）会漏掉主模组，
             // 见 search_modrinth 同名注释。
             let top_score = db_matches.first().map(|m| m.score).unwrap_or(0);
             if top_score < 100 {
-                let mut live = moddb::mcmod_live_english_names(app, query).await;
+                let mut live =
+                    moddb::mcmod_live_english_names(app, query, Some(project_type)).await;
                 live.extend(names.iter().cloned());
                 names = live;
             }
             // 同上：精准反查不带版本/加载器 facets，避免把目标模组过滤没。
             let facets = format!("[[\"project_type:{project_type}\"]]");
             let precise_hits = moddb::precise_modrinth_hits(client, &names, Some(facets)).await;
+            let mut precise_items: Vec<DiscoverItem> = Vec::new();
             for hit in precise_hits {
-                if hit.get("project_type").and_then(|v| v.as_str()) != Some(project_type) {
+                if !modrinth_hit_matches_kind(&hit, project_type) {
                     continue;
                 }
                 let item = modrinth_hit_to_discover_item(&hit, project_type, kind, true);
-                if !items.iter().any(|existing| existing.id == item.id) {
-                    items.push(item);
+                if !items.iter().any(|existing| existing.id == item.id)
+                    && !precise_items.iter().any(|existing| existing.id == item.id)
+                {
+                    precise_items.push(item);
                 }
+            }
+            // 精准命中置顶（常规中文搜索常为空或弱相关）
+            if !precise_items.is_empty() {
+                precise_items.extend(items);
+                items = precise_items;
             }
         }
     }

@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""构建 Aurora 模组中文名数据库（自建，来源 MC百科公开分类目录）。
+"""【已弃用】构建 Aurora 模组中文名数据库（旧版：仅分类 24 一个子类）。
+
+新流程用 `scripts/sync-mcmod-db.py`（模组全库 modlist + 整合包 + kind 字段，
+服务端每日定时同步）。本脚本保留作历史参考，不再更新。
+
+原始说明：构建 Aurora 模组中文名数据库（自建，来源 MC百科公开分类目录）。
 
 抓取 https://www.mcmod.cn/class/category/24-{page}.html（模组分类，每页约
 115 条，标题自带「中文名 (English Name)」），生成压缩 JSON：

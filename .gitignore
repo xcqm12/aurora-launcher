@@ -36,3 +36,5 @@ src-tauri/target-fix/
 # moddb builder local artifacts (repo ships only the script)
 build/
 scripts/.dbcache/
+scripts/.syncdb*/
+__pycache__/

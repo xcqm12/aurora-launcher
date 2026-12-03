@@ -19,10 +19,12 @@ use crate::{data_dir, http_client, launcher_user_agent, unix_now};
 
 /// 数据库发布地址（gzip JSON，构建管线生成）。
 const MODDB_URLS: [&str; 5] = [
+    // 自建同步服务（服务端每天自动更新，含模组 + 整合包）优先；
+    // 其余为静态快照兜底。
+    "https://mc.qlm.org.cn/moddb.json.gz",
     "https://mcdles.us.ci/download/moddb.json.gz",
     "https://cdn.jsdelivr.net/gh/xcqm12/aurora-launcher@main/moddb/moddb.json.gz",
     "https://github.com/xcqm12/aurora-launcher/releases/download/v0.7.2/moddb.json.gz",
-    "https://mc.qlm.org.cn/moddb.json.gz",
     "http://mc.qlm.org.cn/moddb.json.gz",
 ];
 /// 超过该时长（秒）后自动刷新（14 天）。
@@ -37,7 +39,10 @@ const MAX_PRECISE: usize = 8;
 const MAX_PER_NAME: usize = 2;
 /// 本机中文名缓存键前缀。改动解析排序/来源时递增，旧缓存自动失效——
 /// 否则升级后 30 天内仍会用旧顺序（「背包」漏掉旅行者/精妙背包）。
-const LIVE_CACHE_NS: &str = "v2:";
+const LIVE_CACHE_NS: &str = "v3:";
+/// 数据库结构版本：2 起条目带 kind（mod/modpack/...）。旧格式库
+/// 只有模组，视为 schema 1，过期前也强制重新下载。
+const MODDB_SCHEMA: u64 = 2;
 
 #[derive(Debug, Clone)]
 pub(crate) struct ModDbEntry {
@@ -45,11 +50,14 @@ pub(crate) struct ModDbEntry {
     wiki_id: u32,
     chinese: String,
     english: Option<String>,
+    /// mod / modpack / resourcepack / datapack / shader（旧库缺省 mod）
+    kind: String,
 }
 
 #[derive(Debug)]
 pub(crate) struct ModDb {
     pub updated: u64,
+    pub schema: u64,
     pub entries: Vec<ModDbEntry>,
 }
 
@@ -79,6 +87,7 @@ fn decode_db(bytes: &[u8]) -> Result<ModDb, String> {
     let value: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("moddb 解析失败：{e}"))?;
     let updated = value.get("updated").and_then(|v| v.as_u64()).unwrap_or(0);
+    let schema = value.get("v").and_then(|v| v.as_u64()).unwrap_or(1);
     let mut entries = Vec::new();
     if let Some(list) = value.get("entries").and_then(|v| v.as_array()) {
         for item in list {
@@ -97,17 +106,28 @@ fn decode_db(bytes: &[u8]) -> Result<ModDb, String> {
                     .and_then(|v| v.as_str())
                     .filter(|v| !v.is_empty())
                     .map(str::to_string),
+                kind: fields
+                    .get(3)
+                    .and_then(|v| v.as_str())
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or("mod")
+                    .to_string(),
             });
         }
     }
     if entries.is_empty() {
         return Err("moddb 内容为空".into());
     }
-    Ok(ModDb { updated, entries })
+    Ok(ModDb {
+        updated,
+        schema,
+        entries,
+    })
 }
 
 fn db_file(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
-    Ok(data_dir(app)?.join("moddb.json"))
+    // v2 文件名让带 kind 的新库独立于旧缓存，升级后必定重新下载。
+    Ok(data_dir(app)?.join("moddb-v2.json"))
 }
 
 fn file_age_secs(path: &std::path::Path) -> u64 {
@@ -151,22 +171,32 @@ pub(crate) async fn moddb_entries(app: &tauri::AppHandle) -> Option<std::sync::A
     let path = db_file(app).ok()?;
     let age = file_age_secs(&path);
 
-    // 内存缓存：文件未超期且已解析过就直接复用。
+    // 内存缓存：文件未超期、schema 达标且已解析过就直接复用。
     if age < REFRESH_SECS {
         if let Some((_, db)) = db_cache().lock().ok()?.clone() {
-            return Some(db);
+            if db.schema >= MODDB_SCHEMA {
+                return Some(db);
+            }
+        }
+        // 本地旧 schema 文件：解析确认后决定是否仍需下载。
+        if let Ok(bytes) = std::fs::read(&path) {
+            if let Ok(db) = decode_db(&bytes) {
+                if db.schema >= MODDB_SCHEMA {
+                    let db = std::sync::Arc::new(db);
+                    *db_cache().lock().ok()? = Some((unix_now(), db.clone()));
+                    return Some(db);
+                }
+            }
         }
     }
 
-    // 超期或缺失：下载刷新；失败则退回本地旧文件。
-    if age >= REFRESH_SECS {
-        if let Ok(bytes) = download_db(app).await {
-            if let Ok(db) = decode_db(&bytes) {
-                let _ = std::fs::write(&path, &bytes);
-                let db = std::sync::Arc::new(db);
-                *db_cache().lock().ok()? = Some((unix_now(), db.clone()));
-                return Some(db);
-            }
+    // 超期、缺失或 schema 过旧：下载刷新；失败则退回本地旧文件。
+    if let Ok(bytes) = download_db(app).await {
+        if let Ok(db) = decode_db(&bytes) {
+            let _ = std::fs::write(&path, &bytes);
+            let db = std::sync::Arc::new(db);
+            *db_cache().lock().ok()? = Some((unix_now(), db.clone()));
+            return Some(db);
         }
     }
 
@@ -223,7 +253,11 @@ fn contains_subslice(haystack: &[char], needle: &[char]) -> bool {
 }
 
 /// 中文精准匹配：按「完全相等 > 前缀 > 包含 > 相似度」打分排序。
-pub(crate) fn moddb_lookup(db: &ModDb, query: &str) -> Vec<PreciseMatch> {
+pub(crate) fn moddb_lookup(
+    db: &ModDb,
+    query: &str,
+    kind: Option<&str>,
+) -> Vec<PreciseMatch> {
     let query_chars: Vec<char> = query.trim().chars().collect();
     if query_chars.is_empty() {
         return Vec::new();
@@ -231,6 +265,7 @@ pub(crate) fn moddb_lookup(db: &ModDb, query: &str) -> Vec<PreciseMatch> {
     let mut matches: Vec<PreciseMatch> = db
         .entries
         .iter()
+        .filter(|entry| kind.map_or(true, |kind| entry.kind == kind))
         .filter_map(|entry| {
             let chinese: Vec<char> = entry.chinese.chars().collect();
             let score = match_score(&query_chars, &chinese);
@@ -530,10 +565,14 @@ fn save_live_cache(
 pub(crate) async fn mcmod_live_english_names(
     app: &tauri::AppHandle,
     query: &str,
+    kind: Option<&str>,
 ) -> Vec<String> {
     const TTL_SECS: u64 = 30 * 24 * 3600; // 30 天
     let mut cache = load_live_cache(app);
-    let cache_key = format!("{LIVE_CACHE_NS}{query}");
+    let cache_key = format!(
+        "{LIVE_CACHE_NS}{}:{query}",
+        kind.unwrap_or("all")
+    );
     if let Some((at, names)) = cache.get(&cache_key) {
         if unix_now().saturating_sub(*at) < TTL_SECS && !names.is_empty() {
             return names.clone();
@@ -544,9 +583,13 @@ pub(crate) async fn mcmod_live_english_names(
         Err(_) => return Vec::new(),
     };
     // 优先走自有解析服务（种子库 + 搜索合并，JSON 直出）
+    let mut resolve_params: Vec<(&str, &str)> = vec![("q", query)];
+    if let Some(kind) = kind {
+        resolve_params.push(("kind", kind));
+    }
     let resolve_attempt = client
         .get(MCMOD_RESOLVE_URL)
-        .query(&[("q", query)])
+        .query(&resolve_params)
         .header("User-Agent", launcher_user_agent())
         .timeout(Duration::from_secs(12))
         .send()
@@ -568,6 +611,13 @@ pub(crate) async fn mcmod_live_english_names(
                     return names;
                 }
             }
+        }
+    }
+
+    // 搜索页兜底只覆盖模组；整合包/材质包/数据包/光影靠 /resolve 的种子库。
+    if let Some(kind) = kind {
+        if kind != "mod" {
+            return Vec::new();
         }
     }
 
@@ -671,14 +721,26 @@ mod moddb_tests {
     use super::*;
 
     fn db(entries: &[(&str, &str)]) -> ModDb {
+        db_with_kinds(
+            entries
+                .iter()
+                .map(|(cn, en)| (*cn, *en, "mod"))
+                .collect::<Vec<_>>()
+                .as_slice(),
+        )
+    }
+
+    fn db_with_kinds(entries: &[(&str, &str, &str)]) -> ModDb {
         ModDb {
             updated: 0,
+            schema: 2,
             entries: entries
                 .iter()
-                .map(|(cn, en)| ModDbEntry {
+                .map(|(cn, en, kind)| ModDbEntry {
                     wiki_id: 1,
                     chinese: (*cn).to_string(),
                     english: (!en.is_empty()).then(|| (*en).to_string()),
+                    kind: (*kind).to_string(),
                 })
                 .collect(),
         }
@@ -749,6 +811,87 @@ mod moddb_tests {
         });
     }
 
+    #[test]
+    fn precise_lookup_works_for_pack_types() {
+        // 网络测试：材质包/数据包/光影都能用英文名在对应 facets 下反查到
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let client = reqwest::Client::new();
+            for (name, facet, expected_slug, expect_type) in [
+                ("Better Leaves", "resourcepack", "betterleaves", "resourcepack"),
+                ("Terralith", "datapack", "terralith", "mod"),
+                ("Complementary Shaders", "shader", "complementary-reimagined", "shader"),
+            ] {
+                let facets = format!("[[\"project_type:{facet}\"]]");
+                let hits =
+                    precise_modrinth_hits(&client, &[name.to_string()], Some(facets)).await;
+                assert!(
+                    hits.iter().any(|h| h
+                        .get("slug")
+                        .and_then(|v| v.as_str())
+                        == Some(expected_slug)),
+                    "{name} ({facet}) -> {:?}",
+                    hits.iter()
+                        .map(|h| h.get("slug").and_then(|v| v.as_str()))
+                        .collect::<Vec<_>>()
+                );
+                // Modrinth 对数据包把 project_type 报成 mod，调用方按
+                // modrinth_hit_matches_kind 放行；其余类型应一致。
+                if facet != "datapack" {
+                    assert!(hits.iter().all(|h| h
+                        .get("project_type")
+                        .and_then(|v| v.as_str())
+                        == Some(expect_type)));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn resolve_service_filters_kind() {
+        // 网络测试：材质包/光影走种子库，/resolve 必须按 kind 过滤
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let client = reqwest::Client::new();
+            for (query, kind, expected) in [
+                ("互补光影", "shader", "Complementary Shaders"),
+                ("更好的树叶", "resourcepack", "Better Leaves"),
+            ] {
+                let resp = match client
+                    .get(MCMOD_RESOLVE_URL)
+                    .query(&[("q", query), ("kind", kind)])
+                    .header("User-Agent", launcher_user_agent())
+                    .timeout(Duration::from_secs(15))
+                    .send()
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("skip: resolve service unreachable: {e}");
+                        return;
+                    }
+                };
+                let value: serde_json::Value = resp.json().await.expect("json");
+                assert_eq!(
+                    value.get("kind").and_then(|v| v.as_str()),
+                    Some(kind),
+                    "{query}"
+                );
+                let names: Vec<String> = value
+                    .get("names")
+                    .and_then(|v| v.as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect();
+                assert!(
+                    names.iter().any(|n| n == expected),
+                    "{query} ({kind}) -> {names:?}"
+                );
+            }
+        });
+    }
+
     // 复刻 mcmod_live_english_names 的取数逻辑（该函数依赖 AppHandle）
     async fn mcmod_live_english_names_rt(client: &reqwest::Client, query: &str) -> Vec<String> {
         for base in MCMOD_SEARCH_URLS {
@@ -801,15 +944,25 @@ mod moddb_tests {
     #[test]
     fn decode_gzip_payload() {
         let payload = serde_json::json!({
+            "v": 2u64,
             "updated": 1u64,
-            "count": 2u64,
-            "entries": [[1u64, "旅人标题", "Traveler's Titles"], [2u64, "旅人之路", ""]]
+            "count": 3u64,
+            "entries": [
+                [1u64, "旅人标题", "Traveler's Titles", "mod"],
+                [2u64, "旅人之路", ""],
+                [3u64, "宝可梦整合包", "Pokemon Pack", "modpack"]
+            ]
         });
         let gz = gzip_compress(payload.to_string().as_bytes());
         let db = decode_db(&gz).expect("decode");
-        assert_eq!(db.entries.len(), 2);
+        assert_eq!(db.schema, 2);
+        assert_eq!(db.entries.len(), 3);
         assert_eq!(db.entries[0].english.as_deref(), Some("Traveler's Titles"));
+        assert_eq!(db.entries[0].kind, "mod");
+        // 旧格式（无第 4 列）按 mod 处理
         assert_eq!(db.entries[1].english, None);
+        assert_eq!(db.entries[1].kind, "mod");
+        assert_eq!(db.entries[2].kind, "modpack");
     }
 
     fn gzip_compress(data: &[u8]) -> Vec<u8> {
@@ -828,14 +981,14 @@ mod moddb_tests {
             ("旅人之路", "Pathfinders"),
             ("背包装备", "Backpack"),
         ]);
-        let hits = moddb_lookup(&db, "旅人");
+        let hits = moddb_lookup(&db, "旅人", None);
         // 前缀命中优先，包含其次。
         assert!(hits.len() >= 2);
         assert_eq!(hits[0].entry.chinese, "旅人标题");
         assert_eq!(hits[1].entry.chinese, "旅人之路");
 
         // 旅行标题 → 旅人标题 走相似度（LCS 3/4）。
-        let fuzzy = moddb_lookup(&db, "旅行标题");
+        let fuzzy = moddb_lookup(&db, "旅行标题", None);
         assert!(fuzzy
             .iter()
             .any(|m| m.entry.chinese == "旅人标题" && m.score >= 60));
@@ -844,8 +997,25 @@ mod moddb_tests {
     #[test]
     fn lookup_empty_and_no_match() {
         let db = db(&[("旅人标题", "Traveler's Titles")]);
-        assert!(moddb_lookup(&db, "").is_empty());
-        assert!(moddb_lookup(&db, "工业").is_empty());
+        assert!(moddb_lookup(&db, "", None).is_empty());
+        assert!(moddb_lookup(&db, "工业", None).is_empty());
+    }
+
+    #[test]
+    fn lookup_filters_by_kind() {
+        let db = db_with_kinds(&[
+            ("宝可梦整合包", "Pokemon Pack", "modpack"),
+            ("宝可梦模组", "Pokemon Mod", "mod"),
+            ("宝可梦材质", "Pokemon Pack HD", "resourcepack"),
+        ]);
+        let mods = moddb_lookup(&db, "宝可梦", Some("mod"));
+        assert_eq!(mods.len(), 1);
+        assert_eq!(mods[0].entry.chinese, "宝可梦模组");
+        let packs = moddb_lookup(&db, "宝可梦", Some("modpack"));
+        assert_eq!(packs.len(), 1);
+        assert_eq!(packs[0].entry.chinese, "宝可梦整合包");
+        // 不指定类型时不过滤（兼容旧调用）
+        assert_eq!(moddb_lookup(&db, "宝可梦", None).len(), 3);
     }
 
     #[test]
@@ -855,7 +1025,7 @@ mod moddb_tests {
             ("旅人标题2", "Traveler's Titles"),
             ("旅人装备", "Traveler's Gear"),
         ]);
-        let hits = moddb_lookup(&db, "旅人");
+        let hits = moddb_lookup(&db, "旅人", None);
         let names = collect_english_names(&hits);
         assert_eq!(names, vec!["Traveler's Titles".to_string(), "Traveler's Gear".to_string()]);
     }

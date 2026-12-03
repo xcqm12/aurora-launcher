@@ -74,7 +74,7 @@ node scripts/build-variant.mjs cn            # target/cn（锁区变体）
 
 ## 已知限制
 
-- CurseForge 导入/搜索需要 `console.curseforge.com` 的有效 API Key（中文搜索走 MCIM 镜像免 Key）；镜像或官方接口返回与查询无关的结果时会被整体拒收（CurseForge 对中文检索支持较差，中文搜索推荐用 Modrinth 来源）；Modrinth 中文搜索由 MCIM 简介索引 + 自建 MC百科中文名库（精准匹配，不受当前实例版本过滤限制）双路支撑；中文名库多源分发（分发站 / jsDelivr / GitHub Release），启动器自动择可用源下载并缓存 14 天。
+- CurseForge 导入/搜索需要 `console.curseforge.com` 的有效 API Key（中文搜索走 MCIM 镜像免 Key）；镜像或官方接口返回与查询无关的结果时会被整体拒收（CurseForge 对中文检索支持较差，中文搜索推荐用 Modrinth 来源）；Modrinth 中文搜索由 MCIM 简介索引 + 自建 MC百科中文名库（精准匹配，不受当前实例版本过滤限制）双路支撑；中文名库覆盖模组与整合包（服务端每天自动同步 MC百科；材质包/数据包/光影包走中文名种子），多源分发（自建同步服务 / 分发站 / jsDelivr / GitHub Release），启动器自动择可用源下载并缓存 14 天。
 - 1.21.1 本地 asset index 与版本 JSON 声明不一致时会按严格校验重新下载，属预期行为。
 - LabyMod 4 是独立启动器，只提供官方下载页跳转；LiteLoader 仅支持 ≤1.12.2。
 - 真正的服务端锁区需要部署 region-gate 并只发布网关链接；`cn-restricted` 客户端检查只是提示，可被绕过。
@@ -90,7 +90,7 @@ Aurora 依赖并受益于以下开源项目与公共服务（排名不分先后�
 - [EasyTier](https://github.com/EasyTier/EasyTier) — 去中心化虚拟组网，联机功能的核心。
 - [authlib-injector](https://github.com/yushijinhun/authlib-injector) 与 [LittleSkin](https://littleskin.cn/) — Yggdrasil 外置登录体系。
 - [LRCLIB](https://lrclib.net/) — 开源歌词库，音乐舱歌词的主要来源。
-- [MC百科](https://www.mcmod.cn/) — 模组中文名数据来源（自建中文名搜索库的事实性名称映射，数据版权归 MC百科）。
+- [MC百科](https://www.mcmod.cn/) — 模组与整合包中文名数据来源（自建中文名搜索库的事实性名称映射，数据版权归 MC百科）。
 - [HMCL](https://github.com/HMCL-dev/HMCL)、[PCL2](https://github.com/Hex-Dragon/PCL2) / [PCL-CE](https://github.com/PCL-Community/PCL-CE) — 启动流程、微软设备码登录对齐与联机原理的参考对象。
 - [Tauri](https://tauri.app/) / [Rust](https://www.rust-lang.org/) / [React](https://react.dev/) 及整个开源工具链。
 

@@ -181,6 +181,40 @@
     ["明日方舟", "Arknights"],
     ["蔚蓝档案", "Blue Archive"],
     ["动漫", "Anime"],
-    ["二次元", "Anime"]
+    ["二次元", "Anime"],
+
+    ["保持真实", "Stay True", "resourcepack"],
+    ["信仰32x", "Faithful 32x", "resourcepack"],
+    ["信仰材质", "Faithful 32x", "resourcepack"],
+    ["极简风格", "Bare Bones", "resourcepack"],
+    ["极简材质", "Bare Bones", "resourcepack"],
+    ["更好的树叶", "Better Leaves", "resourcepack"],
+    ["新鲜动画", "Fresh Animations", "resourcepack"],
+    ["暗色模式", "Default Dark Mode", "resourcepack"],
+    ["低火焰", "Low Fire", "resourcepack"],
+    ["透明玻璃", "Clear Glass", "resourcepack"],
+    ["3D材质", "3D Default", "resourcepack"],
+    ["3D默认材质", "3D Default", "resourcepack"],
+    ["增强原版材质", "Xali's Enhanced Vanilla", "resourcepack"],
+
+    ["地形生成", "Terralith", "datapack"],
+    ["超多地形", "Terralith", "datapack"],
+    ["下界扩展", "Incendium", "datapack"],
+    ["末地扩展", "Nullscape", "datapack"],
+    ["地牢与酒馆", "Dungeons and Taverns", "datapack"],
+    ["放大下界", "Amplified Nether", "datapack"],
+    ["城镇与塔楼", "Towns and Towers", "datapack"],
+    ["大陆", "Continents", "datapack"],
+
+    ["光影", "Complementary Shaders", "shader"],
+    ["互补光影", "Complementary Shaders", "shader"],
+    ["bsl光影", "BSL Shaders", "shader"],
+    ["快速光影", "MakeUp - Ultra Fast", "shader"],
+    ["光子光影", "Photon Shaders", "shader"],
+    ["卡帕光影", "Kappa Shader", "shader"],
+    ["体素光影", "Rethinking Voxels", "shader"],
+    ["索拉斯光影", "Solas Shader", "shader"],
+    ["幸福光影", "Bliss Shaders", "shader"],
+    ["疯狂光影", "Insanity Shader", "shader"]
   ]
 }

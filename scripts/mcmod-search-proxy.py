@@ -189,7 +189,9 @@ def resolve(query):
         pass
 
     seed_hits = seed_matches(query)
-    search_hits = search_names(query)
+    # 种子库已够 8 条（如「背包」）就跳过 MC百科抓取：少一次外网往返，
+    # 结果也更稳定；不足时再实时搜索补长尾。
+    search_hits = [] if len(seed_hits) >= MAX_NAMES else search_names(query)
     merged, seen = [], set()
     for cn, en in seed_hits + search_hits:
         if not en or en.lower() in seen:

@@ -245,39 +245,61 @@ pub(crate) fn moddb_lookup(db: &ModDb, query: &str) -> Vec<PreciseMatch> {
 
 /// 用英文名在 Modrinth 官方搜索并保留标题真正命中的结果。
 /// 返回原始 hit JSON（结构与 MCIM/官方搜索一致），供调用方映射。
+/// 并发反查所有英文名（原先逐个串行，4 个请求要 2-4 秒；并发后约 1 秒），
+/// 每个请求限时 8 秒，按传入顺序合并去重。
 pub(crate) async fn precise_modrinth_hits(
     client: &reqwest::Client,
     english_names: &[String],
     facets: Option<String>,
 ) -> Vec<serde_json::Value> {
+    let names: Vec<String> = english_names
+        .iter()
+        .take(MAX_LOOKUPS)
+        .filter(|name| !normalize_name(name).is_empty())
+        .cloned()
+        .collect();
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let client = client.clone();
+    let facets = facets.clone();
+    let tasks: Vec<_> = names
+        .into_iter()
+        .map(|name| {
+            let client = client.clone();
+            let facets = facets.clone();
+            tokio::spawn(async move {
+                let mut request = client
+                    .get("https://api.modrinth.com/v2/search")
+                    .query(&[
+                        ("query", name.as_str()),
+                        ("limit", "6"),
+                        ("index", "relevance"),
+                    ]);
+                if let Some(facets) = facets.as_deref() {
+                    request = request.query(&[("facets", facets)]);
+                }
+                let response = request
+                    .header("User-Agent", launcher_user_agent())
+                    .timeout(Duration::from_secs(8))
+                    .send()
+                    .await
+                    .ok()?;
+                if !response.status().is_success() {
+                    return None;
+                }
+                let value = response.json::<serde_json::Value>().await.ok()?;
+                let name = name;
+                Some((name, value))
+            })
+        })
+        .collect();
+    let results = futures::future::join_all(tasks).await;
     let mut hits = Vec::new();
     let mut seen_ids: Vec<String> = Vec::new();
-    for name in english_names.iter().take(MAX_LOOKUPS) {
-        let normalized = normalize_name(name);
-        if normalized.is_empty() {
-            continue;
-        }
-        let mut request = client
-            .get("https://api.modrinth.com/v2/search")
-            .query(&[
-                ("query", name.as_str()),
-                ("limit", "6"),
-                ("index", "relevance"),
-            ]);
-        if let Some(facets) = facets.as_deref() {
-            request = request.query(&[("facets", facets)]);
-        }
-        let attempt = request
-            .header("User-Agent", launcher_user_agent())
-            .send()
-            .await;
-        let Ok(response) = attempt else { continue };
-        if !response.status().is_success() {
-            continue;
-        }
-        let Ok(value) = response.json::<serde_json::Value>().await else {
-            continue;
-        };
+    for resolved in results {
+        let Ok(Some((name, value))) = resolved else { continue };
+        let normalized = normalize_name(&name);
         let Some(list) = value.get("hits").and_then(|v| v.as_array()) else {
             continue;
         };
@@ -327,10 +349,15 @@ pub(crate) fn collect_english_names(matches: &[PreciseMatch]) -> Vec<String> {
     names
 }
 
-/// MC百科公开搜索页（运行时兜底源）：moddb 库未命中时直连搜索，
-/// 从结果标题提取「中文名 (英文名)」对。站点在国内，直连可用；
+/// MC百科搜索兜底源（按优先级）：
+/// 1. mc.qlm.org.cn 缓存代理（自有服务，nginx 缓存 + 上游会话管理，
+///    国内最快）——/search2/?key=…，响应为 MC百科搜索页 HTML
+/// 2. search.mcmod.cn 直连（备用）
 /// 失败静默返回空，不影响主流程。
-const MCMOD_SEARCH_URL: &str = "https://search.mcmod.cn/s";
+const MCMOD_SEARCH_URLS: [&str; 2] = [
+    "https://mc.qlm.org.cn/search2/",
+    "https://search.mcmod.cn/s",
+];
 
 /// 运行时兜底缓存：query → (时间戳, 英文名列表)。存 data_dir 下，
 /// 防重复外呼；容量小（LRU 简化为按条目数截断）。
@@ -495,26 +522,33 @@ pub(crate) async fn mcmod_live_english_names(
         Ok(c) => c,
         Err(_) => return Vec::new(),
     };
-    let response = client
-        .get(MCMOD_SEARCH_URL)
-        .query(&[
-            ("key", query),
-            ("site", "all"),
-            ("filter", "0"),
-        ])
-        .header("User-Agent", launcher_user_agent())
-        .timeout(Duration::from_secs(12))
-        .send()
-        .await;
-    let Ok(resp) = response else {
-        return Vec::new();
-    };
-    if !resp.status().is_success() {
+    // 依次尝试缓存代理与直连，任一成功即用
+    let mut html = String::new();
+    for base in MCMOD_SEARCH_URLS {
+        let response = client
+            .get(base)
+            .query(&[
+                ("key", query),
+                ("site", "all"),
+                ("filter", "0"),
+            ])
+            .header("User-Agent", launcher_user_agent())
+            .timeout(Duration::from_secs(12))
+            .send()
+            .await;
+        let Ok(resp) = response else { continue };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(text) = resp.text().await else { continue };
+        if text.contains("class/") {
+            html = text;
+            break;
+        }
+    }
+    if html.is_empty() {
         return Vec::new();
     }
-    let Ok(html) = resp.text().await else {
-        return Vec::new();
-    };
     let parsed = parse_mcmod_search_html(&html, 8);
     // 只保留带英文名的条目（能反查 Modrinth），按出现顺序限量
     let names: Vec<String> = parsed

@@ -1115,66 +1115,79 @@ async fn search_modrinth(
     game_version: Option<String>,
 ) -> Result<Vec<SearchResult>, String> {
     let client = http_client(&app)?;
-    let mut last_error = String::new();
-    let mut response: Option<serde_json::Value> = None;
-    for url in modrinth_search_candidates(&query) {
-        let mut request = client
-            .get(&url)
-            .query(&[("query", query.as_str()), ("limit", "24")]);
-        if let Some(kind) = project_type.as_deref() {
-            request = request.query(&[("facets", format!("[[\"project_type:{}\"]]", kind))]);
+
+    // 精准反查（moddb 库 + MC百科兜底 + Modrinth 并发反查）与主搜索
+    // 并行执行，总耗时取两者较大值而非相加。
+    let precise_fut = async {
+        if !contains_cjk(&query) {
+            return Vec::new();
         }
-        if let Some(version) = game_version.as_deref() {
-            request = request.query(&[("facets", format!("[[\"versions:{}\"]]", version))]);
+        let Some(db) = moddb::moddb_entries(&app).await else {
+            return Vec::new();
+        };
+        let db_matches = moddb::moddb_lookup(&db, &query);
+        let mut names = moddb::collect_english_names(&db_matches);
+        // 库里没有精确/前缀级命中（最高分 < 80，只有「包含/相似」这类弱匹配）
+        // → 运行时直连 MC百科搜索兜底，英文名置于队首优先反查
+        let top_score = db_matches.first().map(|m| m.score).unwrap_or(0);
+        if top_score < 80 {
+            let mut live = moddb::mcmod_live_english_names(&app, &query).await;
+            live.extend(names.iter().cloned());
+            names = live;
         }
-        match request
-            .header("User-Agent", launcher_user_agent())
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => match resp.json::<serde_json::Value>().await {
-                Ok(value) => {
-                    response = Some(value);
-                    break;
-                }
+        // 精准反查只带 project_type、不带版本：目标模组可能不支持当前
+        // 实例版本（如 1.20.1 实例搜 1.21.x 的 Traveler's Titles），
+        // 用户看到精准命中后再自行切版本；带版本 facets 会把它过滤没。
+        let facets = project_type
+            .as_deref()
+            .map(|kind| format!("[[\"project_type:{kind}\"]]"));
+        moddb::precise_modrinth_hits(&client, &names, facets).await
+    };
+    let main_fut = async {
+        let mut last_error = String::new();
+        let mut response: Option<serde_json::Value> = None;
+        for url in modrinth_search_candidates(&query) {
+            let mut request = client
+                .get(&url)
+                .query(&[("query", query.as_str()), ("limit", "24")]);
+            if let Some(kind) = project_type.as_deref() {
+                request = request.query(&[("facets", format!("[[\"project_type:{}\"]]", kind))]);
+            }
+            if let Some(version) = game_version.as_deref() {
+                request = request.query(&[("facets", format!("[[\"versions:{}\"]]", version))]);
+            }
+            match request
+                .header("User-Agent", launcher_user_agent())
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => match resp.json::<serde_json::Value>().await {
+                    Ok(value) => {
+                        response = Some(value);
+                        break;
+                    }
+                    Err(error) => last_error = error.to_string(),
+                },
+                Ok(resp) => last_error = format!("HTTP {}", resp.status().as_u16()),
                 Err(error) => last_error = error.to_string(),
-            },
-            Ok(resp) => last_error = format!("HTTP {}", resp.status().as_u16()),
-            Err(error) => last_error = error.to_string(),
+            }
         }
-    }
-    let response =
-        response.ok_or_else(|| format!("Modrinth 搜索失败：{last_error}"))?;
+        (response, last_error)
+    };
+    let (precise_hits, (response, last_error)) = tokio::join!(precise_fut, main_fut);
+    let response = match response {
+        Some(value) => value,
+        None => return Err(format!("Modrinth 搜索失败：{last_error}")),
+    };
     let mut results: Vec<SearchResult> = Vec::new();
-    // 中文精准匹配：自建中文名库反查 Modrinth（见 moddb.rs），命中置顶。
-    // 失败静默——精准匹配是增强，不阻塞常规搜索。
-    if contains_cjk(&query) {
-        if let Some(db) = moddb::moddb_entries(&app).await {
-            let db_matches = moddb::moddb_lookup(&db, &query);
-            let mut names = moddb::collect_english_names(&db_matches);
-            // 库里没有精确/前缀级命中（最高分 < 80，只有「包含/相似」这类弱匹配）
-            // → 运行时直连 MC百科搜索兜底，英文名置于队首优先反查
-            let top_score = db_matches.first().map(|m| m.score).unwrap_or(0);
-            if top_score < 80 {
-                let mut live = moddb::mcmod_live_english_names(&app, &query).await;
-                live.extend(names.iter().cloned());
-                names = live;
-            }
-            // 精准反查只带 project_type、不带版本：目标模组可能不支持当前
-            // 实例版本（如 1.20.1 实例搜 1.21.x 的 Traveler's Titles），
-            // 用户看到精准命中后再自行切版本；带版本 facets 会把它过滤没。
-            let facets = project_type
-                .as_deref()
-                .map(|kind| format!("[[\"project_type:{kind}\"]]"));
-            for hit in moddb::precise_modrinth_hits(&client, &names, facets).await {
-                let type_ok = project_type
-                    .as_deref()
-                    .map(|kind| hit.get("project_type").and_then(|v| v.as_str()) == Some(kind))
-                    .unwrap_or(true);
-                if type_ok {
-                    results.push(modrinth_hit_to_search_result(&hit, true));
-                }
-            }
+    // 中文精准命中置顶（自建中文名库反查，见 moddb.rs）；失败静默。
+    for hit in precise_hits {
+        let type_ok = project_type
+            .as_deref()
+            .map(|kind| hit.get("project_type").and_then(|v| v.as_str()) == Some(kind))
+            .unwrap_or(true);
+        if type_ok {
+            results.push(modrinth_hit_to_search_result(&hit, true));
         }
     }
     for x in response.get("hits").and_then(|v| v.as_array()).into_iter().flatten() {

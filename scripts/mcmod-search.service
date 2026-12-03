@@ -1,0 +1,11 @@
+[Unit]
+Description=MCmod search cache proxy (Aurora moddb runtime fallback)
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/python2 /usr/local/bin/mcmod-search-proxy.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

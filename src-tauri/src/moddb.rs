@@ -9,7 +9,7 @@
 
 use flate2::read::GzDecoder;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::Read,
     sync::{Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -35,6 +35,9 @@ const MAX_LOOKUPS: usize = 8;
 const MAX_PRECISE: usize = 8;
 /// 每个英文名最多贡献的命中条数（避免单一模组的衍生变体挤满列表）。
 const MAX_PER_NAME: usize = 2;
+/// 本机中文名缓存键前缀。改动解析排序/来源时递增，旧缓存自动失效——
+/// 否则升级后 30 天内仍会用旧顺序（「背包」漏掉旅行者/精妙背包）。
+const LIVE_CACHE_NS: &str = "v2:";
 
 #[derive(Debug, Clone)]
 pub(crate) struct ModDbEntry {
@@ -492,7 +495,11 @@ fn load_live_cache(app: &tauri::AppHandle) -> HashMap<String, (u64, Vec<String>)
     let Ok(text) = std::fs::read_to_string(&path) else {
         return HashMap::new();
     };
-    serde_json::from_str(&text).unwrap_or_default()
+    let mut cache: HashMap<String, (u64, Vec<String>)> =
+        serde_json::from_str(&text).unwrap_or_default();
+    // 丢弃旧命名空间的条目（解析逻辑升级后不再可信）
+    cache.retain(|key, _| key.starts_with(LIVE_CACHE_NS));
+    cache
 }
 
 fn save_live_cache(
@@ -526,7 +533,8 @@ pub(crate) async fn mcmod_live_english_names(
 ) -> Vec<String> {
     const TTL_SECS: u64 = 30 * 24 * 3600; // 30 天
     let mut cache = load_live_cache(app);
-    if let Some((at, names)) = cache.get(query) {
+    let cache_key = format!("{LIVE_CACHE_NS}{query}");
+    if let Some((at, names)) = cache.get(&cache_key) {
         if unix_now().saturating_sub(*at) < TTL_SECS && !names.is_empty() {
             return names.clone();
         }
@@ -555,7 +563,7 @@ pub(crate) async fn mcmod_live_english_names(
                     .take(MAX_LOOKUPS)
                     .collect();
                 if !names.is_empty() {
-                    cache.insert(query.to_string(), (unix_now(), names.clone()));
+                    cache.insert(cache_key, (unix_now(), names.clone()));
                     save_live_cache(app, &cache);
                     return names;
                 }
@@ -642,14 +650,16 @@ pub(crate) async fn mcmod_live_english_names(
         }
     };
     parsed.sort_by_key(|(_, cn, _)| (rank(cn), cn.chars().count()));
-    // 只保留带英文名的条目（能反查 Modrinth），限量
+    // 只保留带英文名的条目（能反查 Modrinth），英文名去重后限量
+    let mut seen = HashSet::new();
     let names: Vec<String> = parsed
         .iter()
         .filter_map(|(_, _, en)| en.clone())
+        .filter(|en| seen.insert(en.to_lowercase()))
         .take(MAX_LOOKUPS)
         .collect();
     if !names.is_empty() {
-        cache.insert(query.to_string(), (unix_now(), names.clone()));
+        cache.insert(cache_key, (unix_now(), names.clone()));
         save_live_cache(app, &cache);
     }
     names

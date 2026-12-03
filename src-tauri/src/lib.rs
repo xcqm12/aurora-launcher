@@ -336,6 +336,25 @@ pub(crate) fn http_client(app: &tauri::AppHandle) -> Result<reqwest::Client, Str
     build_client(&read_settings(app).proxy)
 }
 
+/// 更新下载等大文件专用客户端：共用客户端 45s 整体超时会卡死慢速
+/// 国际链路（本机实测 GitHub 资产 ~50-90KB/s，7.2MiB 需要 90-150s），
+/// 这里放宽整体超时、保留连接超时，代理设置照常生效。
+pub(crate) fn http_client_long(
+    app: &tauri::AppHandle,
+    total_secs: u64,
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .user_agent(&launcher_user_agent())
+        .timeout(Duration::from_secs(total_secs))
+        .connect_timeout(Duration::from_secs(15));
+    let proxy = normalized_proxy(&read_settings(app).proxy)?;
+    if !proxy.is_empty() {
+        builder =
+            builder.proxy(reqwest::Proxy::all(&proxy).map_err(|e| format!("代理配置失败：{e}"))?);
+    }
+    builder.build().map_err(|e| e.to_string())
+}
+
 /// 可选的 GitHub API 令牌：绕开匿名 60 次/小时的限流（认证后 5000/h）。
 /// 优先运行时环境变量 `AURORA_GITHUB_TOKEN`，其次编译期注入（option_env!，
 /// 与 AURORA_REGION_LOCK 同一模式）；都没有返回 None，请求保持匿名。

@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use tauri::Emitter;
 
-use crate::{data_dir, download_bytes_retry, github_api_request, http_client};
+use crate::{data_dir, github_api_request};
 
 const LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/xcqm12/aurora-launcher/releases/latest";
@@ -105,7 +105,7 @@ fn updates_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 
 #[tauri::command]
 pub(crate) async fn check_for_update(app: tauri::AppHandle) -> Result<UpdateCheck, String> {
-    let client = http_client(&app)?;
+    let client = crate::http_client(&app)?;
     let response = github_api_request(&client, LATEST_RELEASE_API)
         .send()
         .await
@@ -230,28 +230,16 @@ pub(crate) async fn download_update(
     }
     let filename = safe_name.clone();
     let emitter = app.clone();
-    let client = http_client(&app)?;
-    let total_hint = if size > 0 { size } else { 0 };
-    let bytes = download_bytes_retry(
-        || github_api_request(&client, &url),
-        "更新下载",
-        3,
-        move |downloaded, total| {
-            let _ = emitter.emit(
-                "update-progress",
-                UpdateProgress {
-                    filename: filename.clone(),
-                    downloaded,
-                    total: if total > 0 { total } else { total_hint },
-                },
-            );
-        },
+    let client = crate::http_client_long(&app, UPDATE_DOWNLOAD_TIMEOUT_SECS)?;
+    let (downloaded, digest) = download_update_file(
+        &client,
+        &url,
+        &target,
+        size,
+        &filename,
+        &emitter,
     )
     .await?;
-    if bytes.len() > 512 * 1024 * 1024 {
-        return Err("更新文件超过 512 MiB 安全上限".into());
-    }
-    let digest = hex::encode(Sha256::digest(&bytes));
     if let Some(expected) = sha256
         .as_deref()
         .map(str::trim)
@@ -259,18 +247,195 @@ pub(crate) async fn download_update(
         .map(|value| value.to_lowercase())
     {
         if digest != expected {
+            // 哈希不匹配说明内容损坏：清掉 part 与旧产物，让用户重下。
+            let _ = std::fs::remove_file(part_path(&target));
             let _ = std::fs::remove_file(&target);
             return Err(format!(
                 "更新文件 SHA256 校验失败（期望 {expected}，实际 {digest}）"
             ));
         }
     }
-    std::fs::write(&target, &bytes).map_err(|e| format!("更新文件写入失败：{e}"))?;
+    std::fs::rename(part_path(&target), &target)
+        .map_err(|e| format!("更新文件写入失败：{e}"))?;
     Ok(UpdateDownload {
         path: target.display().to_string(),
         sha256: digest,
-        size: bytes.len() as u64,
+        size: downloaded,
     })
+}
+
+/// 更新下载整体超时（秒）：慢速链路 7MiB 级资产需要数分钟。
+const UPDATE_DOWNLOAD_TIMEOUT_SECS: u64 = 600;
+/// 单文件安全上限。
+const UPDATE_MAX_BYTES: u64 = 512 * 1024 * 1024;
+/// 断点续传重试次数。
+const UPDATE_ATTEMPTS: usize = 5;
+
+fn part_path(target: &std::path::Path) -> std::path::PathBuf {
+    let mut name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    name.push_str(".part");
+    target.with_file_name(name)
+}
+
+/// 文件式下载（支持 HTTP Range 断点续传）：进度写入 `target.part`，
+/// 流式喂 SHA-256，整个 45s 全局超时卡死慢速链路的问题由此绕开
+/// （专用客户端 600s + 续传从已收字节继续）。返回 (字节数, sha256hex)。
+async fn download_update_file(
+    client: &reqwest::Client,
+    url: &str,
+    target: &std::path::Path,
+    size_hint: u64,
+    filename: &str,
+    emitter: &tauri::AppHandle,
+) -> Result<(u64, String), String> {
+    use std::io::Write;
+    let part = part_path(target);
+    let emit = |downloaded: u64, total: u64| {
+        let _ = emitter.emit(
+            "update-progress",
+            UpdateProgress {
+                filename: filename.to_string(),
+                downloaded,
+                total: if total > 0 { total } else { size_hint },
+            },
+        );
+    };
+
+    // 已有 part：续传（长度超上限则丢弃重来）。
+    let mut received: u64 = match std::fs::metadata(&part) {
+        Ok(meta) if meta.len() <= UPDATE_MAX_BYTES => meta.len(),
+        _ => {
+            let _ = std::fs::remove_file(&part);
+            0
+        }
+    };
+    // part 已完整（上次流结束但校验/改名前中断）：直接哈希返回。
+    if size_hint > 0 && received == size_hint && received > 0 {
+        let digest = hash_file(&part)?;
+        return Ok((received, digest));
+    }
+
+    let mut last_error = String::new();
+    for attempt in 1..=UPDATE_ATTEMPTS {
+        if attempt > 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(
+                600 * attempt as u64,
+            ))
+            .await;
+        }
+        let mut request = github_api_request(client, url);
+        if received > 0 {
+            request = request.header("Range", format!("bytes={received}-"));
+        }
+        let response = match request.send().await {
+            Ok(item) => item,
+            Err(error) => {
+                last_error = error.to_string();
+                continue;
+            }
+        };
+        let status = response.status();
+        if status.as_u16() == 416 {
+            // Range 起点越界（远端文件变小）：丢弃 part 重来。
+            received = 0;
+            let _ = std::fs::remove_file(&part);
+            last_error = "HTTP 416".into();
+            continue;
+        }
+        if !status.is_success() {
+            last_error = format!("HTTP {}", status.as_u16());
+            if (400..500).contains(&status.as_u16()) && status.as_u16() != 416 {
+                return Err(format!("更新下载失败：{last_error}"));
+            }
+            continue;
+        }
+        let resumed = status.as_u16() == 206;
+        if !resumed && received > 0 {
+            // 服务器不支持 Range（200 全量）：重开。
+            received = 0;
+            let _ = std::fs::remove_file(&part);
+        }
+        let total = response
+            .content_length()
+            .map(|len| len + received)
+            .unwrap_or(size_hint);
+        let mut hasher = Sha256::new();
+        let mut file = if resumed && received > 0 {
+            // 把已收部分喂进哈希，续写 part。
+            let existing = std::fs::read(&part)
+                .map_err(|e| format!("续传临时文件读取失败：{e}"))?;
+            hasher.update(&existing);
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&part)
+                .map_err(|e| format!("续传临时文件打开失败：{e}"))?
+        } else {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&part)
+                .map_err(|e| format!("更新临时文件创建失败：{e}"))?
+        };
+        let mut response = response;
+        let mut chunk_error: Option<String> = None;
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    if let Err(e) = file.write_all(&chunk) {
+                        chunk_error = Some(format!("更新临时文件写入失败：{e}"));
+                        break;
+                    }
+                    hasher.update(&chunk);
+                    received += chunk.len() as u64;
+                    if received > UPDATE_MAX_BYTES {
+                        chunk_error = Some("更新文件超过 512 MiB 安全上限".into());
+                        break;
+                    }
+                    emit(received, total);
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    chunk_error = Some(error.to_string());
+                    break;
+                }
+            }
+        }
+        drop(file);
+        match chunk_error {
+            None => {
+                let digest = hex::encode(hasher.finalize());
+                emit(received, total);
+                return Ok((received, digest));
+            }
+            Some(error) => {
+                // part 保留，下一轮从 received 继续。
+                last_error = error;
+            }
+        }
+    }
+    Err(format!("更新下载失败（已尝试 {UPDATE_ATTEMPTS} 次）：{last_error}"))
+}
+
+fn hash_file(path: &std::path::Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("更新临时文件读取失败：{e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("更新临时文件读取失败：{e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 #[tauri::command]

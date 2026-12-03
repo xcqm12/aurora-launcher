@@ -12,7 +12,7 @@ use std::{
     collections::{HashMap, HashSet},
     io::Read,
     sync::{Mutex, OnceLock},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, UNIX_EPOCH},
 };
 
 use crate::{data_dir, http_client, launcher_user_agent, unix_now};

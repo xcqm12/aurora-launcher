@@ -9,9 +9,10 @@
 
 use flate2::read::GzDecoder;
 use std::{
+    collections::HashMap,
     io::Read,
     sync::{Mutex, OnceLock},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use crate::{data_dir, http_client, launcher_user_agent, unix_now};
@@ -326,6 +327,209 @@ pub(crate) fn collect_english_names(matches: &[PreciseMatch]) -> Vec<String> {
     names
 }
 
+/// MC百科公开搜索页（运行时兜底源）：moddb 库未命中时直连搜索，
+/// 从结果标题提取「中文名 (英文名)」对。站点在国内，直连可用；
+/// 失败静默返回空，不影响主流程。
+const MCMOD_SEARCH_URL: &str = "https://search.mcmod.cn/s";
+
+/// 运行时兜底缓存：query → (时间戳, 英文名列表)。存 data_dir 下，
+/// 防重复外呼；容量小（LRU 简化为按条目数截断）。
+fn live_cache_file(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    Ok(data_dir(app)?.join("moddb-live-cache.json"))
+}
+
+/// 从 MC百科搜索结果标题提取中文名与括号内英文名：
+/// `<em>旅行</em>者背包 (Traveler's Backpack)` → (旅行者背包, Traveler's Backpack)
+fn parse_mcmod_title(raw: &str) -> Option<(String, Option<String>)> {
+    let stripped = re_strip_tags(raw);
+    let title = stripped.trim();
+    if title.is_empty() {
+        return None;
+    }
+    let has_cjk = title.chars().any(|c| {
+        matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF)
+    });
+    if !has_cjk {
+        return None; // 无中文名的条目对中文精准匹配无价值
+    }
+    // 提取括号内英文名
+    let mut chinese = title.to_string();
+    let mut english = None;
+    if let Some(pos) = title.rfind('(') {
+        let tail = &title[pos + 1..];
+        if let Some(end) = tail.find(')') {
+            let inner = tail[..end].trim();
+            if !inner.is_empty() && inner.chars().all(|c| c.is_ascii()) {
+                english = Some(inner.to_string());
+                chinese = title[..pos].trim().to_string();
+            }
+        }
+    }
+    // 去掉 [缩写] 前缀（如 [SBP] 精妙背包）
+    let cn_trimmed = {
+        let t = chinese.trim();
+        match t.find(']') {
+            Some(i) if t.starts_with('[') => t[i + 1..].trim().to_string(),
+            _ => t.to_string(),
+        }
+    };
+    if cn_trimmed.is_empty() {
+        return None;
+    }
+    Some((cn_trimmed, english))
+}
+
+fn re_strip_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_tag = false;
+    for c in s.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// 解析 MC百科搜索页 HTML，返回 (wiki_id, 中文名, 英文名) 列表。
+fn parse_mcmod_search_html(html: &str, max: usize) -> Vec<(u32, String, Option<String>)> {
+    let mut out: Vec<(u32, String, Option<String>)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    // 匹配 <a ... href=".../class/{id}.html" ...>标题(可能含内嵌标签)</a>
+    let bytes = html.as_bytes();
+    let mut idx = 0usize;
+    while idx + 12 < bytes.len() && out.len() < max {
+        // 找下一个 class/ 链接
+        let rel = match html[idx..].find("/class/") {
+            Some(p) => idx + p,
+            None => break,
+        };
+        // 提取 id
+        let id_start = rel + "/class/".len();
+        let id_end = match html[id_start..].find(".html") {
+            Some(p) => id_start + p,
+            None => {
+                idx = rel + 7;
+                continue;
+            }
+        };
+        let id: u32 = match html[id_start..id_end].parse() {
+            Ok(v) => v,
+            Err(_) => {
+                idx = id_end;
+                continue;
+            }
+        };
+        // 找到 </a> 前的标题文本
+        let after = id_end + ".html".len();
+        let close = match html[after..].find("</a>") {
+            Some(p) => after + p,
+            None => break,
+        };
+        let anchor_html = &html[after..close];
+        // 只处理指向 mcmod.cn class 页的锚点（避免同页其他链接）
+        if let Some(gt) = anchor_html.find('>') {
+            let raw_title = &anchor_html[gt + 1..];
+            if let Some((cn, en)) = parse_mcmod_title(raw_title) {
+                if seen.insert(id) {
+                    out.push((id, cn, en));
+                }
+            }
+        }
+        idx = close + 4;
+    }
+    out
+}
+
+/// 读取/写入运行时兜底缓存。
+fn load_live_cache(app: &tauri::AppHandle) -> HashMap<String, (u64, Vec<String>)> {
+    let path = match live_cache_file(app) {
+        Ok(p) => p,
+        Err(_) => return HashMap::new(),
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return HashMap::new();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+fn save_live_cache(
+    app: &tauri::AppHandle,
+    cache: &HashMap<String, (u64, Vec<String>)>,
+) {
+    let Ok(path) = live_cache_file(app) else {
+        return;
+    };
+    // 简单容量控制：超过 300 条丢弃最旧的一半
+    let mut cache = cache.clone();
+    if cache.len() > 300 {
+        let mut keys: Vec<(u64, String)> =
+            cache.iter().map(|(k, (t, _))| (*t, k.clone())).collect();
+        keys.sort();
+        let drop = keys.len() / 2;
+        for (_, k) in keys.into_iter().take(drop) {
+            cache.remove(&k);
+        }
+    }
+    if let Ok(text) = serde_json::to_string(&cache) {
+        let _ = std::fs::write(&path, text);
+    }
+}
+
+/// moddb 库未命中时的运行时兜底：直连 MC百科搜索，返回英文名列表
+/// （供 Modrinth 反查）。结果写入本地缓存，命中过的查询不再外呼。
+pub(crate) async fn mcmod_live_english_names(
+    app: &tauri::AppHandle,
+    query: &str,
+) -> Vec<String> {
+    const TTL_SECS: u64 = 30 * 24 * 3600; // 30 天
+    let mut cache = load_live_cache(app);
+    if let Some((at, names)) = cache.get(query) {
+        if unix_now().saturating_sub(*at) < TTL_SECS && !names.is_empty() {
+            return names.clone();
+        }
+    }
+    let client = match http_client(app) {
+        Ok(c) => c,
+        Err(_) => return Vec::new(),
+    };
+    let response = client
+        .get(MCMOD_SEARCH_URL)
+        .query(&[
+            ("key", query),
+            ("site", "all"),
+            ("filter", "0"),
+        ])
+        .header("User-Agent", launcher_user_agent())
+        .timeout(Duration::from_secs(12))
+        .send()
+        .await;
+    let Ok(resp) = response else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(html) = resp.text().await else {
+        return Vec::new();
+    };
+    let parsed = parse_mcmod_search_html(&html, 8);
+    // 只保留带英文名的条目（能反查 Modrinth），按出现顺序限量
+    let names: Vec<String> = parsed
+        .iter()
+        .filter_map(|(_, _, en)| en.clone())
+        .take(MAX_LOOKUPS)
+        .collect();
+    if !names.is_empty() {
+        cache.insert(query.to_string(), (unix_now(), names.clone()));
+        save_live_cache(app, &cache);
+    }
+    names
+}
+
+
 #[cfg(test)]
 mod moddb_tests {
     use super::*;
@@ -342,6 +546,36 @@ mod moddb_tests {
                 })
                 .collect(),
         }
+    }
+
+
+    #[test]
+    fn parse_mcmod_search_html_extracts_cn_en() {
+        // 依据真实搜索页结构（标题含 <em> 高亮与 [缩写] 前缀）
+        let html = r#"<div class="search-result-list">
+        <a target="_blank" href="https://www.mcmod.cn/class/1732.html"><em>旅行</em>者背包 (Traveler's Backpack)</a>
+        <a target="_blank" href="https://www.mcmod.cn/class/3739.html">[SBP] <em>精妙</em>背包 (Sophisticated Backpacks)</a>
+        <a target="_blank" href="https://www.mcmod.cn/class/21883.html">Polymorphic Traveler's Backpack</a>
+        <a href="/news/1.html">某新闻 (Not A Mod)</a>
+        </div>"#;
+        let hits = parse_mcmod_search_html(html, 8);
+        assert_eq!(hits.len(), 2, "无中文标题与新闻链接应被过滤");
+        assert_eq!(hits[0], (1732, "旅行者背包".to_string(), Some("Traveler's Backpack".to_string())));
+        assert_eq!(hits[1], (3739, "精妙背包".to_string(), Some("Sophisticated Backpacks".to_string())));
+    }
+
+    #[test]
+    fn parse_mcmod_title_strips_prefix_and_extracts_english() {
+        assert_eq!(
+            parse_mcmod_title("[SBP] 精妙背包 (Sophisticated Backpacks)"),
+            Some(("精妙背包".to_string(), Some("Sophisticated Backpacks".to_string())))
+        );
+        assert_eq!(
+            parse_mcmod_title("旅行者背包 (Traveler's Backpack)"),
+            Some(("旅行者背包".to_string(), Some("Traveler's Backpack".to_string())))
+        );
+        assert_eq!(parse_mcmod_title("Stack Size Tweaks"), None); // 无中文
+        assert_eq!(parse_mcmod_title(""), None);
     }
 
 

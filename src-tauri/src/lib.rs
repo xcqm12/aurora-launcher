@@ -1707,6 +1707,21 @@ fn is_allowed_modrinth_download_url(parsed: &reqwest::Url) -> bool {
     parsed.scheme() == "https" && host
 }
 
+/// Modrinth 文件下载候选：官方 CDN 直链优先；被墙/限速时切自建
+/// `/modrinth-cdn/` 反代（nginx 缓存 24h，jar 不可变）。
+fn modrinth_download_candidates(url: &str) -> Vec<String> {
+    let mut out = vec![url.to_string()];
+    if let Some(rest) = url
+        .strip_prefix("https://cdn.modrinth.com/")
+        .or_else(|| url.strip_prefix("https://modrinth.com/"))
+    {
+        out.push(format!("{MODRINTH_MIRROR_URL_CDN}/{rest}"));
+    }
+    out
+}
+
+const MODRINTH_MIRROR_URL_CDN: &str = "https://mc.qlm.org.cn/modrinth-cdn";
+
 async fn verified_modrinth_bytes(
     app: &tauri::AppHandle,
     file: &ResourceFile,
@@ -1716,20 +1731,33 @@ async fn verified_modrinth_bytes(
     if !is_allowed_modrinth_download_url(&parsed) {
         return Err("下载地址不是受支持的 Modrinth HTTPS 来源".into());
     }
-    let bytes =
-        verified_bytes_streaming(app, client, parsed, file.size, &file.filename).await?;
-    if let Some(expected) = file.hashes.get("sha512").and_then(|v| v.as_str()) {
-        use sha2::{Digest, Sha512};
-        if hex::encode(Sha512::digest(&bytes)) != expected.to_lowercase() {
-            return Err("SHA-512 校验失败".into());
-        }
-    } else if let Some(expected) = file.hashes.get("sha1").and_then(|v| v.as_str()) {
-        use sha1::{Digest, Sha1};
-        if hex::encode(Sha1::digest(&bytes)) != expected.to_lowercase() {
-            return Err("SHA-1 校验失败".into());
+    let mut last_error = String::new();
+    for candidate in modrinth_download_candidates(&file.url) {
+        let parsed = match reqwest::Url::parse(&candidate) {
+            Ok(u) => u,
+            Err(_) => continue,
+        };
+        match verified_bytes_streaming(app, client, parsed, file.size, &file.filename).await {
+            Ok(bytes) => {
+                if let Some(expected) = file.hashes.get("sha512").and_then(|v| v.as_str()) {
+                    use sha2::{Digest, Sha512};
+                    if hex::encode(Sha512::digest(&bytes)) != expected.to_lowercase() {
+                        last_error = "SHA-512 校验失败".into();
+                        continue;
+                    }
+                } else if let Some(expected) = file.hashes.get("sha1").and_then(|v| v.as_str()) {
+                    use sha1::{Digest, Sha1};
+                    if hex::encode(Sha1::digest(&bytes)) != expected.to_lowercase() {
+                        last_error = "SHA-1 校验失败".into();
+                        continue;
+                    }
+                }
+                return Ok(bytes);
+            }
+            Err(error) => last_error = error,
         }
     }
-    Ok(bytes.to_vec())
+    Err(last_error)
 }
 
 #[tauri::command]
@@ -3770,6 +3798,28 @@ pub fn smoke_launch(
     };
     let result = tauri::async_runtime::block_on(launch::smoke(&context, seconds));
     result
+}
+
+#[cfg(test)]
+mod modrinth_download_tests {
+    use super::*;
+
+    #[test]
+    fn download_candidates_include_cdn_mirror() {
+        let url = "https://cdn.modrinth.com/data/nmoqTijg/versions/X/x.jar";
+        let cands = modrinth_download_candidates(url);
+        assert_eq!(cands.len(), 2);
+        assert_eq!(cands[0], url);
+        assert_eq!(
+            cands[1],
+            "https://mc.qlm.org.cn/modrinth-cdn/data/nmoqTijg/versions/X/x.jar"
+        );
+    }
+
+    #[test]
+    fn download_candidates_single_for_unknown_host() {
+        assert_eq!(modrinth_download_candidates("https://example.com/a.jar").len(), 1);
+    }
 }
 
 #[cfg(test)]

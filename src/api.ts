@@ -37,6 +37,10 @@ export type ResourceFile = {
   size: number;
   hashes: Record<string, string>;
 };
+export type VersionDependency = {
+  project_id: string;
+  dependency_type: string;
+};
 export type ResourceVersion = {
   id: string;
   name: string;
@@ -44,6 +48,14 @@ export type ResourceVersion = {
   game_versions: string[];
   loaders: string[];
   files: ResourceFile[];
+  dependencies?: VersionDependency[];
+};
+export type DependencyInfo = {
+  project_id: string;
+  slug: string;
+  title: string;
+  description: string;
+  icon_url?: string;
 };
 export type CurseForgeFile = {
   id: number;
@@ -399,6 +411,8 @@ export const api = {
     invoke<string>("install_modrinth_file", payload),
   downloadModrinthFile: (payload: { instanceId: string; file: ResourceFile }) =>
     invoke<string>("download_modrinth_file", payload),
+  modrinthDependencySummaries: (ids: string[]) =>
+    invoke<DependencyInfo[]>("modrinth_dependency_summaries", { ids }),
   modrinthVersions: (projectId: string, gameVersion?: string, loader?: string) =>
     invoke<ResourceVersion[]>("modrinth_versions", { projectId, gameVersion, loader }),
   loaderVersions: (id: string, gameVersion: string) =>

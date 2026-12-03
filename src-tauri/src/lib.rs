@@ -20,7 +20,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::{Emitter, Manager};
@@ -219,7 +219,16 @@ struct ResourceFile {
     hashes: serde_json::Value,
 }
 
-#[derive(Debug, Serialize)]
+/// 版本对象里的依赖声明（只保留前端需要的两个字段）。
+#[derive(Debug, Serialize, Deserialize, Clone)]
+struct VersionDependency {
+    #[serde(default)]
+    project_id: String,
+    #[serde(default)]
+    dependency_type: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 struct ResourceVersion {
     id: String,
     name: String,
@@ -227,6 +236,8 @@ struct ResourceVersion {
     game_versions: Vec<String>,
     loaders: Vec<String>,
     files: Vec<ResourceFile>,
+    #[serde(default)]
+    dependencies: Vec<VersionDependency>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1002,16 +1013,19 @@ const MCIM_SEARCH_BASE: &str = "https://mod.mcimirror.top";
 const MODRINTH_SEARCH_URL: &str = "https://api.modrinth.com/v2/search";
 const CURSEFORGE_SEARCH_URL: &str = "https://api.curseforge.com/v1/mods/search";
 
-/// Modrinth 搜索 URL 候选：中文查询优先 MCIM（响应结构与官方一致），
-/// 网络失败回落官方；英文查询保持官方直连。
+/// Modrinth 搜索 URL 候选：中文查询优先 MCIM（简介按翻译文本索引，
+/// 中文名命中最好），自建反代居中，官方兜底；英文查询自建反代优先
+/// （国内直连稳定、带 10 分钟缓存），官方兜底。
 fn modrinth_search_candidates(query: &str) -> Vec<String> {
+    let self_hosted = format!("{MODRINTH_MIRROR_URL}/search");
     if contains_cjk(query) {
         vec![
             format!("{MCIM_SEARCH_BASE}/modrinth/v2/search"),
+            self_hosted,
             MODRINTH_SEARCH_URL.to_string(),
         ]
     } else {
-        vec![MODRINTH_SEARCH_URL.to_string()]
+        vec![self_hosted, MODRINTH_SEARCH_URL.to_string()]
     }
 }
 
@@ -1141,34 +1155,7 @@ async fn search_modrinth(
         if !contains_cjk(&query) {
             return Vec::new();
         }
-        let Some(db) = moddb::moddb_entries(&app).await else {
-            return Vec::new();
-        };
-        let db_matches =
-            moddb::moddb_lookup(&db, &query, project_type.as_deref());
-        let mut names = moddb::collect_english_names(&db_matches);
-        // 库里没有精确命中（最高分 < 100）→ 运行时 MC百科搜索兜底。
-        // 注意前缀命中（80 分）也算不精确：「背包」会前缀命中一堆
-        // 「背包整理/背包显示」衍生模组，却漏掉「旅行者背包」「精妙背包」
-        // 这类主模组，所以不能因为 80 分就跳过兜底。兜底的英文名置队首。
-        let top_score = db_matches.first().map(|m| m.score).unwrap_or(0);
-        if top_score < 100 {
-            let mut live = moddb::mcmod_live_english_names(
-                &app,
-                &query,
-                project_type.as_deref(),
-            )
-            .await;
-            live.extend(names.iter().cloned());
-            names = live;
-        }
-        // 精准反查只带 project_type、不带版本：目标模组可能不支持当前
-        // 实例版本（如 1.20.1 实例搜 1.21.x 的 Traveler's Titles），
-        // 用户看到精准命中后再自行切版本；带版本 facets 会把它过滤没。
-        let facets = project_type
-            .as_deref()
-            .map(|kind| format!("[[\"project_type:{kind}\"]]"));
-        moddb::precise_modrinth_hits(&client, &names, facets).await
+        precise_hits_cached(&app, &client, &query, project_type.as_deref()).await
     };
     let main_fut = async {
         let mut last_error = String::new();
@@ -1780,6 +1767,96 @@ async fn download_modrinth_file(
     Ok(target.display().to_string())
 }
 
+/// 自建 Modrinth API 反代（mc.qlm.org.cn，nginx 缓存 10 分钟）。
+/// 覆盖 MCIM 缺失的端点，国内直连稳定且大响应不截断。
+const MODRINTH_MIRROR_URL: &str = "https://mc.qlm.org.cn/modrinth/v2";
+
+/// 发现页结果缓存：同参数 60 秒内直接复用（切标签/翻回来秒开）。
+const DISCOVER_CACHE_TTL: u64 = 60;
+/// 精准命中缓存：同 (查询词, 类型) 10 分钟内复用（换版本/加载器筛选、
+/// 翻页不再重跑「库查找 + 兜底 + 并发反查」链路）。
+const PRECISE_CACHE_TTL: u64 = 600;
+
+fn discover_cache_map() -> &'static std::sync::Mutex<HashMap<String, (u64, DiscoverPage)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (u64, DiscoverPage)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn precise_cache_map(
+) -> &'static std::sync::Mutex<HashMap<String, (u64, Vec<serde_json::Value>)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (u64, Vec<serde_json::Value>)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cache_lookup<V: Clone>(map: &Mutex<HashMap<String, (u64, V)>>, key: &str, ttl: u64) -> Option<V> {
+    let map = map.lock().ok()?;
+    let (at, value) = map.get(key)?;
+    (unix_now().saturating_sub(*at) < ttl).then(|| value.clone())
+}
+
+/// 满容量时丢弃最旧的一半（键都带时间戳，简单可靠）。
+fn cache_store<V>(map: &Mutex<HashMap<String, (u64, V)>>, key: String, value: V, cap: usize) {
+    let Ok(mut map) = map.lock() else {
+        return;
+    };
+    if map.len() >= cap {
+        let mut keys: Vec<(u64, String)> =
+            map.iter().map(|(k, (t, _))| (*t, k.clone())).collect();
+        keys.sort();
+        let drop = keys.len() / 2;
+        for (_, k) in keys.into_iter().take(drop) {
+            map.remove(&k);
+        }
+    }
+    map.insert(key, (unix_now(), value));
+}
+
+/// 精准命中（moddb 中文名反查 Modrinth）：带缓存包装，两个调用点共用。
+async fn precise_hits_cached(
+    app: &tauri::AppHandle,
+    client: &reqwest::Client,
+    query: &str,
+    project_type: Option<&str>,
+) -> Vec<serde_json::Value> {
+    let key = format!("{}|{}", query.trim(), project_type.unwrap_or("all"));
+    if let Some(hits) = cache_lookup(precise_cache_map(), &key, PRECISE_CACHE_TTL) {
+        return hits;
+    }
+    let hits = compute_precise_hits(app, client, query, project_type).await;
+    if !hits.is_empty() {
+        cache_store(precise_cache_map(), key, hits.clone(), 128);
+    }
+    hits
+}
+
+/// 反查链本体：中文名库打分 → 弱命中时 MC百科运行时兜底 → 并发反查。
+/// 精准反查只带 project_type、不带版本：目标模组可能不支持当前实例版本。
+async fn compute_precise_hits(
+    app: &tauri::AppHandle,
+    client: &reqwest::Client,
+    query: &str,
+    project_type: Option<&str>,
+) -> Vec<serde_json::Value> {
+    let Some(db) = moddb::moddb_entries(app).await else {
+        return Vec::new();
+    };
+    let db_matches = moddb::moddb_lookup(&db, query, project_type);
+    let mut names = moddb::collect_english_names(&db_matches);
+    // 库里没有精确命中（最高分 < 100）→ 运行时 MC百科搜索兜底。
+    // 注意前缀命中（80 分）也算不精确：「背包」会前缀命中一堆
+    // 「背包整理/背包显示」衍生模组，却漏掉「旅行者背包」「精妙背包」
+    // 这类主模组，所以不能因为 80 分就跳过兜底。兜底的英文名置队首。
+    let top_score = db_matches.first().map(|m| m.score).unwrap_or(0);
+    if top_score < 100 {
+        let mut live = moddb::mcmod_live_english_names(app, query, project_type).await;
+        live.extend(names.iter().cloned());
+        names = live;
+    }
+    let facets = project_type.map(|kind| format!("[[\"project_type:{kind}\"]]"));
+    moddb::precise_modrinth_hits(client, &names, facets).await
+}
+
 #[tauri::command]
 async fn modrinth_versions(
     app: tauri::AppHandle,
@@ -1787,81 +1864,195 @@ async fn modrinth_versions(
     game_version: Option<String>,
     loader: Option<String>,
 ) -> Result<Vec<ResourceVersion>, String> {
-    let mut request = http_client(&app)?.get(format!(
-        "https://api.modrinth.com/v2/project/{}/version",
-        urlencoding::encode(&project_id)
-    ));
-    if let Some(v) = game_version {
-        request = request.query(&[("game_versions", format!("[\"{}\"]", v))]);
+    let path = format!("/project/{}/version", urlencoding::encode(&project_id));
+    let mut last_error = String::new();
+    for base in [MODRINTH_MIRROR_URL, "https://api.modrinth.com/v2"] {
+        let mut request = http_client(&app)?.get(format!("{base}{path}"));
+        if let Some(v) = game_version.as_deref() {
+            request = request.query(&[("game_versions", format!("[\"{v}\"]"))]);
+        }
+        if let Some(l) = loader.as_deref() {
+            request = request.query(&[("loaders", format!("[\"{l}\"]"))]);
+        }
+        let attempt = request
+            .header("User-Agent", launcher_user_agent())
+            .send()
+            .await;
+        let values: Vec<serde_json::Value> = match attempt {
+            Ok(resp) if resp.status().is_success() => match resp.json().await {
+                Ok(v) => v,
+                Err(e) => {
+                    last_error = e.to_string();
+                    continue;
+                }
+            },
+            Ok(resp) => {
+                last_error = format!("HTTP {}", resp.status().as_u16());
+                continue;
+            }
+            Err(e) => {
+                last_error = e.to_string();
+                continue;
+            }
+        };
+        return Ok(values
+            .iter()
+            .map(|v| ResourceVersion {
+                id: v
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or_default()
+                    .into(),
+                name: v
+                    .get("name")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or_default()
+                    .into(),
+                version_number: v
+                    .get("version_number")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or_default()
+                    .into(),
+                game_versions: v
+                    .get("game_versions")
+                    .and_then(|x| x.as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect(),
+                loaders: v
+                    .get("loaders")
+                    .and_then(|x| x.as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect(),
+                dependencies: v
+                    .get("dependencies")
+                    .and_then(|x| x.as_array())
+                    .into_iter()
+                    .flatten()
+                    .map(|d| VersionDependency {
+                        project_id: d
+                            .get("project_id")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or_default()
+                            .into(),
+                        dependency_type: d
+                            .get("dependency_type")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or_default()
+                            .into(),
+                    })
+                    .filter(|d| !d.project_id.is_empty())
+                    .collect(),
+                files: v
+                    .get("files")
+                    .and_then(|x| x.as_array())
+                    .into_iter()
+                    .flatten()
+                    .map(|f| ResourceFile {
+                        filename: f
+                            .get("filename")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or_default()
+                            .into(),
+                        url: f
+                            .get("url")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or_default()
+                            .into(),
+                        primary: f.get("primary").and_then(|x| x.as_bool()).unwrap_or(false),
+                        size: f.get("size").and_then(|x| x.as_u64()).unwrap_or_default(),
+                        hashes: f.get("hashes").cloned().unwrap_or(serde_json::Value::Null),
+                    })
+                    .collect(),
+            })
+            .collect());
     }
-    if let Some(l) = loader {
-        request = request.query(&[("loaders", format!("[\"{}\"]", l))]);
-    }
-    let values: Vec<serde_json::Value> = request
-        .header("User-Agent", launcher_user_agent())
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .error_for_status()
-        .map_err(|e| e.to_string())?
-        .json()
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(values
-        .iter()
-        .map(|v| ResourceVersion {
-            id: v
-                .get("id")
+    Err(format!("获取文件列表失败：{last_error}"))
+}
+
+/// 前置依赖的项目摘要（供安装对话框展示与自动安装）。
+#[derive(Debug, Serialize, Clone)]
+struct DependencyInfo {
+    project_id: String,
+    slug: String,
+    title: String,
+    description: String,
+    icon_url: Option<String>,
+}
+
+fn parse_dependency_summaries(value: &serde_json::Value) -> Vec<DependencyInfo> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|p| DependencyInfo {
+            project_id: p
+                .get("project_id")
+                .and_then(|x| x.as_str())
+                .or_else(|| p.get("id").and_then(|x| x.as_str()))
+                .unwrap_or_default()
+                .into(),
+            slug: p
+                .get("slug")
                 .and_then(|x| x.as_str())
                 .unwrap_or_default()
                 .into(),
-            name: v
-                .get("name")
+            title: p
+                .get("title")
                 .and_then(|x| x.as_str())
                 .unwrap_or_default()
                 .into(),
-            version_number: v
-                .get("version_number")
+            description: p
+                .get("description")
                 .and_then(|x| x.as_str())
                 .unwrap_or_default()
                 .into(),
-            game_versions: v
-                .get("game_versions")
-                .and_then(|x| x.as_array())
-                .into_iter()
-                .flatten()
-                .filter_map(|x| x.as_str().map(str::to_string))
-                .collect(),
-            loaders: v
-                .get("loaders")
-                .and_then(|x| x.as_array())
-                .into_iter()
-                .flatten()
-                .filter_map(|x| x.as_str().map(str::to_string))
-                .collect(),
-            files: v
-                .get("files")
-                .and_then(|x| x.as_array())
-                .into_iter()
-                .flatten()
-                .map(|f| ResourceFile {
-                    filename: f
-                        .get("filename")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or_default()
-                        .into(),
-                    url: f
-                        .get("url")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or_default()
-                        .into(),
-                    primary: f.get("primary").and_then(|x| x.as_bool()).unwrap_or(false),
-                    size: f.get("size").and_then(|x| x.as_u64()).unwrap_or_default(),
-                    hashes: f.get("hashes").cloned().unwrap_or(serde_json::Value::Null),
-                })
-                .collect(),
+            icon_url: p
+                .get("icon_url")
+                .and_then(|x| x.as_str())
+                .filter(|x| !x.is_empty())
+                .map(str::to_string),
         })
-        .collect())
+        .filter(|d| !d.project_id.is_empty() && !d.title.is_empty())
+        .collect()
+}
+
+/// 批量取依赖项目摘要：`GET /v2/projects?ids=[...]`（自建镜像优先）。
+#[tauri::command]
+async fn modrinth_dependency_summaries(
+    app: tauri::AppHandle,
+    ids: Vec<String>,
+) -> Result<Vec<DependencyInfo>, String> {
+    let ids: Vec<String> = ids
+        .into_iter()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty() && id.len() <= 64)
+        .collect();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids_json = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".into());
+    let mut last_error = String::new();
+    for base in [MODRINTH_MIRROR_URL, "https://api.modrinth.com/v2"] {
+        let attempt = http_client(&app)?
+            .get(format!("{base}/projects"))
+            .query(&[("ids", ids_json.clone())])
+            .header("User-Agent", launcher_user_agent())
+            .send()
+            .await;
+        match attempt {
+            Ok(resp) if resp.status().is_success() => match resp.json::<serde_json::Value>().await {
+                Ok(value) => return Ok(parse_dependency_summaries(&value)),
+                Err(e) => last_error = e.to_string(),
+            },
+            Ok(resp) => last_error = format!("HTTP {}", resp.status().as_u16()),
+            Err(e) => last_error = e.to_string(),
+        }
+    }
+    Err(format!("获取前置依赖失败：{last_error}"))
 }
 
 #[derive(Debug, Serialize)]
@@ -2185,7 +2376,7 @@ struct DiscoverItem {
     precise: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Clone)]
 struct DiscoverPage {
     items: Vec<DiscoverItem>,
     total: u64,
@@ -2411,7 +2602,11 @@ async fn modrinth_discover(
     let candidates = if !query.trim().is_empty() {
         modrinth_search_candidates(&query)
     } else {
-        vec![MODRINTH_SEARCH_URL.to_string()]
+        // 热门浏览：自建反代优先（缓存命中毫秒级），官方兜底。
+        vec![
+            format!("{MODRINTH_MIRROR_URL}/search"),
+            MODRINTH_SEARCH_URL.to_string(),
+        ]
     };
     let mut last_error = String::new();
     let mut response: Option<serde_json::Value> = None;
@@ -2449,39 +2644,23 @@ async fn modrinth_discover(
     // 中文精准匹配：自建中文名库反查 Modrinth（见 moddb.rs），命中置顶。
     // 失败静默——精准匹配是增强，不阻塞常规浏览。
     if contains_cjk(query) {
-        if let Some(db) = moddb::moddb_entries(app).await {
-            let db_matches =
-                moddb::moddb_lookup(&db, query, Some(project_type));
-            let mut names = moddb::collect_english_names(&db_matches);
-            // 无精确命中（<100）即兜底：前缀命中（80）会漏掉主模组，
-            // 见 search_modrinth 同名注释。
-            let top_score = db_matches.first().map(|m| m.score).unwrap_or(0);
-            if top_score < 100 {
-                let mut live =
-                    moddb::mcmod_live_english_names(app, query, Some(project_type)).await;
-                live.extend(names.iter().cloned());
-                names = live;
+        let precise_hits = precise_hits_cached(app, client, query, Some(project_type)).await;
+        let mut precise_items: Vec<DiscoverItem> = Vec::new();
+        for hit in precise_hits {
+            if !modrinth_hit_matches_kind(&hit, project_type) {
+                continue;
             }
-            // 同上：精准反查不带版本/加载器 facets，避免把目标模组过滤没。
-            let facets = format!("[[\"project_type:{project_type}\"]]");
-            let precise_hits = moddb::precise_modrinth_hits(client, &names, Some(facets)).await;
-            let mut precise_items: Vec<DiscoverItem> = Vec::new();
-            for hit in precise_hits {
-                if !modrinth_hit_matches_kind(&hit, project_type) {
-                    continue;
-                }
-                let item = modrinth_hit_to_discover_item(&hit, project_type, kind, true);
-                if !items.iter().any(|existing| existing.id == item.id)
-                    && !precise_items.iter().any(|existing| existing.id == item.id)
-                {
-                    precise_items.push(item);
-                }
+            let item = modrinth_hit_to_discover_item(&hit, project_type, kind, true);
+            if !items.iter().any(|existing| existing.id == item.id)
+                && !precise_items.iter().any(|existing| existing.id == item.id)
+            {
+                precise_items.push(item);
             }
-            // 精准命中置顶（常规中文搜索常为空或弱相关）
-            if !precise_items.is_empty() {
-                precise_items.extend(items);
-                items = precise_items;
-            }
+        }
+        // 精准命中置顶（常规中文搜索常为空或弱相关）
+        if !precise_items.is_empty() {
+            precise_items.extend(items);
+            items = precise_items;
         }
     }
     Ok((items, total))
@@ -2712,6 +2891,11 @@ async fn discover_resources(
     });
     let offset = offset.unwrap_or(0);
     let limit = limit.unwrap_or(20).clamp(1, 50);
+    // 60s 结果缓存：切标签/翻回来/重复搜索直接秒开。
+    let cache_key = format!("{kind}|{source}|{query}|{game_version}|{loader}|{sort}|{offset}|{limit}");
+    if let Some(page) = cache_lookup(discover_cache_map(), &cache_key, DISCOVER_CACHE_TTL) {
+        return Ok(page);
+    }
     let client = http_client(&app)?;
     let mut items = Vec::new();
     let mut total = 0u64;
@@ -2788,7 +2972,7 @@ async fn discover_resources(
                 .then_with(|| right.updated.cmp(&left.updated))
         });
     }
-    Ok(DiscoverPage {
+    let page = DiscoverPage {
         items,
         total,
         offset,
@@ -2799,7 +2983,9 @@ async fn discover_resources(
         } else {
             Some(notes.join(" "))
         },
-    })
+    };
+    cache_store(discover_cache_map(), cache_key, page.clone(), 64);
+    Ok(page)
 }
 
 #[derive(Debug, Serialize)]
@@ -3587,6 +3773,51 @@ pub fn smoke_launch(
 }
 
 #[cfg(test)]
+mod dependency_summary_tests {
+    use super::*;
+
+    #[test]
+    fn parse_dependency_summaries_maps_fields() {
+        let value = serde_json::json!([
+            {
+                "id": "nmoqTijg",
+                "project_id": "AbC123",
+                "slug": "sophisticated-core",
+                "title": "Sophisticated Core",
+                "description": "Library mod",
+                "icon_url": "https://example.com/icon.png"
+            },
+            { "id": "x", "slug": "no-title" }
+        ]);
+        let out = parse_dependency_summaries(&value);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].project_id, "AbC123");
+        assert_eq!(out[0].title, "Sophisticated Core");
+        assert_eq!(out[0].slug, "sophisticated-core");
+        assert_eq!(out[0].icon_url.as_deref(), Some("https://example.com/icon.png"));
+    }
+
+    #[test]
+    fn parse_dependency_summaries_tolerates_garbage() {
+        assert!(parse_dependency_summaries(&serde_json::json!(null)).is_empty());
+        assert!(parse_dependency_summaries(&serde_json::json!([])).is_empty());
+        assert!(parse_dependency_summaries(&serde_json::json!({"a":1})).is_empty());
+    }
+
+    #[test]
+    fn version_dependency_parse_defaults() {
+        let v: VersionDependency =
+            serde_json::from_str(r#"{"project_id":"abc","dependency_type":"required"}"#)
+                .expect("parse");
+        assert_eq!(v.project_id, "abc");
+        assert_eq!(v.dependency_type, "required");
+        // 缺字段不报错（serde default）
+        let v: VersionDependency = serde_json::from_str(r#"{}"#).expect("parse");
+        assert!(v.project_id.is_empty());
+    }
+}
+
+#[cfg(test)]
 mod github_token_tests {
     use super::*;
 
@@ -3686,11 +3917,18 @@ mod tests {
         assert!(!contains_cjk(" furniture")); // 纯 ASCII 空格
 
         let urls = modrinth_search_candidates("背包");
-        assert_eq!(urls.len(), 2);
+        assert_eq!(urls.len(), 3);
         assert!(urls[0].starts_with("https://mod.mcimirror.top/modrinth/v2/search"));
-        assert_eq!(urls[1], MODRINTH_SEARCH_URL);
-        // 英文查询保持官方直连。
-        assert_eq!(modrinth_search_candidates("backpack"), vec![MODRINTH_SEARCH_URL]);
+        assert_eq!(urls[1], format!("{MODRINTH_MIRROR_URL}/search"));
+        assert_eq!(urls[2], MODRINTH_SEARCH_URL);
+        // 英文查询：自建反代优先，官方兜底。
+        assert_eq!(
+            modrinth_search_candidates("backpack"),
+            vec![
+                format!("{MODRINTH_MIRROR_URL}/search"),
+                MODRINTH_SEARCH_URL.to_string()
+            ]
+        );
 
         // CurseForge：中文走 MCIM（免 Key）+ 官方兜底；自定义代理端点优先。
         let cf = curseforge_search_candidates("背包", None);
@@ -3885,6 +4123,7 @@ pub fn run() {
             minecraft_manifest,
             discover_resources,
             search_modrinth,
+            modrinth_dependency_summaries,
             search_curseforge,
             curseforge_files,
             update::check_for_update,

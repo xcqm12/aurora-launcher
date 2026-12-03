@@ -67,6 +67,7 @@ import {
   Instance,
   LoaderCatalog,
   ModMeta,
+  DependencyInfo,
   ResourceFile,
   ResourceVersion,
   ServerEntry,
@@ -1138,6 +1139,7 @@ type FileEntry = {
   detail: string;
   modrinth?: ResourceFile;
   curseforge?: CurseForgeFile;
+  requiredDeps?: string[];
 };
 
 function FilePanel({
@@ -1163,6 +1165,10 @@ function FilePanel({
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [showAll, setShowAll] = useState(false);
   const [progress, setProgress] = useState<Record<string, ResourceProgressPayload>>({});
+  const [deps, setDeps] = useState<DependencyInfo[]>([]);
+  const [depsLoading, setDepsLoading] = useState(false);
+  const [depChecked, setDepChecked] = useState<Record<string, boolean>>({});
+  const [depStatus, setDepStatus] = useState<Record<string, string>>({});
 
   useEffect(() => {
     const unlisten = listen<ResourceProgressPayload>("resource-progress", (event) => {
@@ -1186,6 +1192,10 @@ function FilePanel({
     let cancelled = false;
     setLoading(true);
     setShowAll(false);
+    setDeps([]);
+    setDepStatus({});
+    const wantDeps = item.source === "Modrinth" && item.kind === "mod";
+    setDepsLoading(wantDeps);
     const loaderFilter = item.kind === "mod" ? modrinthLoaderFor(instance.loader) : undefined;
     if (item.source === "Modrinth") {
       api
@@ -1201,9 +1211,37 @@ function FilePanel({
               title: version.name || version.version_number,
               detail: `${file.filename} · ${formatBytes(file.size)} · ${version.loaders.join(", ") || "universal"}`,
               modrinth: file,
+              requiredDeps: (version.dependencies ?? [])
+                .filter((d) => d.dependency_type === "required" && d.project_id && d.project_id !== item.id)
+                .map((d) => d.project_id),
             });
           }
           setEntries(list);
+          // 展示用：取最新兼容版本声明的必需依赖，批量取标题/图标
+          if (wantDeps) {
+            const ids = Array.from(
+              new Set(
+                (versions[0]?.dependencies ?? [])
+                  .filter((d) => d.dependency_type === "required" && d.project_id && d.project_id !== item.id)
+                  .map((d) => d.project_id),
+              ),
+            );
+            if (ids.length > 0) {
+              api
+                .modrinthDependencySummaries(ids)
+                .then((summaries) => {
+                  if (cancelled) return;
+                  setDeps(summaries);
+                  setDepChecked(Object.fromEntries(summaries.map((d) => [d.project_id, true])));
+                })
+                .catch(() => {})
+                .finally(() => {
+                  if (!cancelled) setDepsLoading(false);
+                });
+            } else {
+              setDepsLoading(false);
+            }
+          }
         })
         .catch((error) => {
           if (!cancelled) onNotice(String(error));
@@ -1235,6 +1273,7 @@ function FilePanel({
         })
         .finally(() => {
           if (!cancelled) setLoading(false);
+          if (!cancelled) setDepsLoading(false);
         });
     }
     return () => {
@@ -1248,6 +1287,7 @@ function FilePanel({
       return;
     }
     setBusyKey(entry.key);
+    let mainOk = false;
     try {
       if (entry.modrinth) {
         if (manualOnly) {
@@ -1270,16 +1310,46 @@ function FilePanel({
           });
         }
       }
-      onNotice(
-        manualOnly
-          ? "已下载到实例 downloads 目录；整合包/世界自动导入尚未接入"
-          : "文件已校验并安装到实例",
-      );
+      mainOk = true;
     } catch (error) {
       onNotice(String(error));
-    } finally {
       setBusyKey(null);
+      return;
     }
+    // Modrinth 模组：自动补齐勾选的前置依赖（每个取与实例匹配的最新文件）
+    let okCount = 0;
+    const failures: string[] = [];
+    if (!manualOnly && entry.modrinth && entry.requiredDeps && entry.requiredDeps.length > 0) {
+      const loaderFilter = modrinthLoaderFor(instance.loader);
+      const ids = entry.requiredDeps.filter((id) => depChecked[id] !== false);
+      for (let i = 0; i < ids.length; i++) {
+        const id = ids[i];
+        const title = deps.find((d) => d.project_id === id)?.title ?? id;
+        setDepStatus((s) => ({ ...s, [id]: `安装中 ${i + 1}/${ids.length}` }));
+        try {
+          const versions = await api.modrinthVersions(id, instance.minecraft_version, loaderFilter);
+          const version = versions[0];
+          const file = version?.files.find((f) => f.primary) ?? version?.files[0];
+          if (!file) throw new Error("无兼容文件");
+          await api.installModrinthFile({ instanceId: instance.id, category: "mod", file });
+          setDepStatus((s) => ({ ...s, [id]: "已安装" }));
+          okCount++;
+        } catch (e) {
+          setDepStatus((s) => ({ ...s, [id]: "失败" }));
+          failures.push(`${title}：${String(e)}`);
+        }
+      }
+    }
+    setBusyKey(null);
+    onNotice(
+      (manualOnly
+        ? "已下载到实例 downloads 目录；整合包/世界自动导入尚未接入"
+        : "文件已校验并安装到实例") +
+        (entry.requiredDeps && entry.requiredDeps.length > 0
+          ? `（前置 ${okCount}/${entry.requiredDeps.filter((id) => depChecked[id] !== false).length} 已装）`
+          : "") +
+        (failures.length > 0 ? `；前置失败：${failures.join("；")}` : ""),
+    );
   };
 
   const visible = showAll ? entries : entries.slice(0, 15);
@@ -1332,6 +1402,44 @@ function FilePanel({
 
           {!instance && (
             <div className="inline-note">选择一个实例后，才会按它的版本和加载器请求文件。</div>
+          )}
+
+          {item.kind === "mod" && item.source === "Modrinth" && (
+            <div className="dep-block">
+              <div className="dep-title">
+                前置依赖
+                {depsLoading
+                  ? "（获取中…）"
+                  : deps.length > 0
+                    ? `（${deps.length} 个，安装主文件时自动一并安装）`
+                    : instance
+                      ? "（无）"
+                      : ""}
+              </div>
+              {deps.map((dep) => (
+                <label className="dep-row" key={dep.project_id}>
+                  <input
+                    type="checkbox"
+                    checked={depChecked[dep.project_id] !== false}
+                    onChange={(event) =>
+                      setDepChecked((s) => ({ ...s, [dep.project_id]: event.target.checked }))
+                    }
+                  />
+                  <span className="dep-icon">
+                    {dep.icon_url ? <img src={dep.icon_url} alt="" /> : <PackageOpen size={14} />}
+                  </span>
+                  <span className="dep-name">
+                    <strong>{dep.title}</strong>
+                    <small>{dep.description}</small>
+                  </span>
+                  {depStatus[dep.project_id] && (
+                    <small className={depStatus[dep.project_id].includes("失败") ? "dep-status dep-fail" : "dep-status"}>
+                      {depStatus[dep.project_id]}
+                    </small>
+                  )}
+                </label>
+              ))}
+            </div>
           )}
           {manualOnly && (
             <div className="inline-note">

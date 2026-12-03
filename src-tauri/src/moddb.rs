@@ -29,6 +29,8 @@ const MODDB_URLS: [&str; 5] = [
 ];
 /// 超过该时长（秒）后自动刷新（14 天）。
 const REFRESH_SECS: u64 = 14 * 24 * 3600;
+/// 自建 Modrinth API 反代（mc.qlm.org.cn，nginx 缓存 10 分钟）。
+const MODRINTH_MIRROR_URL: &str = "https://mc.qlm.org.cn/modrinth/v2";
 /// 每次搜索最多反查的英文名数量（Modrinth 请求数上限）。
 /// 反查已并发（每请求 8s 超时），放宽到 8 让 MC百科兜底的多条主模组
 /// 都能进入反查（如「背包」同时覆盖 Traveler's Backpack 与 Sophisticated Backpacks）。
@@ -311,28 +313,35 @@ pub(crate) async fn precise_modrinth_hits(
             let client = client.clone();
             let facets = facets.clone();
             tokio::spawn(async move {
-                let mut request = client
-                    .get("https://api.modrinth.com/v2/search")
-                    .query(&[
-                        ("query", name.as_str()),
-                        ("limit", "6"),
-                        ("index", "relevance"),
-                    ]);
-                if let Some(facets) = facets.as_deref() {
-                    request = request.query(&[("facets", facets)]);
+                // 自建反代优先（国内直连稳定），官方兜底。
+                for base in [MODRINTH_MIRROR_URL, "https://api.modrinth.com/v2"] {
+                    let mut request = client
+                        .get(format!("{base}/search"))
+                        .query(&[
+                            ("query", name.as_str()),
+                            ("limit", "6"),
+                            ("index", "relevance"),
+                        ]);
+                    if let Some(facets) = facets.as_deref() {
+                        request = request.query(&[("facets", facets)]);
+                    }
+                    let response = request
+                        .header("User-Agent", launcher_user_agent())
+                        .timeout(Duration::from_secs(6))
+                        .send()
+                        .await;
+                    let value = match response {
+                        Ok(resp) if resp.status().is_success() => {
+                            resp.json::<serde_json::Value>().await.ok()
+                        }
+                        _ => None,
+                    };
+                    if let Some(value) = value {
+                        let name = name;
+                        return Some((name, value));
+                    }
                 }
-                let response = request
-                    .header("User-Agent", launcher_user_agent())
-                    .timeout(Duration::from_secs(8))
-                    .send()
-                    .await
-                    .ok()?;
-                if !response.status().is_success() {
-                    return None;
-                }
-                let value = response.json::<serde_json::Value>().await.ok()?;
-                let name = name;
-                Some((name, value))
+                None
             })
         })
         .collect();

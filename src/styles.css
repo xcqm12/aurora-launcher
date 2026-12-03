@@ -1133,6 +1133,76 @@ button:disabled {
   flex: 1;
 }
 
+/* 前置依赖列表（安装抽屉） */
+.dep-block {
+  margin: 4px 0 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  display: grid;
+  gap: 8px;
+}
+
+.dep-title {
+  font-size: 12px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-dim, #8b97ad);
+}
+
+.dep-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+}
+
+.dep-row input[type="checkbox"] {
+  accent-color: var(--accent, #4ade80);
+}
+
+.dep-icon {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  overflow: hidden;
+  flex: none;
+  display: grid;
+  place-items: center;
+}
+
+.dep-icon img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.dep-name {
+  display: grid;
+  min-width: 0;
+  flex: 1;
+}
+
+.dep-name strong {
+  font-size: 13px;
+}
+
+.dep-name small {
+  color: var(--text-dim, #8b97ad);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dep-status {
+  flex: none;
+  font-size: 12px;
+}
+
+.dep-fail {
+  color: #f87171;
+}
+
 .file-list {
   display: grid;
   gap: 2px;

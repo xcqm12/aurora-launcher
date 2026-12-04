@@ -21,7 +21,12 @@ const EASYTIER_RELEASE_API: &str = "https://api.github.com/repos/EasyTier/EasyTi
 const HOST_IPV4: &str = "10.144.144.1";
 /// 默认共享节点：自建（45 服务器，常驻公共中转）。公共域名
 /// public.easytier.cn/top/kkrainbow.top 已 NXDOMAIN 失效（2026-11 实测）。
-const DEFAULT_PEERS: &[&str] = &["tcp://45.205.23.64:11010"];
+/// 两个域名与裸 IP 均指向 45；域名可在服务器换 IP 后重映射，IP 兜底。
+const DEFAULT_PEERS: &[&str] = &[
+    "tcp://qlm.bbroot.com:11010",
+    "tcp://mct.ddns.ge:11010",
+    "tcp://45.205.23.64:11010",
+];
 const EASYTIER_MAX_BYTES: usize = 200 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize)]

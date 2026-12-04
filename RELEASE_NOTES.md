@@ -1,6 +1,6 @@
 # Aurora Launcher v0.7.3.3
 
-- **联机共享节点换为自建**：内置默认节点从三个失效公共域名（public.easytier.cn/top/kkrainbow.top，已 NXDOMAIN）换为自建常驻节点 `tcp://45.205.23.64:11010`（EasyTier 2.6.4，systemd 常驻、--no-tun 纯中继、防火墙已放行）；设置 → 联机共享节点可覆盖（逗号分隔多个）。
+- **联机共享节点换为自建**：内置默认节点从三个失效公共域名（public.easytier.cn/top/kkrainbow.top，已 NXDOMAIN）换为自建常驻节点：`tcp://qlm.bbroot.com:11010`、`tcp://mct.ddns.ge:11010`、`tcp://45.205.23.64:11010`（EasyTier 2.6.4，systemd 常驻、--no-tun 纯中继、防火墙已放行；两域名与 IP 同指一台中继，多节点冗余）；设置 → 联机共享节点可覆盖（逗号分隔多个）。
 
 # Aurora Launcher v0.7.3.2（历史）
 # Aurora Launcher v0.7.3.2（历史）

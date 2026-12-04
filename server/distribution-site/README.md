@@ -1,4 +1,4 @@
-# 分发站页面源文件（mcdles.us.ci）
+# 分发站页面源文件（aurora.qlm.org.cn）
 
 `index.html` 是分发站首页的**权威源文件**，改版后从这里同步到服务器，避免线上手改后无法回溯。
 
@@ -34,13 +34,13 @@
 
 ## 部署
 
+站点已迁到 45 服务器（宝塔 nginx，站点根 `/www/wwwroot/aurora.qlm.org.cn`）：
+
 ```bash
-ssh -p 54125 -i ~/.ssh/mc_mirror_ed25519 root@154.222.28.228 \
-  'cd /www/wwwroot/mcdles.us.ci && cp index.html index.html.bak-$(date +%Y%m%d%H%M)'
-scp -P 54125 -i ~/.ssh/mc_mirror_ed25519 server/distribution-site/index.html \
-  root@154.222.28.228:/www/wwwroot/mcdles.us.ci/index.html
-ssh -p 54125 -i ~/.ssh/mc_mirror_ed25519 root@154.222.28.228 \
-  'chown www:www /www/wwwroot/mcdles.us.ci/index.html'
+scp -P 17402 -i ~/.ssh/mc45205_ed25519 server/distribution-site/index.html \
+  root@45.205.23.64:/www/wwwroot/aurora.qlm.org.cn/index.html
+ssh -p 17402 -i ~/.ssh/mc45205_ed25519 root@45.205.23.64 \
+  'chown www:www /www/wwwroot/aurora.qlm.org.cn/index.html'
 ```
 
-发版时需同步更新：版本号徽章（`v0.6.7 · 2026-11-08`）、4 个下载链接与体积文案、`download/SHA256SUMS.txt`。
+发版时需同步更新：版本号徽章（`v0.7.3.4 · 2026-12-04`）、4 个下载链接与体积文案、`download/SHA256SUMS.txt`。资产走 154 中转（GitHub → 154 → 本机 → 45），落地后 `tr -d "\r" < SHA256SUMS.txt | sha256sum -c -` 复核；页面与资产同步后提交 IndexNow（key 文件在站点根 `indexnow-key.txt`）。

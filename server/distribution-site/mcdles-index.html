@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>mcdles.us.ci — Aurora API 服务</title>
+<style>
+  body {
+    margin: 0; min-height: 100vh; display: grid; place-items: center;
+    background: #0b0e17; color: #e8ecf5;
+    font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+  }
+  .card {
+    max-width: 560px; padding: 40px 44px; border-radius: 14px;
+    background: #121826; border: 1px solid #26304a; text-align: center;
+  }
+  h1 { margin: 0 0 6px; font-size: 26px; letter-spacing: 0.04em; }
+  h1 span { color: #4ade80; }
+  .pill {
+    display: inline-block; margin-bottom: 18px; padding: 4px 12px;
+    border-radius: 999px; font-size: 12px; letter-spacing: 0.08em;
+    color: #93c5fd; border: 1px solid #26304a;
+  }
+  p.desc { color: #8b97ad; font-size: 14px; line-height: 1.7; margin: 0 0 24px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; text-align: left; }
+  td { padding: 8px 6px; border-top: 1px solid #1c2436; }
+  td:first-child { color: #8b97ad; width: 42%; }
+  code { color: #4ade80; font-family: Consolas, monospace; font-size: 12px; }
+  a { color: #93c5fd; text-decoration: none; }
+  footer { margin-top: 26px; font-size: 12px; color: #556; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="pill">AURORA API GATEWAY</div>
+    <h1>mcdles<span>.us.ci</span></h1>
+    <p class="desc">本站已不再提供 Aurora Launcher 分发下载。<br>下载页请访问
+      <a href="https://aurora.qlm.org.cn/">aurora.qlm.org.cn</a>；本域名现仅作为启动器的 API 代理网关使用。</p>
+    <table>
+      <tr><td>Modrinth API</td><td><code>/modrinth/v2/…</code></td></tr>
+      <tr><td>CurseForge API（免 Key）</td><td><code>/curseforge/v1/…</code></td></tr>
+      <tr><td>中文名解析</td><td><code>/resolve/?q=…</code></td></tr>
+    </table>
+    <footer>Aurora Launcher · <a href="https://aurora.qlm.org.cn/">aurora.qlm.org.cn</a> · <a href="https://github.com/xcqm12/aurora-launcher">GitHub</a></footer>
+  </div>
+</body>
+</html>

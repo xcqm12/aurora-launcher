@@ -1,3 +1,9 @@
+# Aurora Launcher v0.7.3.4
+
+- **修复：CurseForge 搜不到「精妙背包核心」等中文名模组**——CurseForge 官方检索对中文几乎无结果（`searchFilter` 传中文返回空列表），对英文名的排序也很差（实测「Sophisticated Core」前 5 条不含本体）。本版给 CurseForge 搜索补上与 Modrinth 对称的 **中文精准反查**：中文名库/解析服务 → 英文名 → 按 CF 项目 **slug 等值查询**（slug 未命中再用名称检索 + 严格同名过滤兜底），精准命中置顶；常规中文搜索被相关性校验拒绝时直接用精准结果兜底，不再误报「搜不到」。反查请求并发执行，搜索耗时与单次 CF 请求相当。
+- **词库补充**：「精妙背包核心」「精妙背包前置」等口语化别名映射到 Sophisticated Core（解析服务种子库，服务端已生效）。
+- 分发站页面顺带修正 SEO 元数据里残留的旧分发域名（mcdles.us.ci → aurora.qlm.org.cn）。
+
 # Aurora Launcher v0.7.3.3
 
 - **联机共享节点换为自建**：内置默认节点从三个失效公共域名（public.easytier.cn/top/kkrainbow.top，已 NXDOMAIN）换为自建常驻节点：`tcp://qlm.bbroot.com:11010`、`tcp://mct.ddns.ge:11010`、`tcp://45.205.23.64:11010`（EasyTier 2.6.4，systemd 常驻、--no-tun 纯中继、防火墙已放行；两域名与 IP 同指一台中继，多节点冗余）；设置 → 联机共享节点可覆盖（逗号分隔多个）。

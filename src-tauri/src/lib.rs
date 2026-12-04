@@ -2737,6 +2737,252 @@ async fn modrinth_discover(
     Ok((items, total))
 }
 
+/// CurseForge 项目 slug 规则：小写；撇号删除（Traveler's → travelers）；
+/// 其余非字母数字折叠为单个 '-'。
+fn cf_slug(name: &str) -> String {
+    let mut slug = String::new();
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+        } else if ch == '\'' || ch == '’' {
+            continue;
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    slug
+}
+
+/// 名称归一化（仅小写字母数字），用于严格同名过滤。
+fn cf_normalize(text: &str) -> String {
+    text.chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect()
+}
+
+/// CurseForge 搜索条目 → DiscoverItem（常规搜索与精准反查共用映射）。
+fn cf_item_to_discover_item(item: &serde_json::Value, kind: &str, precise: bool) -> DiscoverItem {
+    let categories: Vec<String> = item
+        .get("categories")
+        .and_then(|value| value.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|value| value.get("name"))
+        .filter_map(|value| value.as_str().map(str::to_string))
+        .collect();
+    let mut game_versions: Vec<String> = Vec::new();
+    let mut loaders: Vec<String> = Vec::new();
+    if let Some(indexes) = item
+        .get("latestFilesIndexes")
+        .and_then(|value| value.as_array())
+    {
+        for index in indexes {
+            if let Some(version) = index.get("gameVersion").and_then(|value| value.as_str()) {
+                if !game_versions.iter().any(|value| value == version) {
+                    game_versions.push(version.to_string());
+                }
+            }
+            if let Some(name) = index
+                .get("modLoader")
+                .and_then(|value| value.as_u64())
+                .and_then(cf_loader_name)
+            {
+                let name = name.to_string();
+                if !loaders.contains(&name) {
+                    loaders.push(name);
+                }
+            }
+        }
+    }
+    DiscoverItem {
+        source: "CurseForge".into(),
+        precise,
+        id: item
+            .get("id")
+            .and_then(|value| value.as_u64())
+            .unwrap_or_default()
+            .to_string(),
+        url: item
+            .get("links")
+            .and_then(|value| value.get("websiteUrl"))
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+            .into(),
+        slug: item
+            .get("slug")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        name: item
+            .get("name")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+            .into(),
+        description: item
+            .get("summary")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+            .into(),
+        icon_url: item
+            .get("logo")
+            .and_then(|value| value.get("url"))
+            .and_then(|value| value.as_str())
+            .map(str::to_string),
+        downloads: item
+            .get("downloadCount")
+            .and_then(|value| value.as_u64())
+            .unwrap_or_default(),
+        follows: 0,
+        updated: item
+            .get("dateModified")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+            .into(),
+        categories,
+        game_versions,
+        loaders,
+        kind: kind.into(),
+    }
+}
+
+/// 走自建代理/官方兜底发一次 CF 搜索请求，返回第一份成功 JSON。
+async fn cf_search_json(
+    app: &tauri::AppHandle,
+    client: &reqwest::Client,
+    params: &[(&str, String)],
+) -> Option<serde_json::Value> {
+    for base in [CF_PROXY_BASE, CURSEFORGE_SEARCH_URL] {
+        let mut request = client.get(format!("{base}/v1/mods/search")).query(params);
+        if base == CURSEFORGE_SEARCH_URL {
+            match curseforge_key(app) {
+                Ok(key) => request = request.header("x-api-key", key),
+                Err(_) => continue,
+            }
+        }
+        let attempt = request
+            .header("User-Agent", launcher_user_agent())
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await;
+        if let Ok(resp) = attempt {
+            if resp.status().is_success() {
+                if let Ok(value) = resp.json::<serde_json::Value>().await {
+                    return Some(value);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 中文查询的 CurseForge 精准反查：中文名库/解析服务给出英文名，再按
+/// CF slug 等值查询定位项目。CurseForge 的 searchFilter 对中文几乎无
+/// 结果、对英文名排序也很差（实测「Sophisticated Core」前 5 条不含
+/// 本体），slug 是唯一可靠的精确入口。与 Modrinth 精准反查一致，不带
+/// 游戏版本/加载器过滤——目标模组可能不支持当前筛选条件。
+async fn curseforge_precise_hits(
+    app: &tauri::AppHandle,
+    client: &reqwest::Client,
+    kind: &str,
+    query: &str,
+) -> Vec<DiscoverItem> {
+    if !contains_cjk(query) || kind == "world" {
+        return Vec::new();
+    }
+    let names = moddb::mcmod_live_english_names(app, query, Some(kind)).await;
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let class_id = cf_class_id(kind);
+    let kind_owned = kind.to_string();
+    // 并发反查所有英文名（串行 8 个名字要数秒；并发后约单次请求耗时）。
+    let tasks: Vec<_> = names
+        .iter()
+        .take(8)
+        .cloned()
+        .map(|name| {
+            let app = app.clone();
+            let client = client.clone();
+            let kind = kind_owned.clone();
+            tokio::spawn(async move {
+                let slug = cf_slug(&name);
+                if slug.len() < 2 {
+                    return Vec::new();
+                }
+                let mut params: Vec<(&str, String)> = vec![
+                    ("gameId", "432".into()),
+                    ("slug", slug.clone()),
+                    ("pageSize", "5".into()),
+                ];
+                if let Some(class_id) = class_id {
+                    params.push(("classId", class_id.to_string()));
+                }
+                let mut found: Vec<DiscoverItem> = Vec::new();
+                if let Some(value) = cf_search_json(&app, &client, &params).await {
+                    for entry in value
+                        .get("data")
+                        .and_then(|v| v.as_array())
+                        .into_iter()
+                        .flatten()
+                    {
+                        // slug 参数是等值匹配；仍校验一遍，防镜像忽略参数混入模糊结果。
+                        if entry.get("slug").and_then(|v| v.as_str()) == Some(slug.as_str()) {
+                            found.push(cf_item_to_discover_item(entry, &kind, true));
+                        }
+                    }
+                }
+                // slug 未命中（标点/别名差异）→ 名称检索 + 严格同名过滤兜底。
+                if found.is_empty() {
+                    let mut params: Vec<(&str, String)> = vec![
+                        ("gameId", "432".into()),
+                        ("searchFilter", name.clone()),
+                        ("pageSize", "20".into()),
+                        ("sortField", "2".into()),
+                        ("sortOrder", "desc".into()),
+                    ];
+                    if let Some(class_id) = class_id {
+                        params.push(("classId", class_id.to_string()));
+                    }
+                    let want = cf_normalize(&name);
+                    if let Some(value) = cf_search_json(&app, &client, &params).await {
+                        for entry in value
+                            .get("data")
+                            .and_then(|v| v.as_array())
+                            .into_iter()
+                            .flatten()
+                        {
+                            let entry_name = entry
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default();
+                            if cf_normalize(entry_name) == want {
+                                found.push(cf_item_to_discover_item(entry, &kind, true));
+                            }
+                        }
+                    }
+                }
+                found
+            })
+        })
+        .collect();
+    let mut items: Vec<DiscoverItem> = Vec::new();
+    for found in futures::future::join_all(tasks).await {
+        if let Ok(found) = found {
+            for item in found {
+                if !items.iter().any(|existing| existing.id == item.id) {
+                    items.push(item);
+                }
+            }
+        }
+    }
+    items.truncate(8);
+    items
+}
+
 async fn curseforge_discover(
     app: &tauri::AppHandle,
     client: &reqwest::Client,
@@ -2770,56 +3016,69 @@ async fn curseforge_discover(
             params.push(("modLoaderType", loader_id.to_string()));
         }
     }
-    let candidates =
-        curseforge_search_candidates(&query, proxy.as_deref());
-    let mut last_error = String::new();
-    let mut response: Option<serde_json::Value> = None;
-    for url in candidates {
-        let mut request = client.get(&url).query(&params);
-        // 官方端点需要 API Key；MCIM 镜像免 Key。无 Key 时跳过官方候选。
-        if url == CURSEFORGE_SEARCH_URL {
-            match curseforge_key(app) {
-                Ok(key) => {
-                    request = request.header("x-api-key", key);
-                }
-                Err(error) => {
-                    last_error = error;
-                    continue;
-                }
-            }
-        }
-        match request
-            .header("User-Agent", launcher_user_agent())
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => match resp.json::<serde_json::Value>().await {
-                Ok(value) => {
-                    // 对所有 CurseForge 候选（MCIM 镜像、官方、自定义代理）
-                    // 做相关性校验：中文关键词下镜像会忽略 searchFilter、官方
-                    // 也返回无关全量列表（2026-12-02 实测 total=10000+），垃圾
-                    // 结果一律拒收，视为失败继续下一候选（见
-                    // cf_search_response_relevant）。
-                    if !cf_search_response_relevant(query, &value) {
-                        last_error = "搜索结果与查询无关，已拒绝展示（CurseForge 对中文检索支持较差，建议改用 Modrinth 来源或英文关键词）".into();
+    let candidates = curseforge_search_candidates(&query, proxy.as_deref());
+    // 中文精准反查与常规搜索并发：反查走中文名库→英文名→slug 等值查询，
+    // 常规 searchFilter 对中文基本无结果（见 curseforge_precise_hits）。
+    let precise_fut = curseforge_precise_hits(app, client, kind, query);
+    let main_fut = async {
+        let mut last_error = String::new();
+        let mut response: Option<serde_json::Value> = None;
+        for url in candidates {
+            let mut request = client.get(&url).query(&params);
+            // 官方端点需要 API Key；MCIM 镜像免 Key。无 Key 时跳过官方候选。
+            if url == CURSEFORGE_SEARCH_URL {
+                match curseforge_key(app) {
+                    Ok(key) => {
+                        request = request.header("x-api-key", key);
+                    }
+                    Err(error) => {
+                        last_error = error;
                         continue;
                     }
-                    response = Some(value);
-                    break;
                 }
-                Err(error) => last_error = error.to_string(),
-            },
-            Ok(resp) => {
-                last_error = format!(
-                    "CurseForge 返回 HTTP {}。官方端点需在 console.curseforge.com 配置 API Key。",
-                    resp.status().as_u16()
-                );
             }
-            Err(error) => last_error = format!("CurseForge 请求失败：{error}"),
+            match request
+                .header("User-Agent", launcher_user_agent())
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => match resp.json::<serde_json::Value>().await {
+                    Ok(value) => {
+                        // 对所有 CurseForge 候选（MCIM 镜像、官方、自定义代理）
+                        // 做相关性校验：中文关键词下镜像会忽略 searchFilter、官方
+                        // 也返回无关全量列表（2026-12-02 实测 total=10000+），垃圾
+                        // 结果一律拒收，视为失败继续下一候选（见
+                        // cf_search_response_relevant）。
+                        if !cf_search_response_relevant(query, &value) {
+                            last_error = "搜索结果与查询无关，已拒绝展示（CurseForge 对中文检索支持较差，建议改用 Modrinth 来源或英文关键词）".into();
+                            continue;
+                        }
+                        response = Some(value);
+                        break;
+                    }
+                    Err(error) => last_error = error.to_string(),
+                },
+                Ok(resp) => {
+                    last_error = format!(
+                        "CurseForge 返回 HTTP {}。官方端点需在 console.curseforge.com 配置 API Key。",
+                        resp.status().as_u16()
+                    );
+                }
+                Err(error) => last_error = format!("CurseForge 请求失败：{error}"),
+            }
         }
-    }
-    let response =
-        response.ok_or_else(|| last_error)?;
+        (response, last_error)
+    };
+    let (mut precise_items, (response, last_error)) = tokio::join!(precise_fut, main_fut);
+    let response = match response {
+        Some(value) => value,
+        // 中文常规搜索全军覆没时，精准反查就是全部结果（否则会误报“搜不到”）。
+        None if !precise_items.is_empty() => {
+            let total = precise_items.len() as u64;
+            return Ok((precise_items, total));
+        }
+        None => return Err(last_error),
+    };
     let total = response
         .pointer("/pagination/totalCount")
         .and_then(|value| value.as_u64())
@@ -2829,92 +3088,16 @@ async fn curseforge_discover(
         .and_then(|value| value.as_array())
         .into_iter()
         .flatten()
-        .map(|item| {
-            let categories: Vec<String> = item
-                .get("categories")
-                .and_then(|value| value.as_array())
-                .into_iter()
-                .flatten()
-                .filter_map(|value| value.get("name"))
-                .filter_map(|value| value.as_str().map(str::to_string))
-                .collect();
-            let mut game_versions: Vec<String> = Vec::new();
-            let mut loaders: Vec<String> = Vec::new();
-            if let Some(indexes) = item
-                .get("latestFilesIndexes")
-                .and_then(|value| value.as_array())
-            {
-                for index in indexes {
-                    if let Some(version) = index.get("gameVersion").and_then(|value| value.as_str())
-                    {
-                        if !game_versions.iter().any(|value| value == version) {
-                            game_versions.push(version.to_string());
-                        }
-                    }
-                    if let Some(name) = index
-                        .get("modLoader")
-                        .and_then(|value| value.as_u64())
-                        .and_then(cf_loader_name)
-                    {
-                        let name = name.to_string();
-                        if !loaders.contains(&name) {
-                            loaders.push(name);
-                        }
-                    }
-                }
-            }
-            let slug = item
-                .get("slug")
-                .and_then(|value| value.as_str())
-                .unwrap_or_default()
-                .to_string();
-            DiscoverItem {
-                source: "CurseForge".into(),
-                precise: false,
-                id: item
-                    .get("id")
-                    .and_then(|value| value.as_u64())
-                    .unwrap_or_default()
-                    .to_string(),
-                url: item
-                    .get("links")
-                    .and_then(|value| value.get("websiteUrl"))
-                    .and_then(|value| value.as_str())
-                    .unwrap_or_default()
-                    .into(),
-                slug,
-                name: item
-                    .get("name")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or_default()
-                    .into(),
-                description: item
-                    .get("summary")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or_default()
-                    .into(),
-                icon_url: item
-                    .get("logo")
-                    .and_then(|value| value.get("url"))
-                    .and_then(|value| value.as_str())
-                    .map(str::to_string),
-                downloads: item
-                    .get("downloadCount")
-                    .and_then(|value| value.as_u64())
-                    .unwrap_or_default(),
-                follows: 0,
-                updated: item
-                    .get("dateModified")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or_default()
-                    .into(),
-                categories,
-                game_versions,
-                loaders,
-                kind: kind.into(),
-            }
-        })
+        .map(|item| cf_item_to_discover_item(item, kind, false))
         .collect();
+    // 精准命中（slug 等值反查）置顶；常规结果里同 id 不重复。
+    if !precise_items.is_empty() {
+        precise_items.retain(|hit| !items.iter().any(|item| item.id == hit.id));
+        if !precise_items.is_empty() {
+            precise_items.extend(items);
+            items = precise_items;
+        }
+    }
     // 中文查询补一层 MCIM 官方翻译名（英文名保留在括号里，便于对照）。
     if contains_cjk(query) && !items.is_empty() {
         let ids: Vec<u64> = items.iter().filter_map(|x| x.id.parse().ok()).collect();
@@ -4066,6 +4249,55 @@ mod tests {
         assert!(cf_search_response_relevant("  ", &garbage));
         // data 缺失/非列表 → 视为不相关，走官方兜底。
         assert!(!cf_search_response_relevant("背包", &serde_json::json!({})));
+    }
+
+    #[test]
+    fn curseforge_slug_matches_project_conventions() {
+        assert_eq!(cf_slug("Sophisticated Core"), "sophisticated-core");
+        assert_eq!(cf_slug("Traveler's Backpack"), "travelers-backpack");
+        assert_eq!(cf_slug("JEI"), "jei");
+        assert_eq!(cf_slug("  !!!  "), "");
+        assert_eq!(cf_slug("Create: Stuff 'N Additions"), "create-stuff-n-additions");
+    }
+
+    #[test]
+    fn curseforge_name_normalize_ignores_punctuation() {
+        assert_eq!(cf_normalize("Sophisticated Core"), "sophisticatedcore");
+        assert_eq!(
+            cf_normalize("Sophisticated Core (Unofficial Fabric port)"),
+            "sophisticatedcoreunofficialfabricport"
+        );
+    }
+
+    #[test]
+    fn curseforge_item_maps_to_discover_item() {
+        let item = serde_json::json!({
+            "id": 618298u64,
+            "name": "Sophisticated Core",
+            "slug": "sophisticated-core",
+            "summary": "Library mod for Sophisticated mods",
+            "downloadCount": 123456u64,
+            "dateModified": "2026-01-01T00:00:00Z",
+            "links": { "websiteUrl": "https://www.curseforge.com/minecraft/mc-mods/sophisticated-core" },
+            "logo": { "url": "https://example.com/logo.png" },
+            "categories": [ { "name": "Library" } ],
+            "latestFilesIndexes": [
+                { "gameVersion": "1.20.1", "modLoader": 1u64 },
+                { "gameVersion": "1.20.1", "modLoader": 4u64 }
+            ]
+        });
+        let mapped = cf_item_to_discover_item(&item, "mod", true);
+        assert!(mapped.precise);
+        assert_eq!(mapped.source, "CurseForge");
+        assert_eq!(mapped.id, "618298");
+        assert_eq!(mapped.slug, "sophisticated-core");
+        assert_eq!(mapped.name, "Sophisticated Core");
+        assert_eq!(mapped.downloads, 123456);
+        assert_eq!(mapped.categories, vec!["Library".to_string()]);
+        assert_eq!(mapped.game_versions, vec!["1.20.1".to_string()]);
+        assert!(mapped.loaders.contains(&"Forge".to_string()));
+        assert!(mapped.loaders.contains(&"Fabric".to_string()));
+        assert_eq!(mapped.kind, "mod");
     }
 
     #[test]

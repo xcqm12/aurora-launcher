@@ -1031,17 +1031,25 @@ fn modrinth_search_candidates(query: &str) -> Vec<String> {
 
 /// CurseForge 搜索 URL 候选：用户自定义代理端点优先；否则中文查询走
 /// MCIM（免 API Key），官方兜底。
+/// 自建 CurseForge 代理（mcdles 海外机直连官方，服务端注入 key，免用户配置）
+const CF_PROXY_BASE: &str = "https://mcdles.us.ci/curseforge";
+
 fn curseforge_search_candidates(query: &str, proxy_base: Option<&str>) -> Vec<String> {
     if let Some(base) = proxy_base {
         return vec![format!("{base}/search")];
     }
+    // 自建代理免 Key，官方兜底（需用户自配 Key）；中文查询仍优先 MCIM 翻译索引。
     if contains_cjk(query) {
         vec![
             format!("{MCIM_SEARCH_BASE}/curseforge/v1/mods/search"),
+            format!("{CF_PROXY_BASE}/v1/mods/search"),
             CURSEFORGE_SEARCH_URL.to_string(),
         ]
     } else {
-        vec![CURSEFORGE_SEARCH_URL.to_string()]
+        vec![
+            format!("{CF_PROXY_BASE}/v1/mods/search"),
+            CURSEFORGE_SEARCH_URL.to_string(),
+        ]
     }
 }
 
@@ -1229,7 +1237,7 @@ async fn search_curseforge(
             ("searchFilter", query.as_str()),
             ("pageSize", "24"),
         ]);
-        // 官方端点需要 API Key；MCIM 镜像免 Key。无 Key 时跳过官方候选。
+        // 官方端点需要 API Key；MCIM 镜像与自建代理免 Key。无 Key 时跳过官方候选。
         if url == CURSEFORGE_SEARCH_URL {
             match curseforge_key(&app) {
                 Ok(key) => {
@@ -1337,42 +1345,77 @@ async fn curseforge_files(
     game_version: Option<String>,
     mod_loader_type: Option<u32>,
 ) -> Result<Vec<CurseForgeFile>, String> {
+    // 候选：自定义代理 > 自建免 Key 代理（服务端注入 key）> 官方（需 Key）
     let proxy = curseforge_proxy();
-    let endpoint = proxy
-        .as_ref()
-        .map(|base| format!("{base}/files/{mod_id}"))
-        .unwrap_or_else(|| format!("https://api.curseforge.com/v1/mods/{mod_id}/files"));
-    let mut request = http_client(&app)?.get(endpoint).query(&[
-        ("gameId", "432"),
-        ("pageSize", "50"),
-        ("sortField", "3"),
-        ("sortOrder", "desc"),
-    ]);
-    if proxy.is_none() {
-        request = request.header("x-api-key", curseforge_key(&app)?);
+    let mut endpoints: Vec<String> = Vec::new();
+    if let Some(base) = proxy.as_ref() {
+        endpoints.push(format!("{base}/files/{mod_id}"));
     }
-    if let Some(version) = game_version {
-        request = request.query(&[("gameVersion", version)]);
+    endpoints.push(format!("{CF_PROXY_BASE}/files/{mod_id}"));
+    endpoints.push(format!("https://api.curseforge.com/v1/mods/{mod_id}/files"));
+    let mut last_error = String::new();
+    for endpoint in &endpoints {
+        let needs_key = endpoint.starts_with("https://api.curseforge.com");
+        let mut request = http_client(&app)?.get(endpoint).query(&[
+            ("gameId", "432"),
+            ("pageSize", "50"),
+            ("sortField", "3"),
+            ("sortOrder", "desc"),
+        ]);
+        if needs_key {
+            match curseforge_key(&app) {
+                Ok(key) => request = request.header("x-api-key", key),
+                Err(error) => {
+                    last_error = error;
+                    continue;
+                }
+            }
+        }
+        if let Some(version) = game_version.as_deref() {
+            request = request.query(&[("gameVersion", version)]);
+        }
+        if let Some(loader) = mod_loader_type {
+            request = request.query(&[("modLoaderType", loader.to_string())]);
+        }
+        let resp = match request
+            .header("User-Agent", launcher_user_agent())
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => {
+                last_error = format!(
+                    "CurseForge 文件接口返回 HTTP {}。请检查 API Key 是否有效。",
+                    r.status().as_u16()
+                );
+                continue;
+            }
+            Err(e) => {
+                last_error = format!("CurseForge 文件请求失败：{e}");
+                continue;
+            }
+        };
+        let response: serde_json::Value = match resp.json().await {
+            Ok(v) => v,
+            Err(e) => {
+                last_error = format!("无法解析 CurseForge 文件响应：{e}");
+                continue;
+            }
+        };
+        let files = parse_curseforge_files(&response, mod_id);
+        if !files.is_empty() {
+            return Ok(files);
+        }
+        last_error = "CurseForge 文件列表为空".into();
     }
-    if let Some(loader) = mod_loader_type {
-        request = request.query(&[("modLoaderType", loader.to_string())]);
-    }
-    let response = request
-        .header("User-Agent", launcher_user_agent())
-        .send()
-        .await
-        .map_err(|e| format!("CurseForge 文件请求失败：{e}"))?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "CurseForge 文件接口返回 HTTP {}。请检查 API Key 是否有效。",
-            response.status().as_u16()
-        ));
-    }
-    let response: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|e| format!("无法解析 CurseForge 文件响应：{e}"))?;
-    Ok(response
+    Err(last_error)
+}
+
+fn parse_curseforge_files(
+    response: &serde_json::Value,
+    mod_id: u64,
+) -> Vec<CurseForgeFile> {
+    response
         .get("data")
         .and_then(|v| v.as_array())
         .into_iter()
@@ -1433,7 +1476,7 @@ async fn curseforge_files(
                 sha1,
             }
         })
-        .collect())
+        .collect()
 }
 
 pub(crate) fn instance_root(app: &tauri::AppHandle, instance_id: &str) -> Result<PathBuf, String> {
@@ -3980,16 +4023,21 @@ mod tests {
             ]
         );
 
-        // CurseForge：中文走 MCIM（免 Key）+ 官方兜底；自定义代理端点优先。
+        // CurseForge：中文走 MCIM（免 Key）→ 自建代理（免 Key）→ 官方兜底；
+        // 自定义代理端点优先。英文：自建代理 → 官方（需 Key）。
         let cf = curseforge_search_candidates("背包", None);
-        assert_eq!(cf.len(), 2);
+        assert_eq!(cf.len(), 3);
         assert!(cf[0].starts_with("https://mod.mcimirror.top/curseforge/v1/mods/search"));
-        assert_eq!(cf[1], CURSEFORGE_SEARCH_URL);
+        assert_eq!(cf[1], format!("{CF_PROXY_BASE}/v1/mods/search"));
+        assert_eq!(cf[2], CURSEFORGE_SEARCH_URL);
         let cf_proxy = curseforge_search_candidates("背包", Some("http://127.0.0.1:9999"));
         assert_eq!(cf_proxy, vec!["http://127.0.0.1:9999/search".to_string()]);
         assert_eq!(
             curseforge_search_candidates("backpack", None),
-            vec![CURSEFORGE_SEARCH_URL]
+            vec![
+                format!("{CF_PROXY_BASE}/v1/mods/search"),
+                CURSEFORGE_SEARCH_URL.to_string()
+            ]
         );
     }
 

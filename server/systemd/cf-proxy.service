@@ -1,0 +1,14 @@
+[Unit]
+Description=Aurora CurseForge API proxy (encrypted key in memory)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/bin/cf-proxy.py
+Restart=always
+RestartSec=3
+User=root
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

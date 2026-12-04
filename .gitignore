@@ -38,3 +38,4 @@ build/
 scripts/.dbcache/
 scripts/.syncdb*/
 __pycache__/
+target-verify/dist-migrate/

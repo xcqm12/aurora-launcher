@@ -4,7 +4,7 @@ Windows 优先的 Minecraft 启动器：Rust + Tauri 2 + React 19。真正的游
 
 - 仓库：<https://github.com/xcqm12/aurora-launcher>
 - 最新 Release：<https://github.com/xcqm12/aurora-launcher/releases/latest>
-- 分发下载页：<https://mcdles.us.ci/>
+- 分发下载页：<https://aurora.qlm.org.cn/>（原 mcdles.us.ci）
 - 历史版本更新记录：[RELEASE_NOTES.md](RELEASE_NOTES.md)
 
 ## 预览
@@ -17,7 +17,7 @@ Windows 优先的 Minecraft 启动器：Rust + Tauri 2 + React 19。真正的游
 | --- | --- |
 | ![音乐舱](docs/images/screenshot-music.jpg) | ![在线更新](docs/images/screenshot-settings-update.jpg) |
 
-[![宣传视频](docs/images/promo-cover.jpg)](https://mcdles.us.ci/media/aurora-promo.mp4)　*▶ 点击封面观看宣传视频（mcdles.us.ci）*
+[![宣传视频](docs/images/promo-cover.jpg)](https://mcdles.us.ci/media/aurora-promo.mp4)　*▶ 点击封面观看宣传视频（aurora.qlm.org.cn）*
 
 ## 功能一览
 
@@ -68,7 +68,7 @@ node scripts/build-variant.mjs cn            # target/cn（锁区变体）
 
 - [RELEASE_NOTES.md](RELEASE_NOTES.md) — 全部版本更新记录（启动器内置同款）。
 - [docs/](docs/) — Mojang 应用审核申请材料等专题文档。
-- [server/distribution-site/](server/distribution-site/) — 分发下载站源码（mcdles.us.ci）。
+- [server/distribution-site/](server/distribution-site/) — 分发下载站源码（aurora.qlm.org.cn）。
 - [server/region-gate/](server/region-gate/) — Cloudflare 锁区网关 Worker 模板（未部署；GitHub Release 无法按地区阻止下载）。
 - [mod/companion/](mod/companion/) — AI 伙伴 Fabric 模组源码（Forge 1.20.1 变体在 `mod/companion-forge/`）。
 

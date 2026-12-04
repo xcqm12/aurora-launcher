@@ -18,10 +18,12 @@ use std::{
 use crate::{data_dir, http_client, launcher_user_agent, unix_now};
 
 /// 数据库发布地址（gzip JSON，构建管线生成）。
-const MODDB_URLS: [&str; 5] = [
+const MODDB_URLS: [&str; 6] = [
     // 自建同步服务（服务端每天自动更新，含模组 + 整合包）优先；
+    // aurora.qlm.org.cn 为其镜像（分发站已迁移到 45 服务器）；
     // 其余为静态快照兜底。
     "https://mc.qlm.org.cn/moddb.json.gz",
+    "https://aurora.qlm.org.cn/download/moddb.json.gz",
     "https://mcdles.us.ci/download/moddb.json.gz",
     "https://cdn.jsdelivr.net/gh/xcqm12/aurora-launcher@main/moddb/moddb.json.gz",
     "https://github.com/xcqm12/aurora-launcher/releases/download/v0.7.2/moddb.json.gz",

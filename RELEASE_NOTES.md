@@ -1,4 +1,12 @@
-# Aurora Launcher v0.7.3.1
+# Aurora Launcher v0.7.3.2
+
+- **服务端角色重划**：mcdles.us.ci 停用分发站，转为 **API 代理**（海外直连上游，服务端注入 CF Key——本版起 CurseForge 搜索与文件列表**无需用户自配 Key 即可用**，有自定义 Key/代理的仍优先走自己的）；分发站全量迁移至 **aurora.qlm.org.cn**（45 服务器，mirror+CDN 同机）。
+- CurseForge 候选链：自定义代理 > **自建免 Key 代理（新增）** > 官方（需 Key）；中文查询仍 MCIM（mcimirror.top）优先，MCIM 保留不动。
+- 中文名库 MODDB 源新增 `aurora.qlm.org.cn` 镜像（与 mc.qlm.org.cn 同机同源，每日自动同步）。
+- README 分发页链接更新为 aurora.qlm.org.cn。
+
+# Aurora Launcher v0.7.3.1（历史）
+# Aurora Launcher v0.7.3.1（历史）
 
 - **前置依赖检查对齐 PCL CE**：安装 Modrinth 模组时先索引实例 mods 目录（含 `.jar.disabled`），**必需前置已存在（按 slug/名称与文件名匹配）直接标记「已存在（跳过）」**，不再重复下载——离线或网络受限时依赖检查照样通过（此前「精妙背包」的前置「精妙核心」明明已在实例里，却因重复下载被网络问题卡成失败）。
 - **失败原因行内显示**：前置安装失败不再只报「失败」，每行直接显示具体错误（截断 60 字符），配合汇总提示快速定位。

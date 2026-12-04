@@ -19,11 +19,9 @@ use crate::{data_dir, http_client, safe_filename, write_atomic};
 /// 客人通过 DHCP 在同一子网自动取址；共享节点用于打洞/中继。
 const EASYTIER_RELEASE_API: &str = "https://api.github.com/repos/EasyTier/EasyTier/releases/latest";
 const HOST_IPV4: &str = "10.144.144.1";
-const DEFAULT_PEERS: &[&str] = &[
-    "tcp://public.easytier.cn:11010",
-    "tcp://public.easytier.top:11010",
-    "tcp://easytier.public.kkrainbow.top:11010",
-];
+/// 默认共享节点：自建（45 服务器，常驻公共中转）。公共域名
+/// public.easytier.cn/top/kkrainbow.top 已 NXDOMAIN 失效（2026-11 实测）。
+const DEFAULT_PEERS: &[&str] = &["tcp://45.205.23.64:11010"];
 const EASYTIER_MAX_BYTES: usize = 200 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize)]

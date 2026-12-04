@@ -1,4 +1,9 @@
-# Aurora Launcher v0.7.3.2
+# Aurora Launcher v0.7.3.3
+
+- **联机共享节点换为自建**：内置默认节点从三个失效公共域名（public.easytier.cn/top/kkrainbow.top，已 NXDOMAIN）换为自建常驻节点 `tcp://45.205.23.64:11010`（EasyTier 2.6.4，systemd 常驻、--no-tun 纯中继、防火墙已放行）；设置 → 联机共享节点可覆盖（逗号分隔多个）。
+
+# Aurora Launcher v0.7.3.2（历史）
+# Aurora Launcher v0.7.3.2（历史）
 
 - **服务端角色重划**：mcdles.us.ci 停用分发站，转为 **API 代理**（海外直连上游，服务端注入 CF Key——本版起 CurseForge 搜索与文件列表**无需用户自配 Key 即可用**，有自定义 Key/代理的仍优先走自己的）；分发站全量迁移至 **aurora.qlm.org.cn**（45 服务器，mirror+CDN 同机）。
 - CurseForge 候选链：自定义代理 > **自建免 Key 代理（新增）** > 官方（需 Key）；中文查询仍 MCIM（mcimirror.top）优先，MCIM 保留不动。

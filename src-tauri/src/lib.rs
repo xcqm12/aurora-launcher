@@ -2764,6 +2764,41 @@ fn cf_normalize(text: &str) -> String {
         .collect()
 }
 
+/// 英文名首字母缩写（Just Enough Items → jei，Applied Energistics 2 →
+/// ae2）：部分项目的 CF slug 就是缩写（JEI），名称式 slug 查不到。
+fn cf_acronym(name: &str) -> String {
+    let mut out = String::new();
+    let mut word_start = true;
+    for ch in name.chars() {
+        if ch.is_ascii_alphabetic() {
+            if word_start {
+                out.push(ch.to_ascii_lowercase());
+                word_start = false;
+            }
+        } else if ch.is_ascii_digit() {
+            out.push(ch);
+            word_start = false;
+        } else {
+            word_start = true;
+        }
+    }
+    out
+}
+
+/// 反查名称与 CF 项目名的宽松匹配：完全相等，或一方是另一方的前缀
+/// （IC2 在 CF 叫 Industrial Craft，百科叫 IndustrialCraft 2）。仅用于
+/// slug 未命中的兜底，短名（<8 字符）不做前缀匹配防误报。
+fn cf_name_matches(want: &str, entry: &str) -> bool {
+    if want.is_empty() || entry.is_empty() {
+        return false;
+    }
+    if want == entry {
+        return true;
+    }
+    let shorter = want.len().min(entry.len());
+    shorter >= 8 && (want.starts_with(entry) || entry.starts_with(want))
+}
+
 /// CurseForge 搜索条目 → DiscoverItem（常规搜索与精准反查共用映射）。
 fn cf_item_to_discover_item(item: &serde_json::Value, kind: &str, precise: bool) -> DiscoverItem {
     let categories: Vec<String> = item
@@ -2909,33 +2944,42 @@ async fn curseforge_precise_hits(
             let client = client.clone();
             let kind = kind_owned.clone();
             tokio::spawn(async move {
-                let slug = cf_slug(&name);
-                if slug.len() < 2 {
-                    return Vec::new();
-                }
-                let mut params: Vec<(&str, String)> = vec![
-                    ("gameId", "432".into()),
-                    ("slug", slug.clone()),
-                    ("pageSize", "5".into()),
-                ];
-                if let Some(class_id) = class_id {
-                    params.push(("classId", class_id.to_string()));
-                }
                 let mut found: Vec<DiscoverItem> = Vec::new();
-                if let Some(value) = cf_search_json(&app, &client, &params).await {
-                    for entry in value
-                        .get("data")
-                        .and_then(|v| v.as_array())
-                        .into_iter()
-                        .flatten()
-                    {
-                        // slug 参数是等值匹配；仍校验一遍，防镜像忽略参数混入模糊结果。
-                        if entry.get("slug").and_then(|v| v.as_str()) == Some(slug.as_str()) {
-                            found.push(cf_item_to_discover_item(entry, &kind, true));
+                // 先试名称式 slug，再试首字母缩写（Just Enough Items → jei）。
+                let mut tried: Vec<String> = Vec::new();
+                for candidate in [cf_slug(&name), cf_acronym(&name)] {
+                    if candidate.len() < 2 || tried.contains(&candidate) {
+                        continue;
+                    }
+                    tried.push(candidate.clone());
+                    let mut params: Vec<(&str, String)> = vec![
+                        ("gameId", "432".into()),
+                        ("slug", candidate.clone()),
+                        ("pageSize", "5".into()),
+                    ];
+                    if let Some(class_id) = class_id {
+                        params.push(("classId", class_id.to_string()));
+                    }
+                    if let Some(value) = cf_search_json(&app, &client, &params).await {
+                        for entry in value
+                            .get("data")
+                            .and_then(|v| v.as_array())
+                            .into_iter()
+                            .flatten()
+                        {
+                            // slug 参数是等值匹配；仍校验一遍，防镜像忽略参数混入模糊结果。
+                            if entry.get("slug").and_then(|v| v.as_str())
+                                == Some(candidate.as_str())
+                            {
+                                found.push(cf_item_to_discover_item(entry, &kind, true));
+                            }
                         }
                     }
+                    if !found.is_empty() {
+                        break;
+                    }
                 }
-                // slug 未命中（标点/别名差异）→ 名称检索 + 严格同名过滤兜底。
+                // slug 未命中（标点/别名差异）→ 名称检索 + 宽松同名过滤兜底。
                 if found.is_empty() {
                     let mut params: Vec<(&str, String)> = vec![
                         ("gameId", "432".into()),
@@ -2959,7 +3003,7 @@ async fn curseforge_precise_hits(
                                 .get("name")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or_default();
-                            if cf_normalize(entry_name) == want {
+                            if cf_name_matches(&want, &cf_normalize(entry_name)) {
                                 found.push(cf_item_to_discover_item(entry, &kind, true));
                             }
                         }
@@ -4267,6 +4311,23 @@ mod tests {
             cf_normalize("Sophisticated Core (Unofficial Fabric port)"),
             "sophisticatedcoreunofficialfabricport"
         );
+    }
+
+    #[test]
+    fn curseforge_acronym_and_name_match() {
+        assert_eq!(cf_acronym("Just Enough Items"), "jei");
+        assert_eq!(cf_acronym("Applied Energistics 2"), "ae2");
+        assert_eq!(cf_acronym("Sophisticated Core"), "sc");
+        assert_eq!(cf_acronym("Create"), "c");
+        // IC2 在 CF 叫 Industrial Craft（百科英文名多一个 2）。
+        assert!(cf_name_matches("industrialcraft2", "industrialcraft"));
+        assert!(cf_name_matches("jei", "jei"));
+        // 短名不做前缀匹配，防 Core/CoreLib 之类误报。
+        assert!(!cf_name_matches("core", "corelib"));
+        assert!(cf_name_matches(
+            "sophisticatedcore",
+            "sophisticatedcorelegacy"
+        ));
     }
 
     #[test]

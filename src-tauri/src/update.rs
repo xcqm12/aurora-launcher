@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use tauri::Emitter;
 
-use crate::{data_dir, github_api_request};
+use crate::{data_dir, github_api_request, github_public_request, send_github_request};
 
 const LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/xcqm12/aurora-launcher/releases/latest";
@@ -106,10 +106,7 @@ fn updates_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 #[tauri::command]
 pub(crate) async fn check_for_update(app: tauri::AppHandle) -> Result<UpdateCheck, String> {
     let client = crate::http_client(&app)?;
-    let response = github_api_request(&client, LATEST_RELEASE_API)
-        .send()
-        .await
-        .map_err(|e| format!("无法访问 GitHub Release：{e}"))?;
+    let response = send_github_request(&client, LATEST_RELEASE_API).await?;
     if !response.status().is_success() {
         return Err(format!("GitHub 返回 HTTP {}", response.status().as_u16()));
     }
@@ -163,7 +160,7 @@ pub(crate) async fn check_for_update(app: tauri::AppHandle) -> Result<UpdateChec
                 .to_string();
             let size = asset.get("size").and_then(|v| v.as_u64()).unwrap_or_default();
             if name == "SHA256SUMS.txt" {
-                if let Ok(text) = github_api_request(&client, &url).send().await {
+                if let Ok(text) = send_github_request(&client, &url).await {
                     if text.status().is_success() {
                         if let Ok(body) = text.text().await {
                             sums_text = body;
@@ -353,13 +350,27 @@ where
         if received > 0 {
             request = request.header("Range", format!("bytes={received}-"));
         }
-        let response = match request.send().await {
+        let mut response = match request.send().await {
             Ok(item) => item,
             Err(error) => {
                 last_error = error.to_string();
                 continue;
             }
         };
+        // token 过期/失效（401）时改匿名重试同一 Range 请求。
+        if response.status().as_u16() == 401 && crate::github_api_token().is_some() {
+            let mut retry = github_public_request(client, url);
+            if received > 0 {
+                retry = retry.header("Range", format!("bytes={received}-"));
+            }
+            match retry.send().await {
+                Ok(item) => response = item,
+                Err(error) => {
+                    last_error = error.to_string();
+                    continue;
+                }
+            }
+        }
         let status = response.status();
         if status.as_u16() == 416 {
             // Range 起点越界（远端文件变小）：丢弃 part 重来。

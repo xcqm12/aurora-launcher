@@ -3597,6 +3597,41 @@ function SettingsPage({
   const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
   const [updateResult, setUpdateResult] = useState("");
   const [updateDone, setUpdateDone] = useState("");
+  const [cacheClearing, setCacheClearing] = useState(false);
+  const [cacheResult, setCacheResult] = useState("");
+
+  const formatBytes = (bytes: number) => {
+    if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GiB`;
+    if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MiB`;
+    if (bytes >= 1024) return `${(bytes / 1024).toFixed(0)} KiB`;
+    return `${bytes} B`;
+  };
+
+  const clearCache = async () => {
+    if (
+      !window.confirm(
+        "清除游戏缓存：删除共享目录与所有实例下的 assets、libraries（可重新下载）。存档、模组、配置、日志不受影响。继续？",
+      )
+    ) {
+      return;
+    }
+    setCacheClearing(true);
+    setCacheResult("");
+    try {
+      const report = await api.clearGameCache();
+      setCacheResult(
+        report.cleared === 0
+          ? "没有找到可清理的缓存目录。"
+          : `已清理 ${report.cleared} 个缓存目录，释放 ${formatBytes(report.freed_bytes)}${
+              report.failed.length ? `；${report.failed.length} 个目录清理失败（可能被占用）：${report.failed.join("；")}` : ""
+            }`,
+      );
+    } catch (error) {
+      setCacheResult(String(error));
+    } finally {
+      setCacheClearing(false);
+    }
+  };
 
   const runUpdateCheck = async () => {
     setUpdateBusy(true);
@@ -4448,6 +4483,27 @@ function SettingsPage({
         </div>
         <p className="security-note">
           共享目录用于已存在的官方游戏文件，避免重复下载数 GB 的 assets；实例的 mods、saves、config、logs 仍完全隔离。不填则每个实例独立下载。
+        </p>
+      </section>
+
+      <section className="settings-card">
+        <div className="settings-heading">
+          <div className="setting-icon network">
+            <Trash2 size={22} />
+          </div>
+          <div>
+            <h3>清除游戏缓存</h3>
+            <p>删除共享目录与所有实例下的 assets、libraries，下次启动会按需重新下载。</p>
+          </div>
+        </div>
+        <div className="settings-actions">
+          <button className="ghost-button" onClick={() => void clearCache()} disabled={cacheClearing}>
+            {cacheClearing ? <LoaderCircle className="spin" size={17} /> : <Trash2 size={16} />} 清理缓存文件
+          </button>
+        </div>
+        {cacheResult && <div className="inline-note">{cacheResult}</div>}
+        <p className="security-note">
+          存档、模组、资源包、配置与日志不会被删除；请先关闭正在运行的实例，否则被占用的文件可能清理失败。
         </p>
       </section>
 

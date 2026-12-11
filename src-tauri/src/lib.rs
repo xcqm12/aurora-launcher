@@ -1,5 +1,6 @@
 mod ai;
 mod auth;
+mod cache;
 mod changelog;
 mod content;
 mod launch;
@@ -384,14 +385,46 @@ pub(crate) fn launcher_user_agent() -> String {
 
 /// 给 GitHub API 请求挂认证头（有 token 才挂）。
 pub(crate) fn github_api_request(client: &reqwest::Client, url: &str) -> reqwest::RequestBuilder {
-    let builder = client
-        .get(url)
-        .header("User-Agent", launcher_user_agent())
-        .header("Accept", "application/vnd.github+json");
+    let builder = github_public_request(client, url);
     match github_api_token() {
         Some(token) => builder.header("Authorization", format!("Bearer {token}")),
         None => builder,
     }
+}
+
+/// 匿名 GitHub 请求（不带 Authorization），供 token 失效时兜底。
+pub(crate) fn github_public_request(client: &reqwest::Client, url: &str) -> reqwest::RequestBuilder {
+    client
+        .get(url)
+        .header("User-Agent", launcher_user_agent())
+        .header("Accept", "application/vnd.github+json")
+}
+
+/// 带 token 请求 GitHub；token 过期/被吊销返回 401 时自动改用匿名重试，
+/// 避免「检查更新」因本地配置了失效令牌而整体失败。
+pub(crate) async fn send_github_request(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<reqwest::Response, String> {
+    let token = github_api_token();
+    let Some(token) = token else {
+        return github_public_request(client, url)
+            .send()
+            .await
+            .map_err(|e| format!("无法访问 GitHub：{e}"));
+    };
+    let response = github_public_request(client, url)
+        .header("Authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .map_err(|e| format!("无法访问 GitHub：{e}"))?;
+    if response.status().as_u16() == 401 {
+        return github_public_request(client, url)
+            .send()
+            .await
+            .map_err(|e| format!("无法访问 GitHub：{e}"));
+    }
+    Ok(response)
 }
 
 pub(crate) fn unix_now() -> u64 {
@@ -4187,6 +4220,17 @@ mod github_token_tests {
             Err(_) => std::env::remove_var("AURORA_GITHUB_TOKEN"),
         }
     }
+
+    #[test]
+    fn github_public_request_never_sets_auth_header() {
+        let client = reqwest::Client::new();
+        std::env::set_var("AURORA_GITHUB_TOKEN", "ghp_test123");
+        let request = github_public_request(&client, "https://api.github.com/repos/x/y")
+            .build()
+            .unwrap();
+        assert!(request.headers().get("Authorization").is_none());
+        std::env::remove_var("AURORA_GITHUB_TOKEN");
+    }
 }
 
 #[cfg(test)]
@@ -4520,6 +4564,7 @@ pub fn run() {
             update::check_for_update,
             update::download_update,
             update::apply_update,
+            cache::clear_game_cache,
             update::open_update_folder,
             install_curseforge_file,
             download_curseforge_file,

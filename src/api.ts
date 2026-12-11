@@ -103,6 +103,11 @@ export type UpdateCheck = {
   assets: UpdateAsset[];
 };
 export type UpdateDownload = { path: string; sha256: string; size: number };
+export type ClearCacheReport = {
+  freed_bytes: number;
+  cleared: number;
+  failed: string[];
+};
 export type UpdateProgress = {
   filename: string;
   downloaded: number;
@@ -364,6 +369,7 @@ export const api = {
     }),
   applyUpdate: (path: string) => invoke<void>("apply_update", { path }),
   openUpdateFolder: () => invoke<void>("open_update_folder"),
+  clearGameCache: () => invoke<ClearCacheReport>("clear_game_cache"),
   instances: () => invoke<Instance[]>("list_instances"),
   loaders: () => invoke<LoaderInfo[]>("list_loaders"),
   java: () => invoke<{ path: string; version: string; vendor: string }[]>("detect_java"),

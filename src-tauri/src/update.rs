@@ -1,7 +1,7 @@
 //! 启动器在线更新：从 GitHub Release 检查新版本、下载到数据目录 `updates/`
-//! 并校验 SHA256。下载完成后不自动运行安装器/替换自身（运行中的 exe 被
-//! 锁定，且静默执行安装包越过用户授权）——完成后打开所在文件夹，由用户
-//! 手动执行。
+//! 并校验 SHA256。安装版下载完成后自动静默运行安装器完成更新：安装器就
+//! 地覆盖旧版本（沿用原安装位置与快捷方式），数据目录（实例、账户、设置）
+//! 不受影响，装完自动重启启动器。便携版不能走安装器，仍由用户手动替换。
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -468,6 +468,62 @@ pub(crate) fn open_update_folder(app: tauri::AppHandle) -> Result<(), String> {
         .map_err(|e| format!("无法打开目录：{e}"))
 }
 
+/// 校验安装包路径：必须位于更新目录内、是存在的 exe，且文件名带 `setup`
+/// （便携版是单文件，不能交给安装器覆盖）。
+fn validate_update_installer(dir: &std::path::Path, path: &str) -> Result<PathBuf, String> {
+    let dir = dir
+        .canonicalize()
+        .map_err(|e| format!("更新目录不可用：{e}"))?;
+    let canonical = PathBuf::from(path)
+        .canonicalize()
+        .map_err(|e| format!("更新文件不存在：{e}"))?;
+    if !canonical.starts_with(&dir) {
+        return Err("更新文件不在更新目录内".into());
+    }
+    let is_exe = canonical
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("exe"))
+        == Some(true);
+    if !is_exe {
+        return Err("更新文件不是可执行安装包".into());
+    }
+    let name = canonical
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !name.contains("setup") {
+        return Err("便携版不支持自动更新，请退出启动器后手动替换文件".into());
+    }
+    Ok(canonical)
+}
+
+/// 静默运行已校验的安装包完成更新：安装器就地覆盖旧版本（原安装位置、
+/// 快捷方式与注册项沿用），用户数据目录不随升级清理；`/R` 让安装完成后
+/// 自动重新拉起启动器。当前进程随后主动退出，释放主程序文件占用。
+#[tauri::command]
+pub(crate) fn apply_update(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    let target = validate_update_installer(&updates_dir(&app)?, &path)?;
+    let mut command = std::process::Command::new(&target);
+    command.args(["/S", "/R"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+        .spawn()
+        .map_err(|e| format!("无法启动更新安装包：{e}"))?;
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        // 给安装器留出接管时间；静默模式下它也会主动结束仍在运行的旧进程。
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        handle.exit(0);
+    });
+    Ok(())
+}
+
 #[cfg(test)]
 mod update_tests {
     use super::*;
@@ -672,6 +728,31 @@ mod update_tests {
         // 哈希长度/字符不合法的行不采信。
         let bad = "zz  Aurora-Launcher-0.7.1.8-standard-portable.exe\n";
         assert_eq!(sha256_for_asset(bad, "Aurora-Launcher-0.7.1.8-standard-portable.exe"), None);
+    }
+
+    #[test]
+    fn validate_update_installer_enforces_dir_and_setup_name() {
+        let dir = std::env::temp_dir().join(format!(
+            "aurora-update-validate-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let setup = dir.join("Aurora-Launcher-0.7.3.5-standard-x64-setup.exe");
+        std::fs::write(&setup, b"x").expect("write setup");
+        assert!(validate_update_installer(&dir, setup.to_str().unwrap()).is_ok());
+        // 便携版与目录外的文件都不能交给安装器。
+        let portable = dir.join("Aurora-Launcher-0.7.3.5-standard-portable.exe");
+        std::fs::write(&portable, b"x").expect("write portable");
+        assert!(validate_update_installer(&dir, portable.to_str().unwrap()).is_err());
+        let outside = std::env::temp_dir().join(format!(
+            "aurora-outside-setup-{}.exe",
+            std::process::id()
+        ));
+        std::fs::write(&outside, b"x").expect("write outside");
+        assert!(validate_update_installer(&dir, outside.to_str().unwrap()).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&outside);
     }
 
     #[test]

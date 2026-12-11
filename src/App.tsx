@@ -3623,9 +3623,19 @@ function SettingsPage({
     setUpdateDone("");
     try {
       const result = await api.downloadUpdate(asset);
-      setUpdateDone(`已下载并校验通过（SHA256 一致）：${result.path}`);
-      await api.openUpdateFolder();
+      if (asset.name.toLowerCase().includes("setup")) {
+        setUpdateDone(
+          "已下载并校验通过：正在自动完成更新——安装器就地覆盖旧版本，实例、账户与设置数据保留，随后自动重启启动器…",
+        );
+        await api.applyUpdate(result.path);
+      } else {
+        setUpdateDone(
+          `已下载并校验通过（SHA256 一致）：${result.path}。便携版请退出启动器后手动替换文件。`,
+        );
+        await api.openUpdateFolder();
+      }
     } catch (error) {
+      setUpdateDone("");
       setUpdateResult(String(error));
     } finally {
       setUpdateBusy(false);

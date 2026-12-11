@@ -4519,6 +4519,7 @@ pub fn run() {
             curseforge_files,
             update::check_for_update,
             update::download_update,
+            update::apply_update,
             update::open_update_folder,
             install_curseforge_file,
             download_curseforge_file,

@@ -362,6 +362,7 @@ export const api = {
       size: asset.size,
       sha256: asset.sha256 ?? null,
     }),
+  applyUpdate: (path: string) => invoke<void>("apply_update", { path }),
   openUpdateFolder: () => invoke<void>("open_update_folder"),
   instances: () => invoke<Instance[]>("list_instances"),
   loaders: () => invoke<LoaderInfo[]>("list_loaders"),

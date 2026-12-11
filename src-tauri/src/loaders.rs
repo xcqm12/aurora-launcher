@@ -3,7 +3,7 @@ use crate::{
 };
 use serde::Serialize;
 use serde_json::Value;
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 use sha1::{Digest as Sha1Digest, Sha1};
 use std::{
     collections::HashSet,
@@ -522,6 +522,19 @@ pub async fn install(
     loader: String,
     version: String,
 ) -> Result<LoaderInstallResult, String> {
+    // 游戏进程占用 game 目录时安装器会失败或装出半截版本，先拦住。
+    if let Some(state) = app.try_state::<crate::LaunchState>() {
+        let active = state
+            .status
+            .lock()
+            .ok()
+            .and_then(|status| status.get(&instance_id).cloned())
+            .map(|value| value == "running" || value == "preparing")
+            .unwrap_or(false);
+        if active {
+            return Err("实例正在运行，请先退出游戏再更新或降级加载器".into());
+        }
+    }
     let in_flight = INSTALL_IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
     let acquired = {
         let mut guard = in_flight.lock().map_err(|_| "安装状态读取失败".to_string())?;

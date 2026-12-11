@@ -148,6 +148,19 @@ function loaderLabel(id: string) {
   return loaderEntries.find((item) => item.id === id)?.label ?? id;
 }
 
+// 加载器版本比较：按数字段逐个比较（0.16.0 > 0.15.4、47.4.0 > 47.3.12），
+// 段数不同时短的补 0；OptiFine 这类带日期/字母的版本名取其中数字近似排序。
+function compareLoaderVersions(a: string, b: string) {
+  const rank = (value: string) => (value.match(/\d+/g) ?? []).map(Number);
+  const left = rank(a);
+  const right = rank(b);
+  for (let i = 0; i < Math.max(left.length, right.length); i += 1) {
+    const diff = (left[i] ?? 0) - (right[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
 function modrinthLoaderFor(loader: string): string | undefined {
   switch (loader) {
     case "fabric":
@@ -1905,7 +1918,63 @@ function InstanceManager({
   const [loaderVersion, setLoaderVersion] = useState(instance.loader_version ?? "");
   const [installLog, setInstallLog] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
+  const [catalog, setCatalog] = useState<LoaderCatalog | null>(null);
+  const [catalogError, setCatalogError] = useState("");
+  const [catalogLoading, setCatalogLoading] = useState(false);
   const managerProgress = useLoaderProgress(busy === "loader");
+
+  useEffect(() => {
+    if (instance.loader === "vanilla") return;
+    let cancelled = false;
+    setCatalogLoading(true);
+    setCatalogError("");
+    api
+      .loaderVersions(instance.loader, instance.minecraft_version)
+      .then((result) => {
+        if (cancelled) return;
+        setCatalog(result);
+        if (result.versions.length > 0) {
+          setLoaderVersion((previous) => (previous.trim() ? previous : result.versions[0]));
+        }
+      })
+      .catch((error) => {
+        if (cancelled) return;
+        setCatalog(null);
+        setCatalogError(String(error));
+      })
+      .finally(() => {
+        if (!cancelled) setCatalogLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [instance.id, instance.loader, instance.minecraft_version]);
+
+  const currentLoaderVersion = instance.loader_version?.trim() ?? "";
+  const catalogVersions = catalog?.versions ?? [];
+  const latestLoaderVersion = catalogVersions[0] ?? "";
+  const loaderOptions = useMemo(() => {
+    const list = [...catalogVersions];
+    const selected = loaderVersion.trim();
+    if (currentLoaderVersion && !list.includes(currentLoaderVersion)) list.unshift(currentLoaderVersion);
+    if (selected && !list.includes(selected)) list.unshift(selected);
+    return list;
+  }, [catalog, instance.loader_version, loaderVersion]);
+  const loaderTarget = loaderVersion.trim();
+  // LiteLoader / Cleanroom 的安装器固定取官方最新构建，不需要用户选版本。
+  const autoVersionLoader = instance.loader === "liteloader" || instance.loader === "cleanroom";
+  const loaderDiff = loaderTarget && currentLoaderVersion ? compareLoaderVersions(loaderTarget, currentLoaderVersion) : 0;
+  const loaderAction = autoVersionLoader
+    ? currentLoaderVersion
+      ? "重新安装"
+      : `安装 ${loaderLabel(instance.loader)}`
+    : !loaderTarget
+      ? "自动安装"
+      : !currentLoaderVersion
+        ? `安装 ${loaderTarget}`
+        : loaderDiff === 0
+          ? "重新安装"
+          : `${loaderDiff > 0 ? "更新" : "降级"}到 ${loaderTarget}`;
 
   const reloadSummary = async () => {
     try {
@@ -1945,15 +2014,23 @@ function InstanceManager({
 
   const installLoader = () =>
     guard("loader", async () => {
-      if (!loaderVersion.trim()) {
+      const target = loaderVersion.trim();
+      if (!target && !autoVersionLoader) {
         onNotice("请填写加载器版本");
         return;
       }
       setInstallLog("");
-      const result = await api.installLoader(instance.id, instance.loader, loaderVersion.trim());
+      const result = await api.installLoader(instance.id, instance.loader, target);
       setInstallLog(result.log);
       await onRefresh();
-      onNotice(`加载器安装完成：${result.version_id}`);
+      const diff = currentLoaderVersion ? compareLoaderVersions(target, currentLoaderVersion) : 0;
+      if (!currentLoaderVersion || diff === 0) {
+        onNotice(`加载器安装完成：${result.version_id}`);
+      } else {
+        onNotice(
+          `加载器${diff > 0 ? "已更新" : "已降级"}：${result.version_id}（原 ${currentLoaderVersion}）`,
+        );
+      }
     });
 
   const installCompanion = () =>
@@ -2057,17 +2134,50 @@ function InstanceManager({
 
             {instance.loader !== "vanilla" && (
               <section className="manager-section">
-                <h4>加载器安装</h4>
+                <h4>加载器版本 · {loaderLabel(instance.loader)}</h4>
+                <p className="security-note">
+                  当前版本：{instance.loader_version || "未记录"} · 游戏版本：{instance.minecraft_version}
+                  {latestLoaderVersion ? ` · 最新版本：${latestLoaderVersion}` : ""}
+                  {catalogLoading ? " · 正在获取版本列表…" : ""}
+                </p>
                 <div className="inline-field">
-                  <input
-                    value={loaderVersion}
-                    onChange={(event) => setLoaderVersion(event.target.value)}
-                    placeholder={`${loaderLabel(instance.loader)} 版本，例如 0.16.0 / 47.4.0`}
-                  />
-                  <button className="ghost-button" onClick={() => void installLoader()} disabled={busy === "loader"}>
-                    {busy === "loader" ? <LoaderCircle className="spin" size={15} /> : <Download size={15} />} 自动安装
+                  {!autoVersionLoader &&
+                    (loaderOptions.length > 0 ? (
+                      <select
+                        value={loaderVersion}
+                        onChange={(event) => setLoaderVersion(event.target.value)}
+                      >
+                        {loaderOptions.map((value) => (
+                          <option key={value} value={value}>
+                            {value}
+                            {value === currentLoaderVersion ? "（当前）" : ""}
+                            {value === latestLoaderVersion && value !== currentLoaderVersion
+                              ? "（最新）"
+                              : ""}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        value={loaderVersion}
+                        onChange={(event) => setLoaderVersion(event.target.value)}
+                        placeholder={`${loaderLabel(instance.loader)} 版本，例如 0.16.0 / 47.4.0`}
+                      />
+                    ))}
+                  <button
+                    className="ghost-button"
+                    onClick={() => void installLoader()}
+                    disabled={busy === "loader"}
+                  >
+                    {busy === "loader" ? <LoaderCircle className="spin" size={15} /> : <Download size={15} />}{" "}
+                    {loaderAction}
                   </button>
                 </div>
+                {catalogError && (
+                  <p className="security-note">
+                    版本列表获取失败（{catalogError}），可直接输入版本号安装。
+                  </p>
+                )}
                 {busy === "loader" && managerProgress && <LoaderProgressLine progress={managerProgress} />}
                 <div className="inline-field">
                   <button
@@ -2080,8 +2190,8 @@ function InstanceManager({
                   </button>
                 </div>
                 <p className="security-note">
-                  Fabric / Legacy Fabric / Forge / NeoForge / Cleanroom 使用官方无头安装器；OptiFine、LabyMod、LiteLoader
-                  请手动导入。
+                  升级或降级都用官方无头安装器把所选版本装入本实例，完成后启动版本自动切换；旧版本文件保留，可随时切回。OptiFine
+                  版本列表来自官网；LiteLoader 与 Cleanroom 固定安装官方最新构建；LabyMod 请从官方页面手动导入。
                 </p>
                 {installLog && <pre className="installer-log">{installLog}</pre>}
               </section>
@@ -3600,13 +3710,6 @@ function SettingsPage({
   const [cacheClearing, setCacheClearing] = useState(false);
   const [cacheResult, setCacheResult] = useState("");
 
-  const formatBytes = (bytes: number) => {
-    if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GiB`;
-    if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MiB`;
-    if (bytes >= 1024) return `${(bytes / 1024).toFixed(0)} KiB`;
-    return `${bytes} B`;
-  };
-
   const clearCache = async () => {
     if (
       !window.confirm(
@@ -3622,7 +3725,7 @@ function SettingsPage({
       setCacheResult(
         report.cleared === 0
           ? "没有找到可清理的缓存目录。"
-          : `已清理 ${report.cleared} 个缓存目录，释放 ${formatBytes(report.freed_bytes)}${
+          : `已清理 ${report.cleared} 个缓存目录，释放 ${formatSize(report.freed_bytes)}${
               report.failed.length ? `；${report.failed.length} 个目录清理失败（可能被占用）：${report.failed.join("；")}` : ""
             }`,
       );

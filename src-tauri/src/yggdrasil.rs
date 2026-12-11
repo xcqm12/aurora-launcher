@@ -20,7 +20,7 @@ const OAUTH_DEVICE_URL: &str = "https://open.littleskin.cn/oauth/device_code";
 const OAUTH_TOKEN_URL: &str = "https://open.littleskin.cn/oauth/token";
 const OAUTH_SCOPE: &str =
     "openid offline_access Yggdrasil.PlayerProfiles.Select Yggdrasil.MinecraftToken.Create";
-const OAUTH_WHITELIST_HINT: &str = "应用未加入 LittleSkin 设备代码流白名单：请把 OAuth 应用的回调 URL 设为 https://open.littleskin.cn/oauth/callback，并用绑定邮箱发工单（标题：申请 OAuth 设备代码流白名单，正文写应用名称与客户端 ID 800 及 Yggdrasil 权限）。";
+const OAUTH_WHITELIST_HINT: &str = "LittleSkin 返回 invalid_client：设备代码流白名单已通过（测试阶段），请确认 OAuth 应用（客户端 ID 800）的回调仍为 https://open.littleskin.cn/oauth/callback；若问题持续请反馈给开发者。";
 const PENDING_TTL: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone)]

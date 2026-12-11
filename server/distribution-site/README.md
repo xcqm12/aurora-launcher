@@ -12,7 +12,7 @@
 
 ## Wiki（/wiki/）
 
-在线 Wiki 由 `.qoder/repowiki/zh/content` 的 95 页 Markdown 生成，构建脚本 `scripts/export-wiki.py`（依赖 `pip install markdown`）：
+在线 Wiki 由 `.qoder/repowiki/zh/content` 的 94 页 Markdown 生成，构建脚本 `scripts/export-wiki.py`（依赖 `pip install markdown`）：
 
 - Markdown 副本（`file://` 引用改写成仓库相对链接）→ `docs/wiki/`，随仓库提交到 GitHub；
 - 静态 HTML（含侧栏导航、仓库引用转 GitHub blob 链接、Mermaid 图表本地渲染）→ `server/distribution-site/wiki/`（gitignore，部署产物）；

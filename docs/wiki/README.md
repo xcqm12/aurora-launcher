@@ -4,6 +4,7 @@
 
 ## 快速入口
 
+- [项目总览](%E9%A1%B9%E7%9B%AE%E6%80%BB%E8%A7%88.md)
 - [快速上手](%E5%BF%AB%E9%80%9F%E4%B8%8A%E6%89%8B.md)
 - [联机（实验）](%E8%81%94%E6%9C%BA%EF%BC%88%E5%AE%9E%E9%AA%8C%EF%BC%89.md)
 - [故障排查与已知限制](%E6%95%85%E9%9A%9C%E6%8E%92%E6%9F%A5%E4%B8%8E%E5%B7%B2%E7%9F%A5%E9%99%90%E5%88%B6.md)
@@ -100,7 +101,5 @@
   - [歌单导入与在线试听流](%E9%9F%B3%E4%B9%90%E8%88%B1/%E6%AD%8C%E5%8D%95%E5%AF%BC%E5%85%A5%E4%B8%8E%E5%9C%A8%E7%BA%BF%E8%AF%95%E5%90%AC%E6%B5%81.md)
   - [歌词解析与缓存](%E9%9F%B3%E4%B9%90%E8%88%B1/%E6%AD%8C%E8%AF%8D%E8%A7%A3%E6%9E%90%E4%B8%8E%E7%BC%93%E5%AD%98.md)
   - [频谱可视化](%E9%9F%B3%E4%B9%90%E8%88%B1/%E9%A2%91%E8%B0%B1%E5%8F%AF%E8%A7%86%E5%8C%96.md)
-- **项目总览**（[总览](%E9%A1%B9%E7%9B%AE%E6%80%BB%E8%A7%88/%E9%A1%B9%E7%9B%AE%E6%80%BB%E8%A7%88.md)）
-  - [在线更新机制（含版本比较、Release 发现、SHA256、安装流程、内置日志解析）](%E9%A1%B9%E7%9B%AE%E6%80%BB%E8%A7%88/%E5%9C%A8%E7%BA%BF%E6%9B%B4%E6%96%B0%E6%9C%BA%E5%88%B6%EF%BC%88%E5%90%AB%E7%89%88%E6%9C%AC%E6%AF%94%E8%BE%83%E3%80%81Release%20%E5%8F%91%E7%8E%B0%E3%80%81SHA256%E3%80%81%E5%AE%89%E8%A3%85%E6%B5%81%E7%A8%8B%E3%80%81%E5%86%85%E7%BD%AE%E6%97%A5%E5%BF%97%E8%A7%A3%E6%9E%90%EF%BC%89.md)
 
 > 本文档为只读副本；改动请修改 `.qoder/repowiki/zh/content` 后运行 `python scripts/export-wiki.py`。

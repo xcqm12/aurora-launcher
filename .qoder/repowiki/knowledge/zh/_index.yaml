@@ -1,9 +1,9 @@
 # 知识卡导出索引文件
 schema_version: 1
 locale: zh-CN
-commit: d1fc4db6b5c0d5b40c403f0cfdabf8d7be612694
+commit: faece38fc4c6dfcc91d7a51eb2842eedf9ac093d
 branch: main
-exported_at: "2026-12-11T10:34:43Z"
+exported_at: "2026-12-11T11:04:44Z"
 modules:
     build_scripts:
         dir_name: Aurora 构建与运维辅助脚本集

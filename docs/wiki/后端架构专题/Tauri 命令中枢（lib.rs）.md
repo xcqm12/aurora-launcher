@@ -4,14 +4,14 @@
 **本文档引用的文件**
 
 - [lib.rs](../../src-tauri/src/lib.rs)
-- [Cargo.toml](../../src-tauri/Cargo.toml)
 - [main.rs](../../src-tauri/src/main.rs)
+- [Cargo.toml](../../src-tauri/Cargo.toml)
+- [loaders.rs](../../src-tauri/src/loaders.rs)
 - [ai.rs](../../src-tauri/src/ai.rs)
 - [auth.rs](../../src-tauri/src/auth.rs)
 - [changelog.rs](../../src-tauri/src/changelog.rs)
 - [content.rs](../../src-tauri/src/content.rs)
 - [launch.rs](../../src-tauri/src/launch.rs)
-- [loaders.rs](../../src-tauri/src/loaders.rs)
 - [lyrics.rs](../../src-tauri/src/lyrics.rs)
 - [moddb.rs](../../src-tauri/src/moddb.rs)
 - [music.rs](../../src-tauri/src/music.rs)
@@ -37,7 +37,7 @@
 
 ## 引言
 
-`src-tauri/src/lib.rs` 是 Aurora Launcher 后端（Rust 侧）的**单一职责中心**：它既是**全局数据模型的定义层**，又是**Tauri 命令的分发枢纽**。前端 TypeScript 代码无法直接访问本地文件系统与网络能力（受浏览器安全沙箱限制），因此所有涉及磁盘 IO、HTTP 请求、进程管理的操作都必须以「调用 Tauri Command」的形式进入 Rust 侧，再由 `lib.rs` 分派到对应的业务模块（如 `launch.rs`、`auth.rs`、`content.rs`）。
+`src-tauri/src/lib.rs` 是 Aurora Launcher 后端（Rust 侧）的**单一职责中心**：它既是**全局数据模型的定义层**，又是**Tauri 命令的分发枢纽**。前端 TypeScript 代码无法直接访问本地文件系统与网络能力（受浏览器安全沙箱限制），因此所有涉及磁盘 IO、HTTP 请求、进程管理的操作都必须以「调用 Tauri Command」的形式进入 Rust 侧，再由 `lib.rs` 分派到对应的业务模块（如 `launch.rs`、`auth.rs`、`loaders.rs`、`content.rs`）。
 
 本章节面向两类读者：
 
@@ -98,15 +98,12 @@ graph TB
     AuthMod --> Reqwest
     YggMod --> Reqwest
     UpdateMod --> Reqwest
+    LoadersMod --> Reqwest
+    LoadersMod --> Tokio
     Lib --> Tokio
     Lib --> Serde
     Lib --> Rfd
 ```
-
-**图表来源**
-
-- [lib.rs:1-20](../../src-tauri/src/lib.rs#L1-L20)
-- [lib.rs:4417-4597](../../src-tauri/src/lib.rs#L4417-L4597)
 
 各模块的职责边界如下表所示：
 
@@ -114,10 +111,11 @@ graph TB
 | --- | --- | --- |
 | `ai` | AI 伴侣服务（DeepSeek 对话）的状态管理、JVM 参数注入、配置视图 | `ai::AiSettingsView`、`ai::get_settings_view`、`ai::save_settings`、`ai::test_chat`、`ai::install_companion`、`ai::ensure_server` |
 | `auth` | 账户生命周期（离线账户、活跃账户切换、删除）、Minecraft Online 设备码登录 | `auth::AccountView`、`auth::DeviceCode`、`auth::PollResult`、`auth::ClientIdCheck`、`auth::launch_account` |
+| `cache` | 带过期时间的内存缓存（`cache_lookup` / `cache_store`） | 内部复用，供下载与版本查询使用 |
 | `changelog` | 应用更新日志内容返回 | `changelog::app_changelog` |
 | `content` | 实例内容管理：模组/光影/资源包/存档/截图/服务器列表/NBT 读写 | `content::ContentSummary`、`content::ContentItem`、`content::ServerView` |
 | `launch` | 游戏启动流程准备与进程拉起、日志推送 | `launch::LaunchContext`、`launch::prepare`、`launch::spawn` |
-| `loaders` | Forge/Fabric/NeoForge 安装器下载与安装 | `loaders::LoaderInstallResult` |
+| `loaders` | 加载器（Fabric/NeoForge/Forg e/Liteloader/OptiFine 等）元数据拉取、安装器下载与安装 | `loaders::LoaderInstallResult`、`loaders::LoaderProgress`、`loaders::fetch_first`、`loaders::optifine_versions_for_page`、`loaders::install` |
 | `lyrics` | 歌词获取（本地缓存与远程拉取） | `lyrics::music_lyrics`、`lyrics::music_lyrics_remote` |
 | `moddb` | 模组数据库检索 | （由外层模块复用） |
 | `music` | 音乐库导入/播放/删除 | `music::pick_music_files`、`music::music_import`、`music::music_list`、`music::music_read`、`music::music_delete`、`music::music_clear` |
@@ -126,10 +124,6 @@ graph TB
 | `playlists` | 播放列表读取、保存、流式 chunk 读取 | `playlists::music_playlist_fetch`、`playlists::music_playlist_save` |
 | `update` | 版本检查、下载、应用 | `update::check_for_update`、`update::download_update`、`update::apply_update` |
 | `yggdrasil` | Yggdrasil/LittleSkin OAuth 协议实现 | `yggdrasil::LoginOutcome`、`yggdrasil::OauthDevice`、`yggdrasil::OauthPoll` |
-
-**章节来源**
-
-- [lib.rs:1-20](../../src-tauri/src/lib.rs#L1-L20)
 
 ## 核心组件
 
@@ -185,10 +179,11 @@ graph TB
 
 `JavaRuntime` 是**只读展示结构**（仅 `Serialize`），包含 `path`、`version`、`vendor`，由 `detect_java` 命令返回，供前端渲染 Java 选择下拉框。
 
-#### SearchResult / LoaderInfo
+#### SearchResult / LoaderInfo / LoaderCatalog
 
 - `SearchResult`：搜索结果统一格式，含 `source`（Modrinth/CurseForge）、`precise`（精确匹配标记）、`id`、`name`、`description`、`icon_url`、`downloads`、`url`，其中 `precise` 带 `#[serde(default)]`。
-- `LoaderInfo`：加载器枚举项，含 `id`、`name`、`kind`、`support`。
+- `LoaderInfo`：**加载器枚举项**，标记 `Serialize`，字段为 `id`、`name`、`kind`、`support`。`id` 取值包括 `vanilla`、`fabric`、`legacyfabric`、`forge`、`neoforge`、`optifine`、`cleanroom`、`labymod`、`liteloader`；`kind` 区分为 `official`、`loader`、`special`、`client`、`legacy`；`support` 用简短英文标注该加载器的支持方式（如 `"installer adapter"`、`"manual import"`）。
+- `LoaderCatalog`：**加载器版本清单**，仅在 `loader_versions` 命令内部使用，字段为 `id`、`name`、`game_version`、`versions: Vec<String>`、`installer_url`（Fabric/LegacyFabric 的稳定安装器 Jar 地址）、`installer_template`（Forge/NeoForge 的安装器 URL 模板）、`page`（加载器官网页）、`note`（前端提示文案）。
 
 #### ChangelogEntry
 
@@ -237,52 +232,43 @@ graph TB
 - `LaunchState`：**启动期共享状态**，含 `logs`、`status`、`pids` 三个 `Arc<Mutex<HashMap<...>>>`。
 - `GameLogPayload` / `GameExitPayload`：日志与退出事件的推送载荷。
 
-**章节来源**
+### 加载器相关命令契约
 
-- [lib.rs:29-250](../../src-tauri/src/lib.rs#L29-L250)
-- [lib.rs:3598-3635](../../src-tauri/src/lib.rs#L3598-L3635)
-- [ai.rs:34-64](../../src-tauri/src/ai.rs#L34-L64)
-- [content.rs:44-100](../../src-tauri/src/content.rs#L44-L100)
+下表列出 `lib.rs` 中注册的四个加载器命令的输入输出契约。它们都位于 `loaders` 模块之上，`install_loader` 进一步委托给 `loaders::install(app, instance_id, loader, version).await` 完成真正的下载与安装。
 
-## 架构总览
+| 命令 | 参数 | 返回值 | 用途 |
+| --- | --- | --- | --- |
+| `list_loaders` | 无 | `Vec<LoaderInfo>` | 返回支持的加载器枚举（Fabric/LegacyFabric/Forge/NeoForge/OptiFine/Cleanroom/LabyMod/LiteLoader/Vanilla），`kind` 区分 `official`/`loader`/`special`/`client`/`legacy` |
+| `loader_versions` | `id`, `game_version` | `Result<LoaderCatalog, String>` | 按加载器与 Minecraft 版本拉取可用版本；Fabric/LegacyFabric 走 meta.fabricmc.net，Forge 走 maven.minecraftforge.net 并补全 promotions_slim.json，NeoForge 走 maven.neoforged.net，OptiFine 抓取 optifine.net/downloads，LabyMod/LiteLoader 给出安装说明 |
+| `download_loader_installer` | `instance_id`, `url` | `Result<String, String>` | 校验 HTTPS 白名单（`allowed_installer_host`），下载到 `<instance>/downloads/`，上限 512 MiB，返回安装器绝对路径 |
+| `install_loader` | `instance_id`, `loader`, `version` | `Result<LoaderInstallResult, String>` | 调度 `loaders::install`；`LoaderInstallResult` 含 `version_id`、`installer`、`log`，并通过 `emit("loader-progress")` 推送阶段、文件名与下载量 |
 
-下图展示了前端 → Tauri Command → 业务模块 → 外部资源（文件系统/HTTP/子进程）的完整调用链路：
+`loader_versions` 还会通过 `loader_label(id)` 取得显示名称与官网链接（Fabric/Forg e/NeoForge/OptiFine/Cleanroom/LabyMod/LiteLoader 均有映射），并为不同加载器填写不同的 `note` 文案。`loader_label` 对于未覆盖的 `id` 会返回默认值 `"未知加载器"` 与 `https://minecraft.net/`。
 
-```mermaid
-sequenceDiagram
-    participant FE as "前端 (api.ts)"
-    participant CMD as "lib.rs tauri::command"
-    participant MOD as "业务模块 (*.rs)"
-    participant FS as "本地文件系统"
-    participant NET as "HTTP(Reqwest)"
-    participant PROC as "Java 子进程"
+安装器地址白名单集中在 `allowed_installer_host(host)`，仅放行以下域名及其通配后缀：
 
-    FE->>CMD: invoke("launch_instance", payload)
-    CMD->>MOD: read_instances() / auth::launch_account()
-    MOD-->>CMD: Vec<Instance> / LaunchAccount
-    CMD->>FS: write_instances()/write_instance_meta()
-    CMD->>MOD: launch::prepare(&ctx, &report)
-    MOD->>NET: 下载缺失资源
-    NET-->>MOD: 字节流
-    MOD->>PROC: spawn(java, args)
-    PROC-->>CMD: on_line(line)
-    CMD->>FE: emit("game-log", GameLogPayload)
-    PROC-->>CMD: on_exit(code)
-    CMD->>FE: emit("game-exit", GameExitPayload)
-```
+| 允许的主机 | 说明 |
+| --- | --- |
+| `maven.fabricmc.net` | Fabric/LegacyFabric 安装器 Maven 仓库 |
+| `maven.legacyfabric.net` | Legacy Fabric Maven 仓库 |
+| `maven.minecraftforge.net` | Forge 安装器与 maven-metadata.xml |
+| `maven.neoforged.net` | NeoForge 安装器与元数据 |
+| `files.minecraftforge.net` | Forge 官方发布文件 |
+| `meta.fabricmc.net` | Fabric 元数据 API |
+| `meta.legacyfabric.net` | Legacy Fabric 元数据 API |
+| `*.fabricmc.net` | 通配后缀 |
+| `*.neoforged.net` | 通配后缀 |
+| `*.minecraftforge.net` | 通配后缀 |
 
-**图表来源**
+`download_loader_installer` 在安装前会先调用 `ensure_download_allowed()?` 做下载策略与区域锁校验，随后对传入 URL 做 scheme、host、文件名三段校验，最后以 `download_bytes_retry(..., DOWNLOAD_ATTEMPTS, ...)` 断点重试落盘。
 
-- [lib.rs:3660-3795](../../src-tauri/src/lib.rs#L3660-L3795)
-- [lib.rs:3620-3650](../../src-tauri/src/lib.rs#L3620-L3650)
-
-## 组件详细分析
+关于「运行时拒绝修改加载器」的保护逻辑：当前 `install_loader` 会直接调用 `loaders::install`，**并未在进入命令时检查实例是否正在运行**。`loaders.rs` 内部通过全局互斥 `INSTALL_IN_FLIGHT: OnceLock<Mutex<HashSet<String>>>` 保证同一 `instance_id` 不会被两个安装器并发写盘，这是防止「同一实例重复安装」的防护；但「运行中的实例禁止切换/安装」这一保护在当前实现中**不存在**，需要后续在命令层补充对运行态的检查。
 
 ### 命令注册约定
 
 `lib.rs` 通过两种方式暴露命令：
 
-1. **显式注册**：在 `run()` 的 `tauri::generate_handler![...]` 宏列表中逐一列出函数名。这是项目中绝大多数命令的做法，例如 `list_instances`、`create_instance`、`launch_instance`、`get_launch_status` 等。
+1. **显式注册**：在 `run()` 的 `tauri::generate_handler![...]` 宏列表中逐一列出函数名。这是项目中绝大多数命令的做法，例如 `list_instances`、`create_instance`、`launch_instance`、`get_launch_status` 等。加载器四命令（`list_loaders`、`loader_versions`、`download_loader_installer`、`install_loader`）同样集中注册在此处。
 2. **自动发现机制**：若使用 Tauri 2 的命令路由替代 `invoke_handler`，`#[tauri::command]` 属性标注的函数会被自动发现并注册；但在当前仓库中，所有命令都集中在 `generate_handler!` 中。
 
 命名规范方面，Tauri 会将 snake_case 的 Rust 函数名转换为 kebab-case 的命令名，例如 Rust 侧的 `add_offline_account` 会映射为前端的 `add-offline-account`。`lib.rs` 中命令函数的签名高度一致：
@@ -303,11 +289,6 @@ sequenceDiagram
 
 由于 `content` 模块已在 `generate_handler!` 中批量注册了十余个命令（如 `instance_content_summary`、`instance_content_list`、`instance_mod_toggle` 等），新增命令时只需遵循同一命名范式即可通过编译期校验。
 
-**章节来源**
-
-- [lib.rs:3640-3795](../../src-tauri/src/lib.rs#L3640-L3795)
-- [lib.rs:4460-4597](../../src-tauri/src/lib.rs#L4460-L4597)
-
 ### 运行时环境
 
 `tokio` 在 `Cargo.toml` 中以**特性裁剪**的方式启用：
@@ -320,12 +301,14 @@ sequenceDiagram
 - 大量 IO 密集操作（HTTP 下载、NBT 解析、JSON 编解码）本身是阻塞式的，需要非阻塞调度以避免主线程卡顿。
 - `tauri::Builder` 的异步命令要求运行期可用（`tauri::async_runtime::block_on` 在 `smoke_launch` 中被显式调用）。
 - 配合 `futures` crate 可以统一管理异步任务的生命周期。
+- `loaders.rs` 中使用 `tokio::process::Command` 运行安装器子进程，并用 `tokio::time::timeout(900s, child.wait())` 兜底防止官方安装器因网络卡死而永不停止。
 
 跨模块共享状态的使用约定如下：
 
 - `Arc<Mutex<T>>`：可变共享状态，例如 `LaunchState.logs/status/pids` 三个 HashMap 都用此模式保护，确保多命令并发访问安全。
 - `Arc<AtomicBool>`：用于轻量广播信号，例如 `ai.rs` 中的 `stop` 标志位，配合 `SeqCst` ordering 保证可见性。
 - `OnceLock<Mutex<Option<...>>>`：进程级单例容器，例如 `ai.rs` 中的 `RUNTIME`，保证 AI 伴侣服务在整个进程生命周期内只存在一个实例。
+- `OnceLock<Mutex<HashSet<String>>>`：`loaders::INSTALL_IN_FLIGHT` 用于同一实例的加载器安装互斥。
 
 ### 错误与日志
 
@@ -334,9 +317,10 @@ sequenceDiagram
 命令层的错误统一以 `String` 形式通过 `Result` 的 `Err` 分支传出：
 
 - **IOError**：`fs::read_to_string` 或 `fs::write` 失败时，使用 `map_err(|e| e.to_string())` 转换为字符串。
-- **网络错误**：`reqwest` 请求失败时，使用 `friendly_download_error` 等函数生成可读提示。
+- **网络错误**：`reqwest` 请求失败时，使用 `friendly_download_error` 等函数生成可读提示，或在请求后立即把 status 拼成 `{name} 返回 HTTP {code}` 形式的错误串。
 - **JSON 反序列化失败**：`serde_json::from_str` 失败时用 `map_err(|e| e.to_string())` 透传，或在关键路径上降级为默认值（如 `read_settings` 的 `unwrap_or_default()`）。
-- **业务校验失败**：如 `normalized_proxy` 中非法代理地址返回 `"代理地址必须是完整 URL"`、`normalize_pipeline` 等归一化函数返回兜底值而非错误，把“无效输入 → 安全默认”作为第一策略。
+- **业务校验失败**：如 `normalized_proxy` 中非法代理地址返回 `"代理地址必须是完整 URL"`；加载器命令中的错误则更具体，例如 `download_loader_installer` 返回 `"安装器地址无效"`、`"安装器只允许 HTTPS"`、`"安装器来源不在官方白名单内"`、`"无法确定安装器文件名"`、`"安装器超过 512 MiB 安全上限"`；`loader_versions` 返回 `{name} 版本请求失败`、`{name} 返回 HTTP {}`。
+- **超时**：安装器子进程 900 秒未完成时返回 `"安装器超时（{} 秒未完成，已终止），日志：..."`。
 
 需要注意的是，**错误信息不会落入日志文件**，因为它们只是 `String` 字面量，仅在 Promise reject 时被前端展示。这一点在排查问题时容易造成困惑。
 
@@ -348,7 +332,7 @@ sequenceDiagram
 | `log::info!` / `debug!` | Tauri 日志框架 | 需在前端侧订阅 Tauri 日志通道才能看到，且依赖打包配置开启日志级别 |
 | `error!` | Tauri 日志框架 | 同上，且默认仅记录到系统日志 |
 
-本项目主要使用 `println!` 做临时调试，以及通过 `emit("game-log")` 事件把启动日志实时推送到前端调试面板。生产环境下建议改用 `log` 宏并统一在 `main.rs` 中安装日志适配器。
+本项目主要使用 `println!` 做临时调试，以及通过 `emit("game-log")` 事件把启动日志实时推送到前端调试面板；`emit("loader-progress", LoaderProgress)` 用于把加载器安装阶段（`"预置安装库"`、`"下载安装器"` 等）和字节数推送到前端进度条。生产环境下建议改用 `log` 宏并统一在 `main.rs` 中安装日志适配器。
 
 ### 前后端映射表
 
@@ -364,8 +348,10 @@ sequenceDiagram
 | `fetch_sakura_background` | 本地 | `fetchSakuraBackground()` |
 | `list_instances` / `create_instance` / `update_instance` / `delete_instance` / `open_instance_folder` | 本地 | `listInstances()` / `createInstance(...)` |
 | `open_external` | 本地 | `openExternal(...)` |
-| `list_loaders` / `loader_versions` | loaders | `listLoaders()` / `loaderVersions(...)` |
-| `download_loader_installer` | loaders | `downloadLoaderInstaller(...)` |
+| `list_loaders` | 本地 | `listLoaders()` |
+| `loader_versions` | 本地（`loader_label` / `xml_versions` / `neoforge_prefix` 辅助） | `loaderVersions(...)` |
+| `download_loader_installer` | 本地（白名单校验 + `download_bytes_retry`） | `downloadLoaderInstaller(...)` |
+| `install_loader` | `loaders` | `installLoader(...)` |
 | `detect_java` | 本地 | `detectJava()` |
 | `minecraft_manifest` | 本地 | `minecraftManifest(...)` |
 | `discover_resources` | 本地 | `discoverResources(...)` |
@@ -381,7 +367,6 @@ sequenceDiagram
 | `get_launch_status` / `get_instance_log` | 本地 | `getLaunchStatus(...)`, `getInstanceLog(...)` |
 | `launch_instance` | launch | `launchInstance(...)` |
 | `kill_instance` | 本地 | `killInstance(...)` |
-| `install_loader` | loaders | `installLoader(...)` |
 | `import_instance_pack` / `export_instance_pack` / `import_instance_world` | packs | `importInstancePack(...)`, `exportInstancePack(...)`, `importInstanceWorld(...)` |
 | `pick_pack_file` / `pick_world_file` / `pick_export_file` / `pick_folder` / `pick_java_file` / `pick_save_export` / `pick_content_file` | packs / rfd | `pickPackFile()`, `pickWorldFile()`, ... |
 | `list_accounts` / `add_offline_account` / `set_active_account` / `remove_account` | auth | `listAccounts()`, `addOfflineAccount(...)` |
@@ -396,20 +381,43 @@ sequenceDiagram
 | `playlists::music_playlist_fetch` / `music_playlist_save` / `music_playlists_list` / `music_playlist_delete` / `music_stream_open` / `music_stream_chunk` | playlists | `playlists` 命名空间下的方法 |
 | `changelog::app_changelog` | changelog | `changelog` 命名空间下的方法 |
 
-**章节来源**
+## 架构总览
 
-- [lib.rs:4460-4597](../../src-tauri/src/lib.rs#L4460-L4597)
+下图展示了前端 → Tauri Command → 业务模块 → 外部资源（文件系统/HTTP/子进程）的完整调用链路：
+
+```mermaid
+sequenceDiagram
+    participant FE as "前端 (api.ts)"
+    participant CMD as "lib.rs tauri::command"
+    participant MOD as "业务模块 (*.rs)"
+    participant FS as "本地文件系统"
+    participant NET as "HTTP(Reqwest)"
+    participant PROC as "安装器子进程"
+
+    FE->>CMD: invoke("install_loader", {instance_id, loader, version})
+    CMD->>MOD: loaders::install(app, instance_id, loader, version)
+    MOD->>NET: 拉取元数据/安装包（经镜像候选 + 白名单）
+    NET-->>MOD: 字节流
+    MOD->>FS: 写入 <instance>/downloads/*.jar
+    MOD->>PROC: spawn(tokio::process::Command, timeout 900s)
+    PROC-->>MOD: stdout/stderr
+    MOD-->>CMD: LoaderInstallResult {version_id, installer, log}
+    CMD-->>FE: Ok(result)
+    MOD->>FE: emit("loader-progress", LoaderProgress)
+```
+
+## 组件详细分析
 
 ### 为什么前端不能直接读文件而必须走 Tauri Command
 
 Tauri 的前端运行在浏览器等价环境（WebView/CEF）中，受 Web 安全沙箱约束：
 
 - **无文件系统 API**：`document.createElement('input', {type:'file'})` 只能选择用户明确指名的单个文件，无法枚举目录、递归遍历、修改任意路径的文件。
-- **无进程管理能力**：无法 fork/exec 子进程来启动 Java 程序。
+- **无进程管理能力**：无法 fork/exec 子进程来启动 Java 程序，也无法执行加载器安装器（Forge/Fabric 等 .jar）。
 - **受限的网络权限**：虽然可以用 `fetch` 发 HTTP，但无法控制代理、User-Agent、超时等底层细节，也无法做大文件流式下载。
 - **无原生能力**：无法调用系统 Dialog、无法访问环境变量、无法执行命令。
 
-因此，任何需要读写 `instances.json`、`settings.json`、下载模组、启动 Java 进程的请求都必须经由 `lib.rs` 中的 Tauri Command 进入 Rust 层，由 Rust 层行使特权后再把结果以结构化数据返回前端。这也正是 `lib.rs` 成为「命令分发中心」的根本原因。
+因此，任何需要读写 `instances.json`、`settings.json`、下载模组、启动 Java 进程、下载安装器、拉取上游元数据的请求都必须经由 `lib.rs` 中的 Tauri Command 进入 Rust 层，由 Rust 层行使特权后再把结果以结构化数据返回前端。这也正是 `lib.rs` 成为「命令分发中心」的根本原因。
 
 ### 扩展新 API 的最小改动集与编译期校验风险
 
@@ -427,12 +435,7 @@ Tauri 的前端运行在浏览器等价环境（WebView/CEF）中，受 Web 安�
 - **命令未注册**：忘记在 `generate_handler!` 中登记会导致 `invoke` 调用报 `Unknown command`。
 - **`mut` 与借用冲突**：`Arc<Mutex<T>>` 与 `&mut` 混用时可能出现 `'borrow may live too long` 这类借用检查错误，常见于异步闭包捕获可变引用。
 - **`default()` 与 `serde(default)` 行为不一致**：`AppSettings` 等结构的默认值若同时依赖两处实现，维护时容易产生语义漂移，新增字段时必须同步补齐两处（`Default` 实现与 `#[serde(default = ...)]`）。
-
-**章节来源**
-
-- [lib.rs:62-175](../../src-tauri/src/lib.rs#L62-L175)
-- [lib.rs:3598-3635](../../src-tauri/src/lib.rs#L3598-L3635)
-- [lib.rs:4460-4597](../../src-tauri/src/lib.rs#L4460-L4597)
+- **`pub(crate)` 可见性遗漏**：若新命令需要把某个中间结构抛给上层模块（如 `LoaderInstallResult` 那样放在模块根部 `pub`），忘记标注 `pub` 会造成 `unresolved import`。
 
 ## 依赖关系分析
 
@@ -447,7 +450,7 @@ Tauri 的前端运行在浏览器等价环境（WebView/CEF）中，受 Web 安�
 | `sha2` / `sha1` / `hex` / `md-5` | 0.10+ / 0.4 | 哈希计算（校验和、密码哈希） |
 | `base64` | 0.22 | 编码/解码（NBT、图片预览） |
 | `urlencoding` | 2 | URL 编码 |
-| `zip` / `flate2` (rust_backend) | 4 / 1 | 压缩包解压与 deflate 处理 |
+| `zip` / `flate2` (rust_backend) | 4 / 1 | 压缩包解压与 deflate 处理（解析 Forge `install_profile.json` 以预置安装库） |
 | `tokio` | 1 | 异步运行时（`rt` + `time` + `process` + `io-util` + `macros`） |
 | `futures` | 0.3 | 异步任务组合 |
 | `rfd` | 0.15 | 系统文件选择对话框 |
@@ -465,18 +468,16 @@ graph LR
     Cargo --> Util["base64/urlencoding"]
 
     Tauri --> Commands["lib.rs generate_handler!"]
-    Reqwest --> Net["HTTP 拉取<br/>Modrinth/CurseForge/GitHub"]
+    Reqwest --> Net["HTTP 拉取<br/>Modrinth/CurseForge/GitHub/Fabric/Meta"]
     Tokio --> RunLoop["异步命令驱动"]
+    Tokio --> Installer["安装器子进程 + 900s 超时"]
     Rfd --> UI["文件选择对话框"]
 ```
-
-**图表来源**
-
-- [Cargo.toml:1-37](../../src-tauri/Cargo.toml#L1-L37)
 
 **章节来源**
 
 - [Cargo.toml:1-37](../../src-tauri/Cargo.toml#L1-L37)
+- [lib.rs:4460-4597](../../src-tauri/src/lib.rs#L4460-L4597)
 
 ## 性能考量
 
@@ -484,13 +485,13 @@ graph LR
 - **超时分层**：`timeout` 控制整体请求时长，`connect_timeout` 固定 15s，两者分离使连接失败能快速反馈。
 - **代理归一化**：`normalized_proxy` 在构建客户端前校验并放行 `http://` / `https://`，拒绝非法 scheme。
 - **GIF/图片类型白名单**：`allowed_image_type` 限定允许渲染的图片 MIME，防止恶意资源注入。
-- **主机白名单**：`is_allowed_curseforge_download_url` / `is_allowed_modrinth_download_url` / `allowed_installer_host` 三重白名单，拦截第三方域名下载。
-- **下载候选优先 CDN**：`modrinth_download_candidates` 会把镜像端点排在官方 CDN 之前，缩短下载延迟。
+- **主机白名单**：`is_allowed_curseforge_download_url` / `is_allowed_modrinth_download_url` / `allowed_installer_host` 三重白名单，拦截第三方域名下载；`download_loader_installer` 还会限制单个文件不超过 512 MiB。
+- **下载候选优先 CDN**：`modrinth_download_candidates` / `launch::candidates` 会把镜像端点排在官方 CDN 之前，缩短下载延迟。
 - **搜索查询分流**：中文查询通过 MCIM 镜像反代走免 Key 路径，英文查询则尝试自建代理 → 官方兜底，减少认证失败率。
 - **缓存与 TTL**：`cache_lookup` / `cache_store` 提供带过期时间的内存缓存，避免重复网络请求。
 - **日志上限**：`LaunchState.push_log` 每个实例最多保留 2000 行日志，防止内存无限增长。
-
-[本节提供通用指导，不直接分析特定源码文件，故无章节来源]
+- **安装器并行保护**：`INSTALL_IN_FLIGHT` 同一 `instance_id` 互斥，避免两个安装器同时写同一实例目录。
+- **安装库预置**：`predownload_instainer_libraries` 会把 `install_profile.json` 声明的全部库经镜像候选预先下好，让官方安装器跳过已知文件，从而规避其内置下载器无重试的缺陷。
 
 ## 故障排查指南
 
@@ -505,21 +506,17 @@ graph LR
 | AI 对话无响应 | `AiRuntime` 已停止或被占用端口 | 查看 `runtime_slot` 中的 `stop` 标志与端口绑定日志 |
 | 启动日志不显示 | 使用 `println!` 但生产窗口未重定向日志 | 改用 `emit("game-log")` 或安装日志适配器 |
 | 设置保存后立即失效 | `download_source` 归一化把未知值落盘为 `official` | 使用受信任的取值（`official` / `auto` / `bmclapi` / `custom:...`） |
+| 安装器被拒绝 | URL 不是 HTTPS 或 host 不在白名单 | 检查 `download_loader_installer` 返回的错误串 |
+| 安装卡在 900 秒 | 官方安装器内部网络卡死 | 查看 `loader-progress` 最后阶段与返回日志尾部 |
+| 加载器版本为空 | 上游元数据格式变化或网络不可达 | 检查 `loader_versions` 返回的 note 与 status 错误串 |
 
 值得注意的是，`read_settings` 与 `write_settings` 采用「先写 tmp 文件再原子 rename」的策略，这样即使写入中途崩溃也不会损坏配置文件。`write_instance_meta` 也采用了相同模式。
-
-**章节来源**
-
-- [lib.rs:300-370](../../src-tauri/src/lib.rs#L300-L370)
-- [lib.rs:420-470](../../src-tauri/src/lib.rs#L420-L470)
 
 ## 结论
 
 `src-tauri/src/lib.rs` 承担了 Aurora Launcher 后端的两项核心职责：
 
-1. **数据契约层**：集中定义了 `AppInfo`、`Instance`、`AppSettings`、`JavaRuntime`、`SearchResult`、`LoaderInfo`、`ContentSummary`、`ContentItem` 以及 `Account`/`AccountView`/`LaunchAccount`/`DeviceCode` 等跨 IPC 传输的结构体，并通过 `#[serde(default = ...)]` 与 `Default` trait 的双保险保证向后兼容。
-2. **命令分发中心**：以 `tauri::generate_handler![...]` 为唯一注册点，把所有命令统一收敛，再把参数下沉到各 `.rs` 业务模块执行。这种「薄外壳 + 厚内核」的划分让 `lib.rs` 保持稳定，新功能只需扩展独立模块。
+1. **数据契约层**：集中定义了 `AppInfo`、`Instance`、`AppSettings`、`JavaRuntime`、`SearchResult`、`LoaderInfo`、`LoaderCatalog`、`ContentSummary`、`ContentItem` 以及 `Account`/`AccountView`/`LaunchAccount`/`DeviceCode` 等跨 IPC 传输的结构体，并通过 `#[serde(default = ...)]` 与 `Default` trait 的双保险保证向后兼容。
+2. **命令分发中心**：以 `tauri::generate_handler![...]` 为唯一注册点，把所有命令统一收敛，再把参数下沉到各 `.rs` 业务模块执行。`list_loaders`、`loader_versions`、`download_loader_installer`、`install_loader` 这四个加载器命令构成了「枚举加载器 → 拉取版本清单 → 校验并下载安装器 → 调度安装器子进程」的完整链路，其中安装环节由 `loaders.rs` 负责，并借助 `emit("loader-progress")` 向前端推送细粒度进度。这种「薄外壳 + 厚内核」的划分让 `lib.rs` 保持稳定，新功能只需扩展独立模块。
 
-对于初学者而言，理解「浏览器沙箱 → Tauri Command → Rust 特权 → 返回结构化数据」这一单向通道是正确使用启动器的前提；对于高级开发者而言，牢记 `cargo` 编译期校验（`Serialize` 必须、命令必须注册）与 `Default`/`serde(default)` 双默认值的一致性，可以避免大量隐蔽的运行时错误。
-
-[本节为总结性内容，不直接分析特定源码文件，故无章节来源]
+对于初学者而言，理解「浏览器沙箱 → Tauri Command → Rust 特权 → 返回结构化数据」这一单向通道是正确使用启动器的前提；对于高级开发者而言，牢记 `cargo` 编译期校验（`Serialize` 必须、命令必须注册）与 `Default`/`serde(default)` 双默认值的一致性、加载器命令的 `id`/`kind` 契约一致性，可以避免大量隐蔽的运行时错误。

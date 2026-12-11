@@ -5,7 +5,6 @@
 
 - [scripts/export-wiki.py](../../scripts/export-wiki.py)
 - [docs/wiki/README.md](../../docs/wiki/README.md)
-- [server/distribution-site](../../server/distribution-site)
 
 
 
@@ -25,7 +24,7 @@
 
 ## 引言
 
-`scripts/export-wiki.py` 是 Aurora Launcher 仓库中的 **Wiki 发布管线**。它的职责非常单一：把由 RepoWiki 生成的中文 Markdown 文档从受管来源同步到两个目标，并生成可直接部署的静态 Wiki 站点。
+`scripts/export-wiki.py` 是 Aurora Launcher 仓库中的 **Wiki 发布管线**。它的职责很集中：把由 RepoWiki 生成的中文 Markdown 文档从受管来源同步到两个目标，并生成可直接部署的静态 Wiki 站点。
 
 它并不直接改写源码 Wiki 内容；真正的源始终位于 `.qoder/repowiki/zh/content`。脚本只负责读取、标准化、转换为 HTML、写入文档副本与分发站资源。这样设计的好处是：**写作者只需要维护一份 RepoWiki 源**，不需要手工调整 `docs/wiki` 和 `server/distribution-site/wiki` 下的冗余文件。
 
@@ -56,14 +55,14 @@ graph TB
 
 **图表来源**
 
-- [scripts/export-wiki.py:12-33](../../scripts/export-wiki.py#L12-L33)
-- [scripts/export-wiki.py:252-341](../../scripts/export-wiki.py#L252-L341)
+- [scripts/export-wiki.py:12-29](../../scripts/export-wiki.py#L12-L29)
+- [scripts/export-wiki.py:316-341](../../scripts/export-wiki.py#L316-L341)
 
 根路径常量全部来自 `__file__` 的父级，而不是当前工作目录，所以即使从其他目录调用脚本也不会破坏相对路径计算。这一点对持续集成环境尤其重要。
 
 **本节来源**
 
-- [scripts/export-wiki.py:12-33](../../scripts/export-wiki.py#L12-L33)
+- [scripts/export-wiki.py:12-29](../../scripts/export-wiki.py#L12-L29)
 
 ## 核心组件
 
@@ -82,11 +81,12 @@ graph TB
 
 **本节来源**
 
-- [scripts/export-wiki.py:12-33](../../scripts/export-wiki.py#L12-L33)
-- [scripts/export-wiki.py:35-82](../../scripts/export-wiki.py#L35-L82)
-- [scripts/export-wiki.py:84-154](../../scripts/export-wiki.py#L84-L154)
-- [scripts/export-wiki.py:156-200](../../scripts/export-wiki.py#L156-L200)
-- [scripts/export-wiki.py:202-251](../../scripts/export-wiki.py#L202-L251)
+- [scripts/export-wiki.py:12-29](../../scripts/export-wiki.py#L12-L29)
+- [scripts/export-wiki.py:31-48](../../scripts/export-wiki.py#L31-L48)
+- [scripts/export-wiki.py:50-111](../../scripts/export-wiki.py#L50-L111)
+- [scripts/export-wiki.py:218-235](../../scripts/export-wiki.py#L218-L235)
+- [scripts/export-wiki.py:113-200](../../scripts/export-wiki.py#L113-L200)
+- [scripts/export-wiki.py:202-216](../../scripts/export-wiki.py#L202-L216)
 
 ## 架构总览
 
@@ -112,12 +112,13 @@ sequenceDiagram
     end
     Main->>MdOut: "写入 README.md 索引"
     Main->>SiteOut: "写入 wiki.css / mermaid.min.js"
+    Main->>SiteOut: "复制 index.html（项目总览）"
     SiteOut-->>Caller: "可部署静态站点"
 ```
 
 **图表来源**
 
-- [scripts/export-wiki.py:252-341](../../scripts/export-wiki.py#L252-L341)
+- [scripts/export-wiki.py:236-346](../../scripts/export-wiki.py#L236-L346)
 
 ### 页面生命周期
 
@@ -133,7 +134,8 @@ stateDiagram-v2
     生成HTML --> 修正锚点
     修正锚点 --> 写出站点页面
     写出站点页面 --> 写入索引与样式
-    写入索引与样式 --> 完成
+    写入索引与样式 --> 写入站点首页
+    写入站点首页 --> 完成
 ```
 
 这个状态图反映的是单页处理的核心阶段，而 `main()` 之外的顶层分支负责目录初始化、复制 Mermaid 资产以及生成 `index.html`。
@@ -155,7 +157,7 @@ stateDiagram-v2
 
 **本节来源**
 
-- [scripts/export-wiki.py:252-276](../../scripts/export-wiki.py#L252-L276)
+- [scripts/export-wiki.py:236-252](../../scripts/export-wiki.py#L236-L252)
 
 ### Markdown 预处理流水线
 
@@ -196,7 +198,7 @@ flowchart TD
 
 **图表来源**
 
-- [scripts/export-wiki.py:59-82](../../scripts/export-wiki.py#L59-L82)
+- [scripts/export-wiki.py:39-48](../../scripts/export-wiki.py#L39-L48)
 
 ### 导航树与分组
 
@@ -214,7 +216,7 @@ flowchart TD
 
 **本节来源**
 
-- [scripts/export-wiki.py:84-111](../../scripts/export-wiki.py#L84-L111)
+- [scripts/export-wiki.py:50-111](../../scripts/export-wiki.py#L50-L111)
 
 ### HTML 模板与 Mermaid 支持
 
@@ -235,7 +237,7 @@ Mermaid 的处理方式是**运行时扫描**而非编译期检测。模板引�
 **本节来源**
 
 - [scripts/export-wiki.py:113-200](../../scripts/export-wiki.py#L113-L200)
-- [scripts/export-wiki.py:256-329](../../scripts/export-wiki.py#L256-L329)
+- [scripts/export-wiki.py:253-315](../../scripts/export-wiki.py#L253-L315)
 
 ### 链接与锚点修正
 
@@ -260,9 +262,9 @@ RepoWiki 的 TOC 有时会输出带连字符的版本，而实际标题 ID 是�
 
 **本节来源**
 
-- [scripts/export-wiki.py:36-48](../../scripts/export-wiki.py#L36-L48)
+- [scripts/export-wiki.py:31-38](../../scripts/export-wiki.py#L31-L38)
 - [scripts/export-wiki.py:202-216](../../scripts/export-wiki.py#L202-L216)
-- [scripts/export-wiki.py:290-301](../../scripts/export-wiki.py#L290-L301)
+- [scripts/export-wiki.py:278-287](../../scripts/export-wiki.py#L278-L287)
 
 ### 导出主流程
 
@@ -284,7 +286,7 @@ flowchart TD
 
 **图表来源**
 
-- [scripts/export-wiki.py:252-276](../../scripts/export-wiki.py#L252-L276)
+- [scripts/export-wiki.py:236-252](../../scripts/export-wiki.py#L236-L252)
 
 #### 阶段二：页面遍历
 
@@ -314,13 +316,17 @@ Markdown 转换器开启五个扩展：`tables`、`fenced_code`、`toc`、`sane_
 
 若源 `mermaid.min.js` 缺失，脚本不会退出，而是向标准错误打印警告。这是一种容错选择：Wiki 仍然可以发布，只是图表不生效。
 
-#### 阶段四：站点入口
+#### 阶段四：站点入口与「项目总览」升级适配
 
 如果 `server/distribution-site/wiki/项目总览.html` 存在，就把它复制到 `index.html`，并把其中的规范链接从 `/wiki/项目总览.html` 替换为 `/wiki/`。这是为了让分发表根级 `/wiki/` 成为自然入口，而不是跳转到具体文件。
 
+由于 RepoWiki 会把**「项目总览」升级为同名目录**，总览页随之变成子级 `项目总览.md`。脚本为此做了兼容：先尝试读取 `SRC / "项目总览" / "项目总览.md"`，找不到才回退到 `SRC / "项目总览.md"`。对应的站点 HTML 也按同一份 source 计算，因此 `index.html` 的 `rel="canonical"` 始终指向在线站点的 `/wiki/`，无论源结构处于升级前还是升级后。
+
+这一兼容性带来的副作用是：站点 `index.html` 的输出文件名取决于源中「项目总览」的实际形态。当它是目录时，`overview_source.relative_to(SRC)` 会得到 `项目总览/index.html`；当它仍是平面文件时，则得到 `项目总览.html`。两条分支共用同一套替换逻辑，因此不会引入新的路径差异。
+
 **本节来源**
 
-- [scripts/export-wiki.py:277-341](../../scripts/export-wiki.py#L277-L341)
+- [scripts/export-wiki.py:302-341](../../scripts/export-wiki.py#L302-L341)
 
 ## 输入源与输出产物
 
@@ -359,9 +365,9 @@ Markdown 转换器开启五个扩展：`tables`、`fenced_code`、`toc`、`sane_
 
 **本节来源**
 
-- [scripts/export-wiki.py:84-111](../../scripts/export-wiki.py#L84-L111)
-- [scripts/export-wiki.py:218-251](../../scripts/export-wiki.py#L218-L251)
-- [docs/wiki/README.md:1-20](../../docs/wiki/README.md#L1-L20)
+- [scripts/export-wiki.py:50-111](../../scripts/export-wiki.py#L50-L111)
+- [scripts/export-wiki.py:218-235](../../scripts/export-wiki.py#L218-L235)
+- [docs/wiki/README.md](../../docs/wiki/README.md)
 
 ## 链接与锚点修正规则
 
@@ -404,9 +410,9 @@ flowchart TD
 
 **本节来源**
 
-- [scripts/export-wiki.py:35-48](../../scripts/export-wiki.py#L35-L48)
+- [scripts/export-wiki.py:31-48](../../scripts/export-wiki.py#L31-L48)
 - [scripts/export-wiki.py:202-216](../../scripts/export-wiki.py#L202-L216)
-- [scripts/export-wiki.py:290-301](../../scripts/export-wiki.py#L290-L301)
+- [scripts/export-wiki.py:278-287](../../scripts/export-wiki.py#L278-L287)
 
 ## 依赖关系分析
 
@@ -457,13 +463,13 @@ graph TB
 
 **图表来源**
 
-- [scripts/export-wiki.py:12-33](../../scripts/export-wiki.py#L12-L33)
-- [scripts/export-wiki.py:252-341](../../scripts/export-wiki.py#L252-L341)
+- [scripts/export-wiki.py:12-29](../../scripts/export-wiki.py#L12-L29)
+- [scripts/export-wiki.py:236-346](../../scripts/export-wiki.py#L236-L346)
 
 **本节来源**
 
 - [scripts/export-wiki.py:1-33](../../scripts/export-wiki.py#L1-L33)
-- [scripts/export-wiki.py:277-341](../../scripts/export-wiki.py#L277-L341)
+- [scripts/export-wiki.py:236-346](../../scripts/export-wiki.py#L236-L346)
 
 ## 性能考虑
 
@@ -486,7 +492,7 @@ graph TB
 
 **本节来源**
 
-- [scripts/export-wiki.py:277-341](../../scripts/export-wiki.py#L277-L341)
+- [scripts/export-wiki.py:236-346](../../scripts/export-wiki.py#L236-L346)
 
 ## 故障排查指南
 
@@ -503,6 +509,7 @@ graph TB
 | 站内链接跳到 GitHub 而不是本站 | 相对链接以 `../../` 开头，已被替换 | 改用站点 URL 或使用其它相对前缀 |
 | 桌面端侧栏重叠或溢出 | 视口小于自适应断点 | 滚动查看，或在宽屏设备打开 |
 | 某些列表与上文粘连 | `normalize_blocks()` 未识别复杂前导符号 | 补充 `LIST_LINE` 正则，或手动在前加空行 |
+| 站点 `index.html` 内容为空 | 「项目总览」既不是目录也不是平面文件，或源未被导出为站点页面 | 确认 `.qoder/repowiki/zh/content` 下存在 `项目总览/项目总览.md` 或 `项目总览.md` |
 
 ### 调试步骤
 
@@ -512,6 +519,7 @@ graph TB
 4. 观察标准错误输出中的 `警告：缺少 ...` 提示，确认 Mermaid 资源就位。
 5. 在浏览器中检查 `rel="canonical"` 是否指向 `/wiki/` 入口或对应页面。
 6. 打开开发者工具的 Network 面板，确认 `/wiki/assets/wiki.css` 和 `/wiki/assets/mermaid.min.js` 均返回 200。
+7. 检查站点根 `index.html` 是否存在，并注意其在源为目录时的落盘路径仍为 `server/distribution-site/wiki/index.html`。
 
 ### 输出日志约定
 
@@ -525,7 +533,7 @@ graph TB
 
 **本节来源**
 
-- [scripts/export-wiki.py:252-341](../../scripts/export-wiki.py#L252-L341)
+- [scripts/export-wiki.py:236-346](../../scripts/export-wiki.py#L236-L346)
 
 ## 结论
 
@@ -535,5 +543,6 @@ graph TB
 - `docs/wiki` 产出与仓库一同提交的 Markdown 副本，其中 `file://` 引用被改写为 `../../` 相对链接。
 - `server/distribution-site/wiki` 产出可直接部署的静态站点，具备深色主题侧栏导航与按语言类型激活的 Mermaid 图表支持。
 - 所有站点内相对链接被重写为仓库浏览地址，内部 `#` 锚点在必要时回退到去连字符后的等价 ID。
+- 站点入口 `index.html` 来自「项目总览」，脚本同时支持传统平面文件与 RepoWiki 升级后的同名目录两种形态。
 
 从工程角度看，最值得肯定的三条设计决策是：**路径基于脚本自身位置推导**、**输出采取确定性的清空重写**、**外部依赖尽可能只做最小假设**。如果未来要扩展该管线，建议在现有函数基础上继续添加纯函数式转换器，并尽量保持 `main()` 中的副作用集中在一处，以便于在 CI 中进行快照对比与失败恢复。

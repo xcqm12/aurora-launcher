@@ -4173,9 +4173,19 @@ mod dependency_summary_tests {
 #[cfg(test)]
 mod github_token_tests {
     use super::*;
+    use std::sync::{Mutex, MutexGuard};
+
+    // 测试会改写进程级环境变量，cargo test 默认并行跑，互相干扰会在 CI 上
+    // 偶发「匿名请求带出 Authorization」的误报，这里统一串行。
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn env_guard() -> MutexGuard<'static, ()> {
+        ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 
     #[test]
     fn github_token_empty_env_is_none() {
+        let _guard = env_guard();
         // 未设置时返回 None（匿名请求），不影响默认行为。
         // 不在这里断言具体值——环境可能已有 AURORA_GITHUB_TOKEN；
         // 只验证空字符串被过滤。
@@ -4191,6 +4201,7 @@ mod github_token_tests {
 
     #[test]
     fn github_api_request_sets_auth_header_only_with_token() {
+        let _guard = env_guard();
         let client = reqwest::Client::new();
         // 匿名：只有 UA/Accept，无 Authorization。
         let saved = std::env::var("AURORA_GITHUB_TOKEN");
@@ -4223,6 +4234,7 @@ mod github_token_tests {
 
     #[test]
     fn github_public_request_never_sets_auth_header() {
+        let _guard = env_guard();
         let client = reqwest::Client::new();
         std::env::set_var("AURORA_GITHUB_TOKEN", "ghp_test123");
         let request = github_public_request(&client, "https://api.github.com/repos/x/y")

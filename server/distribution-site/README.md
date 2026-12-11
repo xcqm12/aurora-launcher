@@ -43,4 +43,4 @@ ssh -p 17402 -i ~/.ssh/mc45205_ed25519 root@45.205.23.64 \
   'chown www:www /www/wwwroot/aurora.qlm.org.cn/index.html'
 ```
 
-发版时需同步更新：版本号徽章（`v0.7.3.4 · 2026-12-04`）、4 个下载链接与体积文案、`download/SHA256SUMS.txt`。资产走 154 中转（GitHub → 154 → 本机 → 45），落地后 `tr -d "\r" < SHA256SUMS.txt | sha256sum -c -` 复核；页面与资产同步后提交 IndexNow（key 文件在站点根 `indexnow-key.txt`）。
+发版时需同步更新：版本号徽章（`v0.7.3.5 · 2026-12-11`）、4 个下载链接与体积文案、`download/SHA256SUMS.txt`。资产走 154 中转（GitHub → 154 → 本机 → 45），落地后 `tr -d "\r" < SHA256SUMS.txt | sha256sum -c -` 复核；页面与资产同步后提交 IndexNow（key 文件在站点根 `indexnow-key.txt`）。

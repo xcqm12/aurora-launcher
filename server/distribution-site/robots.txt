@@ -2,4 +2,4 @@ User-agent: *
 Allow: /
 Disallow: /download/
 
-Sitemap: https://mcdles.us.ci/sitemap.xml
+Sitemap: https://aurora.qlm.org.cn/sitemap.xml

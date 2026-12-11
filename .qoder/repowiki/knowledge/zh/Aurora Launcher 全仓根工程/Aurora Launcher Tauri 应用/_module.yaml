@@ -12,6 +12,9 @@ kk_cards:
     architecture_design:
         id: b783ca9c-5c2b-4887-93e2-b931ed1d3050
         title: Aurora Launcher Tauri 应用
+    coding_conventions:
+        id: f3195474-615e-4e87-811f-9b09c1d4270f
+        title: Aurora Launcher Tauri 应用
     overview:
         id: b7bbc7cf-662a-4d4d-9594-7f6748b6f301
         title: Aurora Launcher Tauri 应用

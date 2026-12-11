@@ -325,9 +325,13 @@ def main() -> int:
     else:
         print(f"警告：缺少 {mermaid}，在线图表将无法渲染", file=sys.stderr)
 
-    overview = SITE_OUT / "项目总览.html"
+    # RepoWiki 会把「项目总览」升级成同名目录，总览页随之变成子文件。
+    overview_source = SRC / "项目总览" / "项目总览.md"
+    if not overview_source.is_file():
+        overview_source = SRC / "项目总览.md"
+    overview = SITE_OUT / overview_source.relative_to(SRC).with_suffix(".html")
     if overview.is_file():
-        overview_url = url_for(SRC / "项目总览.md")
+        overview_url = url_for(overview_source)
         text = overview.read_text(encoding="utf-8").replace(
             f'rel="canonical" href="{SITE}{overview_url}"',
             f'rel="canonical" href="{SITE}/wiki/"',

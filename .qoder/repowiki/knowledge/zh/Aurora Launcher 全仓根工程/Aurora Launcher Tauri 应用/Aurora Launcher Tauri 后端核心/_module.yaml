@@ -1,0 +1,32 @@
+schema_version: 1
+module_path: launcher_app/backend_core
+title: Aurora Launcher Tauri 后端核心
+scope:
+    - src-tauri/src/
+source_files: []
+depends_on: []
+related_to:
+    - path: companion_mods/companion_exp
+      reason: XiaoqiClient 通过 HTTP 向 127.0.0.1:<port>/chat 发起请求，由 backend_core 的 ai.rs 提供回环服务，构成启动器与伴侣模组的桥接链路。
+    - path: companion_mods/companion_forge
+      reason: "后端 ai.rs 提供的 /chat 接口被 companion_forge 的 ClientCompanion 通过 127.0.0.1:<port> 直连调用以处理 #ai 前缀聊天。"
+    - path: companion_mods/companion_fabric
+      reason: 后端 ai.rs 在 127.0.0.1 上暴露 /chat 端点，companion_fabric 的 AuroraCompanionClient 直接向该地址发起 POST /chat 请求进行本地回环通信。
+kk_module_id: 3a56f003-f696-4467-8ef2-3a26f15e77cf
+kk_ordinal: 1
+kk_cards:
+    architecture_design:
+        id: 54fb8262-3576-4734-b687-2198ed0ea993
+        title: Aurora Launcher Tauri 后端核心
+    coding_conventions:
+        id: 8d974515-be19-41a4-b413-5be2b96ff138
+        title: Aurora Launcher Tauri 后端核心
+    overview:
+        id: 8b8c744b-cde7-402b-bec1-52cfc8ce4ac3
+        title: Aurora Launcher Tauri 后端核心
+    tech_stack:
+        id: 47e4ecc9-d19a-4870-81e3-9c665bfa9131
+        title: Aurora Launcher Tauri 后端核心
+    unique_setup_and_commands:
+        id: a735af77-5708-4ec7-841d-3b54d7fe065a
+        title: Aurora Launcher Tauri 后端核心

@@ -1,0 +1,29 @@
+schema_version: 1
+module_path: companion_mods/companion_forge
+title: Aurora Companion Forge 客户端集成
+scope:
+    - mod/companion-forge/
+source_files: []
+depends_on: []
+related_to: []
+version_of:
+    - path: companion_mods/companion_fabric
+      reason: 两者分别面向 1.21.1 Fabric 和 1.20.1 Forge，但都实现相同的「AI 伙伴」业务功能（跟随观察 + 本地 HTTP /chat 桥），是同一契约的不同加载器版本实现。
+kk_module_id: 83e08eb8-18eb-47e4-9463-6340f82378ab
+kk_ordinal: 2
+kk_cards:
+    architecture_design:
+        id: bc00d946-2abd-4b96-adeb-7b056fd7193b
+        title: Aurora Companion Forge 客户端集成
+    coding_conventions:
+        id: d8587294-39fd-41eb-b574-320df74387a3
+        title: Aurora Companion Forge 客户端集成
+    overview:
+        id: 86bc11df-4960-4580-89ac-066442818c61
+        title: Aurora Companion Forge 客户端集成
+    tech_stack:
+        id: 8091887e-a7b5-46ef-8a88-a5439e5fd641
+        title: Aurora Companion Forge 客户端集成
+    unique_setup_and_commands:
+        id: 2413a353-5237-4e3b-8c3e-98c02c23771b
+        title: Aurora Companion Forge 客户端集成

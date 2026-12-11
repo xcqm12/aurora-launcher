@@ -1,0 +1,26 @@
+schema_version: 1
+module_path: deployment_server
+title: Aurora 分发站与代理基础设施（部署服务器）
+scope:
+    - server/
+source_files: []
+depends_on: []
+related_to: []
+kk_module_id: fa55ed91-1c1c-4cdd-b8c2-669e08cba338
+kk_ordinal: 3
+kk_cards:
+    architecture_design:
+        id: 1cba7818-0924-4847-b2e9-45ce5029e1fc
+        title: Aurora 分发站与代理基础设施（部署服务器）
+    coding_conventions:
+        id: 72df147d-7d0b-4690-8574-afce77690281
+        title: Aurora 分发站与代理基础设施（部署服务器）
+    overview:
+        id: a4983c99-96b5-4d67-add1-1aa495f10167
+        title: Aurora 分发站与代理基础设施（部署服务器）
+    tech_stack:
+        id: b288574b-0770-4639-b378-5f0e3a0a7f12
+        title: Aurora 分发站与代理基础设施（部署服务器）
+    unique_setup_and_commands:
+        id: 38e87dfa-4852-477e-8a52-2fe935638123
+        title: Aurora 分发站与代理基础设施（部署服务器）

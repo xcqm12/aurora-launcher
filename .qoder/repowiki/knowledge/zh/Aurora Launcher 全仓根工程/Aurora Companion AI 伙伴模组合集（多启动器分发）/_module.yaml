@@ -1,0 +1,23 @@
+schema_version: 1
+module_path: companion_mods
+title: Aurora Companion AI 伙伴模组合集（多启动器分发）
+scope:
+    - mod/
+source_files: []
+depends_on: []
+related_to: []
+kk_module_id: 89bdec36-2a6f-493c-83e5-894856e99ef4
+kk_ordinal: 1
+kk_cards:
+    architecture_design:
+        id: 7d4bc5a5-d609-4c28-8c1a-e03b327da330
+        title: Aurora Companion AI 伙伴模组合集（多启动器分发）
+    overview:
+        id: 3833049a-6240-4491-b27b-de5e73e27a8a
+        title: Aurora Companion AI 伙伴模组合集（多启动器分发）
+    tech_stack:
+        id: 4c530c35-f426-4b54-921c-b0bd94b0fcf4
+        title: Aurora Companion AI 伙伴模组合集（多启动器分发）
+    unique_setup_and_commands:
+        id: 94602cbe-d5d0-4da5-ab2f-9d4e0d26bee9
+        title: Aurora Companion AI 伙伴模组合集（多启动器分发）

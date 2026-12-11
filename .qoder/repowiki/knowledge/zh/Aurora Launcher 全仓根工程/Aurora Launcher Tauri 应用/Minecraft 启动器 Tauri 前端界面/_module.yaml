@@ -1,0 +1,22 @@
+schema_version: 1
+module_path: launcher_app/frontend_app
+title: Minecraft 启动器 Tauri 前端界面
+scope:
+    - src/
+source_files: []
+depends_on: []
+related_to: []
+kk_module_id: 4f47d964-4737-407d-98e8-0fe13f1ded32
+kk_cards:
+    architecture_design:
+        id: 7be06da2-e633-496c-a72c-1f95e7dd161e
+        title: Minecraft 启动器 Tauri 前端界面
+    coding_conventions:
+        id: 3a2ca085-f58f-4557-943d-4140324286ea
+        title: Minecraft 启动器 Tauri 前端界面
+    overview:
+        id: 5f210ae9-1a69-4bf5-9b93-2a65fbaf36fd
+        title: Minecraft 启动器 Tauri 前端界面
+    tech_stack:
+        id: 4dc56585-84bf-427c-9369-6c8e2e0741a8
+        title: Minecraft 启动器 Tauri 前端界面

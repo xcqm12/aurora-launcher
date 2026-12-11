@@ -1,0 +1,25 @@
+schema_version: 1
+module_path: companion_mods/companion_fabric
+title: Aurora Companion Fabric 模组（客户端 AI 伙伴）
+scope:
+    - mod/companion/
+source_files: []
+depends_on: []
+related_to: []
+kk_module_id: f7f88420-f2b0-42b0-a8ea-0627e39a950d
+kk_cards:
+    architecture_design:
+        id: 3585aa74-c9b5-47ae-89f0-76490f7ce172
+        title: Aurora Companion Fabric 模组（客户端 AI 伙伴）
+    coding_conventions:
+        id: b169368f-abeb-4767-ab00-9f141c12fae2
+        title: Aurora Companion Fabric 模组（客户端 AI 伙伴）
+    overview:
+        id: 796f28d7-5378-4a43-8212-669526154500
+        title: Aurora Companion Fabric 模组（客户端 AI 伙伴）
+    tech_stack:
+        id: 76d03ce8-472f-449f-b116-1b18b2dc93d8
+        title: Aurora Companion Fabric 模组（客户端 AI 伙伴）
+    unique_setup_and_commands:
+        id: d011257f-ddde-48e0-ab28-3b93dc391834
+        title: Aurora Companion Fabric 模组（客户端 AI 伙伴）

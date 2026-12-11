@@ -1,0 +1,23 @@
+schema_version: 1
+module_path: launcher_app
+title: Aurora Launcher Tauri 应用
+scope:
+    - src/
+    - src-tauri/
+source_files: []
+depends_on: []
+related_to: []
+kk_module_id: eb38096d-ef34-441e-8e11-5f809c3ef144
+kk_cards:
+    architecture_design:
+        id: b783ca9c-5c2b-4887-93e2-b931ed1d3050
+        title: Aurora Launcher Tauri 应用
+    overview:
+        id: b7bbc7cf-662a-4d4d-9594-7f6748b6f301
+        title: Aurora Launcher Tauri 应用
+    tech_stack:
+        id: 705c4d85-e9d9-45a6-b637-e1b366d00208
+        title: Aurora Launcher Tauri 应用
+    unique_setup_and_commands:
+        id: 02efbeba-2fbf-4151-a5b5-82b8436a3741
+        title: Aurora Launcher Tauri 应用

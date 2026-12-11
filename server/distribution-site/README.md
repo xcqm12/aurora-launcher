@@ -8,7 +8,17 @@
 - **功能**：8 张卡片，覆盖实例管理、内容管理、资源中心、账户、下载源、联机、界面、工程发布
 - **教程**：5 步（下载 → 建实例 → 登录 → 装资源 → 启动联机）+ 宣传视频 + 8 条常见问题
 - **下载**：标准版 / 锁区版各两个产物，附校验命令
-- **文档**：README、RELEASE_NOTES、已知错误、Releases 入口
+- **文档**：README、RELEASE_NOTES、已知错误、Releases 入口、源码 Wiki
+
+## Wiki（/wiki/）
+
+在线 Wiki 由 `.qoder/repowiki/zh/content` 的 93 页 Markdown 生成，构建脚本 `scripts/export-wiki.py`（依赖 `pip install markdown`）：
+
+- Markdown 副本（`file://` 引用改写成仓库相对链接）→ `docs/wiki/`，随仓库提交到 GitHub；
+- 静态 HTML（含侧栏导航、仓库引用转 GitHub blob 链接、Mermaid 图表本地渲染）→ `server/distribution-site/wiki/`（gitignore，部署产物）；
+- `wiki-assets/mermaid.min.js` 为本地 vendored 的 Mermaid 11 运行库，随站点上传到 `/wiki/assets/`。
+
+重跑：`python scripts/export-wiki.py`，然后按「部署」小节上传 `wiki/` 目录与 `index.html`。
 
 ## 特效实现（纯 CSS + 原生 JS，无外部依赖）
 
@@ -39,8 +49,10 @@
 ```bash
 scp -P 17402 -i ~/.ssh/mc45205_ed25519 server/distribution-site/index.html \
   root@45.205.23.64:/www/wwwroot/aurora.qlm.org.cn/index.html
+scp -P 17402 -i ~/.ssh/mc45205_ed25519 -r server/distribution-site/wiki \
+  root@45.205.23.64:/www/wwwroot/aurora.qlm.org.cn/
 ssh -p 17402 -i ~/.ssh/mc45205_ed25519 root@45.205.23.64 \
-  'chown www:www /www/wwwroot/aurora.qlm.org.cn/index.html'
+  'chown -R www:www /www/wwwroot/aurora.qlm.org.cn/index.html /www/wwwroot/aurora.qlm.org.cn/wiki'
 ```
 
 发版时需同步更新：版本号徽章（`v0.7.3.6 · 2026-12-11`）、4 个下载链接与体积文案、`download/SHA256SUMS.txt`。资产走 154 中转（GitHub → 154 → 本机 → 45），落地后 `tr -d "\r" < SHA256SUMS.txt | sha256sum -c -` 复核；页面与资产同步后提交 IndexNow（key 文件在站点根 `indexnow-key.txt`）。

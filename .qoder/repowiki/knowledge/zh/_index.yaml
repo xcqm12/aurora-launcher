@@ -1,0 +1,128 @@
+# 知识卡导出索引文件
+schema_version: 1
+locale: zh-CN
+commit: 712b1762890ecb002d5e2c68d06949039ab2e801
+branch: main
+exported_at: "2026-12-11T06:04:16Z"
+modules:
+    build_scripts:
+        dir_name: Aurora 构建与运维辅助脚本集
+        title: Aurora 构建与运维辅助脚本集
+        scope:
+            - scripts/
+        source_files: []
+        children: []
+        depends_on: []
+        related_to:
+            - path: deployment_server
+              reason: scripts/build-variant.mjs、sync-mcmod-db.py、mcmod-search-proxy.py 等构建/运维脚本负责向 server/distribution-site 及 region-gate 部署产物、同步模组库并维护站点静态页面。
+    companion_mods:
+        dir_name: Aurora Companion AI 伙伴模组合集（多启动器分发）
+        title: Aurora Companion AI 伙伴模组合集（多启动器分发）
+        scope:
+            - mod/
+        source_files: []
+        children:
+            - companion_mods/companion_exp
+            - companion_mods/companion_fabric
+            - companion_mods/companion_forge
+        depends_on: []
+        related_to: []
+    companion_mods/companion_exp:
+        dir_name: 小七 AI 伙伴模组 (Xiaoqi Companion)
+        title: 小七 AI 伙伴模组 (Xiaoqi Companion)
+        scope:
+            - mod/companion-exp/
+        source_files: []
+        children: []
+        depends_on: []
+        related_to: []
+        similar_to:
+            - path: companion_mods/companion_fabric
+              reason: fabric 与 exp 均作为 Fabric 客户端模组通过 127.0.0.1:<port>/chat 桥接到启动器，但 fabric 围绕 Allay 小怪观察行为，exp 围绕幽灵假玩家「小七」的跟随/指令，职责不同。
+    companion_mods/companion_fabric:
+        dir_name: Aurora Companion Fabric 模组（客户端 AI 伙伴）
+        title: Aurora Companion Fabric 模组（客户端 AI 伙伴）
+        scope:
+            - mod/companion/
+        source_files: []
+        children: []
+        depends_on: []
+        related_to: []
+    companion_mods/companion_forge:
+        dir_name: Aurora Companion Forge 客户端集成
+        title: Aurora Companion Forge 客户端集成
+        scope:
+            - mod/companion-forge/
+        source_files: []
+        children: []
+        depends_on: []
+        related_to: []
+        version_of:
+            - path: companion_mods/companion_fabric
+              reason: 两者分别面向 1.21.1 Fabric 和 1.20.1 Forge，但都实现相同的「AI 伙伴」业务功能（跟随观察 + 本地 HTTP /chat 桥），是同一契约的不同加载器版本实现。
+    deployment_server:
+        dir_name: Aurora 分发站与代理基础设施（部署服务器）
+        title: Aurora 分发站与代理基础设施（部署服务器）
+        scope:
+            - server/
+        source_files: []
+        children: []
+        depends_on: []
+        related_to: []
+    launcher_app:
+        dir_name: Aurora Launcher Tauri 应用
+        title: Aurora Launcher Tauri 应用
+        scope:
+            - src/
+            - src-tauri/
+        source_files: []
+        children:
+            - launcher_app/backend_core
+            - launcher_app/frontend_app
+        depends_on: []
+        related_to: []
+    launcher_app/backend_core:
+        dir_name: Aurora Launcher Tauri 后端核心
+        title: Aurora Launcher Tauri 后端核心
+        scope:
+            - src-tauri/src/
+        source_files: []
+        children: []
+        depends_on: []
+        related_to:
+            - path: companion_mods/companion_exp
+              reason: XiaoqiClient 通过 HTTP 向 127.0.0.1:<port>/chat 发起请求，由 backend_core 的 ai.rs 提供回环服务，构成启动器与伴侣模组的桥接链路。
+            - path: companion_mods/companion_forge
+              reason: "后端 ai.rs 提供的 /chat 接口被 companion_forge 的 ClientCompanion 通过 127.0.0.1:<port> 直连调用以处理 #ai 前缀聊天。"
+            - path: companion_mods/companion_fabric
+              reason: 后端 ai.rs 在 127.0.0.1 上暴露 /chat 端点，companion_fabric 的 AuroraCompanionClient 直接向该地址发起 POST /chat 请求进行本地回环通信。
+    launcher_app/frontend_app:
+        dir_name: Minecraft 启动器 Tauri 前端界面
+        title: Minecraft 启动器 Tauri 前端界面
+        scope:
+            - src/
+        source_files: []
+        children: []
+        depends_on: []
+        related_to: []
+    root:
+        dir_name: Aurora Launcher 全仓根工程
+        title: Aurora Launcher 全仓根工程
+        scope:
+            - README.md
+            - .gitignore
+            - Cargo.toml
+            - Cargo.lock
+            - package.json
+            - tsconfig.json
+            - vite.config.ts
+            - index.html
+        source_files: []
+        children:
+            - build_scripts
+            - companion_mods
+            - deployment_server
+            - launcher_app
+        depends_on: []
+        related_to: []

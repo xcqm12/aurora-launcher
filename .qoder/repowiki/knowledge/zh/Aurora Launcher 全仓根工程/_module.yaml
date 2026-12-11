@@ -1,0 +1,57 @@
+schema_version: 1
+module_path: root
+title: Aurora Launcher 全仓根工程
+scope:
+    - README.md
+    - .gitignore
+    - Cargo.toml
+    - Cargo.lock
+    - package.json
+    - tsconfig.json
+    - vite.config.ts
+    - index.html
+source_files: []
+depends_on: []
+related_to: []
+kk_module_id: 6f648b29-9165-4f58-83f9-86c3e83bcf05
+kk_cards:
+    architecture_design:
+        id: 5d667a7c-9c2f-404e-a000-859a3eb65981
+        title: Aurora Launcher 全仓根工程
+    coding_conventions:
+        id: 546406f7-5a20-4d61-8925-d72c817bf467
+        title: Aurora Launcher 全仓根工程
+    overview:
+        id: ddc6f05c-8a14-4665-a27a-05ce13001f4b
+        title: Aurora Launcher 全仓根工程
+    tech_stack:
+        id: 8305f051-f362-4d43-9f31-3a4784f34ce4
+        title: Aurora Launcher 全仓根工程
+    unique_setup_and_commands:
+        id: c1219952-4d17-4a10-974f-be81b9d65d94
+        title: Aurora Launcher 全仓根工程
+    build_system:
+        id: 8cc5a7a5-7195-4caa-b579-e2a8b5d56117
+        title: 多语言构建系统：Tauri + Vite/TypeScript + Gradle(Fabric/Forge) + GitHub Actions
+    configuration_system:
+        id: af8120d7-19ba-4db0-b8bc-8ac682b8f3f3
+        title: Tauri + Rust 启动器配置系统（settings.json / 环境变量 / 双变体构建）
+    dependency_management:
+        id: 8dbdfdbe-6dcc-46cc-87d3-ce9b7879a57c
+        title: 多语言依赖管理：Cargo、npm/Node、Gradle/Fabric 三元体系
+    error_handling:
+        id: e1f52166-fc11-487d-a7c3-6b2b332de705
+        title: Rust/Tauri 启动器错误处理约定（字符串 Err + ?/map_err + panic 仅测试）
+    frontend_style:
+        id: cee08d93-ccd2-4138-804c-b7340c4efb9d
+        title: Aurora Launcher 前端样式系统：CSS 自定义属性 + Vite + React
+    logging_system:
+        id: c057f2b0-d708-4849-aa2f-e700950d2b3d
+        title: Aurora Launcher 日志系统（Rust + Java + Tauri）
+kk_repo_cards:
+    - build_system
+    - configuration_system
+    - dependency_management
+    - error_handling
+    - frontend_style
+    - logging_system

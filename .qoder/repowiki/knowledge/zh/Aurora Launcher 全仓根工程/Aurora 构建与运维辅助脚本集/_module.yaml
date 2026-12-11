@@ -1,0 +1,28 @@
+schema_version: 1
+module_path: build_scripts
+title: Aurora 构建与运维辅助脚本集
+scope:
+    - scripts/
+source_files: []
+depends_on: []
+related_to:
+    - path: deployment_server
+      reason: scripts/build-variant.mjs、sync-mcmod-db.py、mcmod-search-proxy.py 等构建/运维脚本负责向 server/distribution-site 及 region-gate 部署产物、同步模组库并维护站点静态页面。
+kk_module_id: 3056bd20-fb14-433a-8e82-a5110244f6df
+kk_ordinal: 2
+kk_cards:
+    architecture_design:
+        id: 9b132208-0b57-47a8-b91f-40211dc3fc00
+        title: Aurora 构建与运维辅助脚本集
+    coding_conventions:
+        id: 42f7e9f3-6bec-478e-980b-29e5c2f5852b
+        title: Aurora 构建与运维辅助脚本集
+    overview:
+        id: 2a3c69eb-45cd-4d36-a7c1-ee717f5022c8
+        title: Aurora 构建与运维辅助脚本集
+    tech_stack:
+        id: 53c67440-ba20-448b-8141-06ab7b33294d
+        title: Aurora 构建与运维辅助脚本集
+    unique_setup_and_commands:
+        id: 93a4f51f-1a6a-409b-9ed3-de1ffd086d1f
+        title: Aurora 构建与运维辅助脚本集

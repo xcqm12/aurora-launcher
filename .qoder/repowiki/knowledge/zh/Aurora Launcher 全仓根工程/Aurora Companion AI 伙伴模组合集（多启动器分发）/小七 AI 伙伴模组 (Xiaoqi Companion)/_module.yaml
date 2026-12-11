@@ -1,0 +1,29 @@
+schema_version: 1
+module_path: companion_mods/companion_exp
+title: 小七 AI 伙伴模组 (Xiaoqi Companion)
+scope:
+    - mod/companion-exp/
+source_files: []
+depends_on: []
+related_to: []
+similar_to:
+    - path: companion_mods/companion_fabric
+      reason: fabric 与 exp 均作为 Fabric 客户端模组通过 127.0.0.1:<port>/chat 桥接到启动器，但 fabric 围绕 Allay 小怪观察行为，exp 围绕幽灵假玩家「小七」的跟随/指令，职责不同。
+kk_module_id: 6bc75c08-7cc3-48dc-9dfb-4a068ebba320
+kk_ordinal: 1
+kk_cards:
+    architecture_design:
+        id: 18ea7154-8812-4a61-aa63-2d823ff00d65
+        title: 小七 AI 伙伴模组 (Xiaoqi Companion)
+    coding_conventions:
+        id: 78897a93-aac1-469f-a1a3-ede62616f460
+        title: 小七 AI 伙伴模组 (Xiaoqi Companion)
+    overview:
+        id: b80b869e-92cd-4eb8-92bb-0d19137f92f7
+        title: 小七 AI 伙伴模组 (Xiaoqi Companion)
+    tech_stack:
+        id: 28b35d32-10d8-4455-88bd-f26f6f25d89c
+        title: 小七 AI 伙伴模组 (Xiaoqi Companion)
+    unique_setup_and_commands:
+        id: b6b829e0-c963-4b8a-991f-15145c521494
+        title: 小七 AI 伙伴模组 (Xiaoqi Companion)

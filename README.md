@@ -67,7 +67,7 @@ node scripts/build-variant.mjs cn            # target/cn（锁区变体）
 ## 文档索引
 
 - [RELEASE_NOTES.md](RELEASE_NOTES.md) — 全部版本更新记录（启动器内置同款）。
-- [docs/wiki/](docs/wiki/) — 源码 Wiki（93 页实现文档，在线版 https://aurora.qlm.org.cn/wiki/ ；由 `.qoder/repowiki` 经 `scripts/export-wiki.py` 生成）。
+- [docs/wiki/](docs/wiki/) — 源码 Wiki（95 页实现文档，在线版 https://aurora.qlm.org.cn/wiki/ ；由 `.qoder/repowiki` 经 `scripts/export-wiki.py` 生成）。
 - [docs/](docs/) — Mojang 应用审核申请材料等专题文档。
 - [server/distribution-site/](server/distribution-site/) — 分发下载站源码（aurora.qlm.org.cn）。
 - [server/region-gate/](server/region-gate/) — Cloudflare 锁区网关 Worker 模板（未部署；GitHub Release 无法按地区阻止下载）。

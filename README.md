@@ -17,18 +17,19 @@ Windows 优先的 Minecraft 启动器：Rust + Tauri 2 + React 19。真正的游
 | --- | --- |
 | ![音乐舱](docs/images/screenshot-music.jpg) | ![在线更新](docs/images/screenshot-settings-update.jpg) |
 
-[![宣传视频](docs/images/promo-cover.jpg)](https://mcdles.us.ci/media/aurora-promo.mp4)　*▶ 点击封面观看宣传视频（aurora.qlm.org.cn）*
+[![宣传视频](docs/images/promo-cover.jpg)](https://aurora.qlm.org.cn/media/aurora-promo.mp4)　*▶ 点击封面观看宣传视频（aurora.qlm.org.cn）*
 
 ## 功能一览
 
 - **实例与启动**：多实例管理（独立 libraries/assets/natives/mods 等），自动解析合并继承版本 JSON；Rust 原生下载管线（批次合一并行、并发 16、流式 SHA-1 校验、断流重试）。
-- **加载器自动安装**：Forge / NeoForge / Fabric / OptiFine / LiteLoader / Cleanroom 一键安装（官方安装器限时代跑 + 失败库镜像预下载重试），进度全程可见。
+- **加载器自动安装与升降级**：Forge / NeoForge / Fabric / OptiFine / LiteLoader / Cleanroom 一键安装（官方安装器限时代跑 + 失败库镜像预下载重试），进度全程可见；实例管理里可随时切换版本——官方版本下拉、当前/最新标注、自动识别「更新 / 降级 / 重装」，装完自动切换启动版本且旧版本文件保留，实例运行中会拦截安装。
 - **登录**：微软设备码登录（内置自有已过 Mojang 审核的 Client ID，开箱可用）、LittleSkin（Yggdrasil 密码 + OAuth 设备码流）、离线模式；令牌 DPAPI 加密本机保存，密码不落盘。
 - **资源发现**：Modrinth / CurseForge 搜索与校验安装；中文关键词自动路由 MCIM 翻译索引，结果带「中文名（英文名）」，CurseForge 中文搜索免 API Key。
 - **镜像加速**：下载源 official / BMCLAPI / auto（自动探测更快者）/ 自定义镜像（BMCLAPI 兼容布局）。
 - **音乐舱**：本地音乐导入（mp3 / flac / ogg / wav / m4a）、频谱可视化、自动歌词（内嵌标签 → LRCLIB → 网易云兜底）、网易云 / QQ 音乐歌单导入与在线试听。
 - **联机（实验）**：EasyTier 虚拟局域网，房间码即开即玩，日志面板与虚拟 IP 展示。
 - **AI 伙伴「小七」（实验）**：游戏内跟随实体，观察玩家行为，`#ai` 对话；API Key 仅在 Rust 侧 DPAPI 加密，不会替玩家操作游戏。
+- **清理与维护**：设置 → 「清除游戏缓存」一键删除共享目录与所有实例下的 `assets` / `libraries`（可重新下载的官方文件），显示清理目录数与释放空间；存档、模组、资源包、配置不受影响，共享与实例目录重叠时自动去重，被占用的文件单独列出。
 - **实例内容管理**：模组启停（保留文件名）、光影 / 资源包 / 原理图 / 存档管理、截图墙、`servers.dat` 服务器列表与配置文件编辑，改动自动备份。
 
 ## 下载安装
@@ -41,7 +42,7 @@ Windows 优先的 Minecraft 启动器：Rust + Tauri 2 + React 19。真正的游
 | `cn-restricted` | 中国大陆锁区版（资源下载受限提示） | 便携版 / 安装版 |
 
 - 产物均带自签名代码签名（`CN=SevenZeroMeowTeam`，未受公共信任，首次运行可能有 SmartScreen 提示），并附 `SHA256SUMS.txt` 供校验。
-- **在线更新**（0.7.1.8 起）：设置 → 关于 → 「检查更新」，自动比对 GitHub Release 四段全量版本，一键下载与本机变体一致的安装包并做 SHA256 校验；不会自动运行安装器，是否安装由你确认。
+- **在线更新**（0.7.1.8 起）：设置 → 关于 → 「检查更新」，自动比对 GitHub Release 四段全量版本，下载与本机变体一致的安装包并做 SHA256 校验；安装版（0.7.3.5 起）校验通过后静默就地升级并自动重启，实例、账户与设置完整保留，便携版保留下载后手动替换。弱网支持 Range 断点续传，失效的 GitHub 令牌会自动回退匿名请求。
 
 ## 快速上手
 
@@ -75,7 +76,7 @@ node scripts/build-variant.mjs cn            # target/cn（锁区变体）
 
 ## 已知限制
 
-- CurseForge 导入/搜索需要 `console.curseforge.com` 的有效 API Key（中文搜索走 MCIM 镜像免 Key）；镜像或官方接口返回与查询无关的结果时会被整体拒收（CurseForge 对中文检索支持较差，中文搜索推荐用 Modrinth 来源）；Modrinth 中文搜索由 MCIM 简介索引 + 自建 MC百科中文名库（精准匹配，不受当前实例版本过滤限制）双路支撑；中文名库覆盖模组与整合包（服务端每天自动同步 MC百科；材质包/数据包/光影包走中文名种子），多源分发（自建同步服务 / 分发站 / jsDelivr / GitHub Release），启动器自动择可用源下载并缓存 14 天。
+- CurseForge 搜索与文件列表默认走自建免 Key 代理，有自定义 Key/代理时优先使用；镜像或官方接口返回与查询无关的结果时会被整体拒收（CurseForge 对中文检索支持较差，中文搜索推荐用 Modrinth 来源）；Modrinth 中文搜索由 MCIM 简介索引 + 自建 MC百科中文名库（精准匹配，不受当前实例版本过滤限制）双路支撑；中文名库覆盖模组与整合包（服务端每天自动同步 MC百科；材质包/数据包/光影包走中文名种子），多源分发（自建同步服务 / 分发站 / jsDelivr / GitHub Release），启动器自动择可用源下载并缓存 14 天。
 - 1.21.1 本地 asset index 与版本 JSON 声明不一致时会按严格校验重新下载，属预期行为。
 - LabyMod 4 是独立启动器，只提供官方下载页跳转；LiteLoader 仅支持 ≤1.12.2。
 - 真正的服务端锁区需要部署 region-gate 并只发布网关链接；`cn-restricted` 客户端检查只是提示，可被绕过。

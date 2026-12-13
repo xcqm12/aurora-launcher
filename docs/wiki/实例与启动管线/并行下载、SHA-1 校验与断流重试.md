@@ -3,8 +3,8 @@
 
 **本文档引用的文件**
 
-- [launch.rs](../../src-tauri/src/launch.rs)
 - [lib.rs](../../src-tauri/src/lib.rs)
+- [launch.rs](../../src-tauri/src/launch.rs)
 - [packs.rs](../../src-tauri/src/packs.rs)
 - [Cargo.toml](../../src-tauri/Cargo.toml)
 
@@ -27,17 +27,17 @@
 
 ## 引言
 
-Aurora Minecraft Launcher（`aurora-launcher`）在启动流程中需要下载大量文件，包括版本清单、Maven 库、客户端 JAR、资源对象以及日志配置文件等。这些文件数量多、体积各异，且来源可能来自官方 Mojang 镜像、社区加速镜像或 Modrinth / CurseForge。为兼顾速度与安全， launcher 实现了一套「并行下载 + SHA-1 实时增量校验 + 断流自动重试」的下载管线。
+Aurora Minecraft Launcher（`aurora-launcher`）在启动流程中需要下载大量文件，包括版本清单、Maven 库、客户端 JAR、资源对象以及日志配置文件等。这些文件数量多、体积各异，且来源可能来自官方 Mojang 镜像、社区加速镜像或 Modrinth / CurseForge。为兼顾速度与安全，launcher 实现了“并行下载 + SHA-1 实时增量校验 + 断流自动重试”的下载管线，并在资源模组场景下引入了基于 `Range` 的断点续传。
 
 本技术设计文档聚焦以下目标：
 
 - 说明 `DownloadItem` 数据结构（url、path、sha1、size）及其在并发流水线中的角色；
 - 说明基于 `futures::stream::StreamExt` 实现的并发度控制；
 - 梳理五类条目（Library/artifact、AssetIndex、Assets Object、Logging File、client.jar）各自收集清单的时序；
-- 解析 `reqwest::stream` 分块读取时对临时 `.aurora.part` 文件的写入策略，并说明断点续传的缺失原因及替代方案；
-- 逐块使用 `sha1::Digest` 进行实时增量校验并在失败时删除残片重试；
-- 说明重试次数由 `DOWNLOAD_ATTEMPTS` 控制、异常经 `hide_console` 隐藏控制台输出的机制；
-- 说明整合包场景（`packs.rs` 的 `download_pack_file`）的多地址回退白名单与 SHA-512 / SHA-1 校验；
+- 解析专用 `resource_client` / `download_resource_with` / `try_download_resource` 管线中 `.aurora.part` 的分片写入与 `Range: bytes=start-` 断点续传实现；
+- 每块到达时用 `sha1::Digest` / `sha2::Sha512` 进行实时增量校验并与清单比对，失败则删除残片并重试；
+- 说明重试次数由 `DOWNLOAD_ATTEMPTS` 控制、异常信息经 `friendly_download_error` 转成友好提示、错误经 `hide_console` 隐藏控制台输出的机制；
+- 说明整合包场景（`packs.rs` 的 `download_pack_file`）使用多地址回退白名单与 SHA-512 / SHA-1 校验；
 - 给出完整调用流程图、下载目录布局示意，以及常见失败场景的定位方法。
 
 ## 项目结构
@@ -47,8 +47,8 @@ Aurora Minecraft Launcher（`aurora-launcher`）在启动流程中需要下载�
 | 文件 | 职责 |
 | --- | --- |
 | [launch.rs](../../src-tauri/src/launch.rs) | 启动准备、`prepare` 流水线、`DownloadItem`、`download_all`、`download_one`、`download_streaming`、`try_download_stream`、候选 URL 生成 |
-| [lib.rs](../../src-tauri/src/lib.rs) | `download_bytes_retry`、`verified_bytes_streaming`、`write_atomic`、`hide_console`、`DOWNLOAD_ATTEMPTS`、Modrinth / CurseForge 下载封装 |
-| [packs.rs](../../src-tauri/src/packs.rs) | `.mrpack` / CurseForge 打包导入、`download_pack_file`、多地址白名单、`safe_relative` 安全检查 |
+| [lib.rs](../../src-tauri/src/lib.rs) | `DOWNLOAD_ATTEMPTS`、`friendly_download_error`、`stream_response_body`、`download_bytes_retry`、`resource_client`、`download_resource_with`、`try_download_resource`、`download_curseforge_resource`、`write_atomic`、`hide_console` |
+| [packs.rs](../../src-tauri/src/packs.rs) | `.mrpack` / CurseForge 打包导入、`download_pack_file`、`allowed_pack_host` 白名单、`safe_relative` 安全检查 |
 | [Cargo.toml](../../src-tauri/Cargo.toml) | 声明 `reqwest` 的 `stream` 特性、`sha1`/`sha2`、`hex`、`futures`、`zip` 等依赖 |
 
 ```mermaid
@@ -58,7 +58,7 @@ graph TB
         CLIENT["reqwest Client<br/>user_agent + timeout / proxy"]
     end
 
-    subgraph "下载调度层"
+    subgraph "启动下载管线（Native / Compat）"
         CANDIDATES["candidates<br/>URL 生成与镜像映射"]
         BATCH["download_all<br/>buffer_unordered(concurrency)"]
         ONE["download_one<br/>候选轮询"]
@@ -66,9 +66,16 @@ graph TB
         TRY["try_download_stream<br/>chunk 循环 + SHA-1"]
     end
 
-    subgraph "集成与辅助"
+    subgraph "资源下载管线（模组 / 光影 / 资源包）"
+        RCLIENT["resource_client<br/>连接超时 15s / 读空闲 30s"]
+        DLW["download_resource_with<br/>上限 2 GiB + 已存在复用"]
+        TRYR["try_download_resource<br/>Range 续传 + 双哈希"]
+        CFCF["download_curseforge_resource<br/>白名单 + Sha1 期望"]
+    end
+
+    subgraph "通用辅助"
         RETRY["download_bytes_retry"]
-        VERIFY["verified_bytes_streaming"]
+        VERIFY["verified_modrinth_bytes / verified_curseforge_bytes"]
         ATOMIC["write_atomic"]
         CONSOLE["hide_console"]
         PACKS["download_pack_file<br/>白名单 + SHA-512/SHA-1"]
@@ -81,33 +88,34 @@ graph TB
     ONE --> STREAM
     STREAM --> TRY
     TRY --> ATOMIC
+    RCLIENT --> DLW
+    DLW --> TRYR
+    TRYR --> CFCF
+    CFCF --> ATOMIC
     BATCH --> RETRY
     RETRY --> VERIFY
-    VERIFY --> ATOMIC
     PACKS --> ATOMIC
     PREP --> CONSOLE
 ```
 
 **图表来源**
 
-- [launch.rs:200-206](../../src-tauri/src/launch.rs#L200-L206)
-- [launch.rs:657-730](../../src-tauri/src/launch.rs#L657-L730)
-- [launch.rs:799-882](../../src-tauri/src/launch.rs#L799-L882)
-- [lib.rs:1563-1682](../../src-tauri/src/lib.rs#L1563-L1682)
+- [launch.rs:640-882](../../src-tauri/src/launch.rs#L640-L882)
+- [lib.rs:1560-2000](../../src-tauri/src/lib.rs#L1560-L2000)
 - [packs.rs:82-160](../../src-tauri/src/packs.rs#L82-L160)
 
 **本节来源**
 
-- [launch.rs:1-650](../../src-tauri/src/launch.rs#L1-L650)
-- [lib.rs:1555-1750](../../src-tauri/src/lib.rs#L1555-L1750)
-- [packs.rs:1-160](../../src-tauri/src/packs.rs#L1-L160)
-- [Cargo.toml:1-37](../../src-tauri/Cargo.toml#L1-L37)
+- [launch.rs:600-900](../../src-tauri/src/launch.rs#L600-L900)
+- [lib.rs:1530-2000](../../src-tauri/src/lib.rs#L1530-L2000)
+- [packs.rs:70-200](../../src-tauri/src/packs.rs#L70-L200)
+- [Cargo.toml:22-36](../../src-tauri/Cargo.toml#L22-L36)
 
 ## 核心组件
 
 ### DownloadItem 结构体
 
-`DownloadItem` 是整条下载管线的最小可调度单元，定义在 [launch.rs](../../src-tauri/src/launch.rs)：
+`DownloadItem` 是整条启动下载管线的最小可调度单元，定义在 [launch.rs](../../src-tauri/src/launch.rs)：
 
 | 字段 | 类型 | 含义 |
 | --- | --- | --- |
@@ -121,8 +129,7 @@ graph TB
 **本节来源**
 
 - [launch.rs:200-206](../../src-tauri/src/launch.rs#L200-L206)
-- [launch.rs:1237-1258](../../src-tauri/src/launch.rs#L1237-L1258)
-- [launch.rs:1322-1448](../../src-tauri/src/launch.rs#L1322-L1448)
+- [launch.rs:1237-1448](../../src-tauri/src/launch.rs#L1237-L1448)
 
 ### 并发度与 StreamExt 驱动
 
@@ -163,29 +170,29 @@ flowchart TD
 
 | 常量 | 值 | 作用范围 |
 | --- | --- | --- |
-| `DOWNLOAD_ATTEMPTS` | `3` | `download_bytes_retry`、`verified_bytes_streaming`、加载器下载、Modrinth/CF 下载等通用路径 |
+| `DOWNLOAD_ATTEMPTS` | `3` | `download_bytes_retry`、`download_resource_with`（逐 URL）、加载器下载、Modrinth/CF 下载等通用路径 |
 
-此外，`try_download_stream` 内部硬编码了 **3 次**线性退避重试，退避间隔为 `600ms × attempt`。
+此外，`download_streaming` 内部对单个 URL 硬编码了 **3 次**线性退避重试，退避间隔为 `600ms × attempt`。
 
 **本节来源**
 
 - [lib.rs:1563](../../src-tauri/src/lib.rs#L1563)
 - [launch.rs:668-680](../../src-tauri/src/launch.rs#L668-L680)
 
-### write_atomic 原子写入约定
+### 原子写入约定
 
 `write_atomic` 的实现约定是：**先写同名的 `.aurora.part` 文件，再 `rename` 覆盖目标**。`rename` 前文件不可见，避免读半截数据。
 
-在 `try_download_stream` 中，临时文件命名为 `item.path.with_extension("aurora.part")`，即 `<target>.aurora.part`；校验通过后执行 `fs::rename(&part_path, &item.path)` 使其可见。这是「无半成品落盘」的关键保证。
+在启动管线的 `try_download_stream` 中，临时文件命名为 `item.path.with_extension("aurora.part")`，即 `<target>.aurora.part`；校验通过后执行 `fs::rename(&part_path, &item.path)` 使其可见。这是「无半成品落盘」的关键保证。
 
 **本节来源**
 
-- [lib.rs:1704-1711](../../src-tauri/src/lib.rs#L1704-L1711)
+- [lib.rs:1996-2000](../../src-tauri/src/lib.rs#L1996-L2000)
 - [launch.rs:684-689](../../src-tauri/src/launch.rs#L684-L689)
 
 ## 架构总览
 
-下图展示从「解析清单」到「归档写入」的完整调用链。`prepare` 负责构建 `DownloadItem` 列表，`download_all` 负责并发调度，`download_one` 负责候选 URL 轮询，`download_streaming`/`try_download_stream` 负责流式分块与校验。
+下图展示从“解析清单”到“归档写入”的完整调用链。`prepare` 负责构建 `DownloadItem` 列表，`download_all` 负责并发调度，`download_one` 负责候选 URL 轮询，`download_streaming` / `try_download_stream` 负责流式分块与校验。
 
 ```mermaid
 sequenceDiagram
@@ -222,15 +229,13 @@ sequenceDiagram
 
 **图表来源**
 
-- [launch.rs:1237-1448](../../src-tauri/src/launch.rs#L1237-L1448)
-- [launch.rs:799-882](../../src-tauri/src/launch.rs#L799-L882)
-- [launch.rs:657-730](../../src-tauri/src/launch.rs#L657-L730)
+- [launch.rs:657-882](../../src-tauri/src/launch.rs#L657-L882)
 
 ## 关键组件详解
 
-### 组件 A：下载流式分块与 SHA-1 增量校验
+### 组件 A：启动管线下载流式分块与 SHA-1 增量校验
 
-`try_download_stream` 是核心下载原语，其处理逻辑如下：
+`try_download_stream` 是原生管线单 URL 下载原语，其处理逻辑如下：
 
 1. 发起 `GET` 请求；
 2. 状态码非 2xx 时区分：`4xx` 标记为 **Terminal**（终止重试），其他为 **Retryable**；
@@ -239,7 +244,7 @@ sequenceDiagram
 5. 流结束后检查 `size` 与 `sha1`，任一不符则 `fs::remove_file(&part_path)` 删除残片并返回 `Retryable`；
 6. 全部通过后 `fs::rename` 原子落盘。
 
-`download_streaming` 在外部包裹三层尝试，每次之间执行 `600ms × attempt` 的线性退避；`DownloadFail::Retryable` 会收集错误信息并在穷尽后向上返回。
+`download_streaming` 在外层包裹三层尝试，每次之间执行 `600ms × attempt` 的线性退避；`DownloadFail::Retryable` 会收集错误信息并在穷尽后向上返回。
 
 ```mermaid
 flowchart TD
@@ -350,43 +355,98 @@ flowchart TD
 
 - [launch.rs:550-650](../../src-tauri/src/launch.rs#L550-L650)
 
-### 组件 D：通用流式下载 `download_bytes_retry`
+### 组件 D：资源下载专用管线（resource_client / download_resource_with / try_download_resource）
 
-[lib.rs](../../src-tauri/src/lib.rs) 中的通用实现接受一个 `build_request` 闭包，按 `attempts` 参数轮询：
+旧版通用下载路径已被专用的 `resource_client` + `download_resource_with` + `try_download_resource` 管线取代，主要面向模组、光影、资源包等文件的受保护下载。
 
-- 第 N 次尝试前等待 `600ms × N`；
-- 首次发送请求，`4xx` 立即报错返回；
-- 非 4xx 网络错误或 `stream_response_body` 抛错时记录 `last` 并继续下一次；
-- `stream_response_body` 内部持续 `response.chunk()`，按 256 KiB 切分上报进度；
-- 成功后直接返回 `Vec<u8>`；
-- 穷尽 attempts 后汇总最后一次错误。
+#### resource_client：专用客户端与连接超时
 
-`friendly_download_error` 会特别识别 decode 错误（典型为代理断流）和超时，把错误信息转成友好提示。
+`resource_client` 仅设置：
+
+- 连接超时 `connect_timeout` = **15 s**；
+- 读取空闲超时 `read_timeout` = **30 s**；
+- 不设置整请求总时长，避免慢速国际链路中途被掐断大文件；
+- 代理仍走 `normalized_proxy(&read_settings(app).proxy)`。
+
+#### 安全上限与已存在短路
+
+`download_resource_with` 首先做两项快速判断：
+
+1. `expected_size > 2 * 1024 * 1024 * 1024`（即 2 GiB）时直接报错“文件超过 2 GiB 安全上限”，整体安全上限由原来的 512 MiB 提升；
+2. 若目标文件已存在，且 `expected_size > 0` 且文件大小命中预期，再通过 `resource_hash_matches(target, hash)` 比较 SHA-1 或 SHA-512，命中则直接复用，避免多实例重复下载。
+
+#### Range 断点续传与部分回退
+
+`try_download_resource` 的核心续传流程：
+
+1. 从 `fs::metadata(part)` 获取 `.aurora.part` 已有长度作为 `resume_from`；若该长度已超过 `expected_size`，则删除 part 并从 0 重新开始；
+2. 若 `resume_from > 0`，附加请求头 `Range: bytes={resume_from}-`；
+3. 收到 `RANGE_NOT_SATISFIABLE` 时删除 part 并以 `ResourceFail::Retryable("断点续传位置失效，重新下载")` 回退；
+4. 若非 2xx 状态，`4xx` 标记为 **Terminal**，否则为 **Retryable**；
+5. 服务器可能忽略 Range 返回 200，或返回与请求不一致的 206 区间。此时根据 `Content-Range: bytes start-end/total` 首字节校验是否等于期望偏移，不等则关闭 `append`，改为全量写入；
+6. 续传路径下先把已有 part 的字节累计进两个哈希构造器（`sha1::Sha1::new()` / `sha2::Sha512::new()`），再 `OpenOptions::new().append(true).open(part)` 追加写入；
+7. 每次写入后累加 `written`，超出预期大小时立即删除 part 并报“文件大小超出预期”；每 262 KiB 发射一次 `resource-progress`；
+8. 流结束后要求 `written == expected_size`，再用 `sha1::Digest` 或 `sha2::Sha512`（取决于 `ResourceHash`）做最终哈希比对，失败则删除 part。
+
+#### URL 候选与重试粒度
+
+`download_resource_with` 外层遍历 `&[String]` 候选 URL 列表（Modrinth 会传入官方 CDN + 自建镜像两源），内层对每个 URL 最多 `DOWNLOAD_ATTEMPTS`（值=3）次，间隔 $600\text{ms} \times \text{attempt}$。错误分为 `ResourceFail::Terminal` 与 `ResourceFail::Retryable` 两类：前者跳出该 URL 的候选循环继续下一个 URL，后者保留 `last_error` 继续同一个 URL 的下一次重试。
+
+```mermaid
+flowchart TD
+    DLW(["download_resource_with 入口"]) --> LIMIT{"expected_size > 2 GiB?"}
+    LIMIT -->|是| ERR1(["Err 文件超过 2 GiB 安全上限"])
+    LIMIT -->|否| EXISTS{"target.is_file()<br/>且 size 命中?"}
+    EXISTS -->|是| HASHMATCH{"resource_hash_matches?<br/>SHA-1 或 SHA-512"}
+    HASHMATCH -->|是| PROGRESS["on_progress(total,total)<br/>直接返回 Ok"]
+    HASHMATCH -->|否| MKDIR["create_dir_all(parent)"]
+    EXISTS -->|否| MKDIR
+    MKDIR --> PART["part = target.with_extension('aurora.part')<br/>resume_from = metadata.len()"]
+    PART --> ITER_URL["遍历 urls"]
+    ITER_URL --> ITER_ATT["for attempt in 1..=DOWNLOAD_ATTEMPTS"]
+    ITER_ATT --> CALL["try_download_resource(...)"]
+    CALL --> RES{"返回值?"}
+    RES -->|Ok| RENAME["fs::rename(part, target)<br/>on_progress(total,total)"]
+    RES -->|Terminal| NEXTURL["last_error = message<br/>break 退出 attempt 循环"]
+    RES -->|Retryable| NEXTATT["last_error = message<br/>继续下一次 attempt"]
+    RENAME --> OK(["返回 Ok"])
+    NEXTURL --> ITER_ATT
+    NEXTATT --> ITER_ATT
+    ITER_ATT --> NEXTURL
+    NEXTURL --> NEXTURL2{"是否还有 URL"}
+    NEXTURL2 -->|是| ITER_URL
+    NEXTURL2 -->|否| FINALERR(["Err label 失败（已尝试全部下载源）：last_error"])
+```
+
+**图表来源**
+
+- [lib.rs:1640-1920](../../src-tauri/src/lib.rs#L1640-L1920)
 
 **本节来源**
 
-- [lib.rs:1563-1682](../../src-tauri/src/lib.rs#L1563-L1682)
-- [lib.rs:1618-1682](../../src-tauri/src/lib.rs#L1618-L1682)
+- [lib.rs:1565-1615](../../src-tauri/src/lib.rs#L1565-L1615)
+- [lib.rs:1640-1920](../../src-tauri/src/lib.rs#L1640-L1920)
 
-### 组件 E：Modrinth / CurseForge 受保护下载与哈希优先级
+### 组件 E：CurseForge 受保护下载
 
-- `is_allowed_modrinth_download_url` 只允许 `https://modrinth.com` 及 `*.modrinth.com`；
-- `modrinth_download_candidates` 会把官方直链改写为自建 `/modrinth-cdn/` 反代地址；
-- `verified_modrinth_bytes` 依次尝试候选，先校验 SHA-512，再降级校验 SHA-1；
-- `is_allowed_curseforge_download_url`、`verified_bytes_streaming`、`verified_curseforge_bytes` 组合实现对 CF 的流式验证与 SHA-1 判定。
+`download_curseforge_resource` 的流程：
+
+1. 从 `file.download_url` 取出直链，解析失败报“下载地址无效”；
+2. 经 `is_allowed_curseforge_download_url` 校验 host 必须是 `https://forgecdn.net` 或其子域；
+3. 若 `file.sha1` 非空则构造 `ResourceHash::Sha1`，否则为 `ResourceHash::None`；
+4. 委托 `download_resource` → `download_resource_with` → `try_download_resource` 完成带 Range 续传的下载与校验。
 
 **本节来源**
 
-- [lib.rs:1745-1788](../../src-tauri/src/lib.rs#L1745-L1788)
-- [lib.rs:1661-1703](../../src-tauri/src/lib.rs#L1661-L1703)
+- [lib.rs:1922-1995](../../src-tauri/src/lib.rs#L1922-L1995)
 
-### 组件 F：整合包文件下载 `download_pack_file`
+### 组件 F：整合包文件下载 download_pack_file
 
 [pkcs.rs](../../src-tauri/src/packs.rs) 的 `download_pack_file` 针对整合包内文件做了特殊处理：
 
 1. 若目标已存在且 `size > 0`，先比较文件大小，相等则直接跳过；
 2. 遍历 `urls` 数组，逐个尝试；
-3. 每个 URL 先解析校验协议，再经 `allowed_pack_host` 白名单检查；
+3. 每个 URL 先解析，再经 `allowed_pack_host` 白名单检查；
 4. 使用 `crate::download_bytes_retry`（`DOWNLOAD_ATTEMPTS = 3`）下载，失败则记 `last_error` 并继续下一地址；
 5. 校验 `size`，再通过 `Sha512`（存在时）或 `Sha1` 校验哈希；
 6. 成功后 `fs::create_dir_all` 确保父目录存在并以 `write_atomic` 原子写入。
@@ -433,7 +493,7 @@ flowchart TD
 - [packs.rs:82-160](../../src-tauri/src/packs.rs#L82-L160)
 - [packs.rs:104-106](../../src-tauri/src/packs.rs#L104-L106)
 
-### 组件 G：hide_console 隐藏控制台输出
+### 组件 G：隐藏控制台输出
 
 `hide_console` 在 [lib.rs](../../src-tauri/src/lib.rs) 中提供，用于把外部命令的 stdout/stderr 重定向，从而不向终端打印子进程日志。它被多个启动相关的位置使用（如 `launch.rs` 中的 JVM 启动、`multiplayer.rs` 等），以保证后台运行时的控制台整洁。
 
@@ -441,18 +501,42 @@ flowchart TD
 
 - [lib.rs:892-900](../../src-tauri/src/lib.rs#L892-L900)
 
+### 旧实现与新实现的差异对比
+
+下表对比旧的通用下载路径 `verified_bytes_streaming` + `download_bytes_retry` 与新的专用资源下载路径 `download_resource_with` + `try_download_resource` 的行为差异：
+
+| 关注点 | 旧实现（`verified_bytes_streaming` / `download_bytes_retry`） | 新实现（`download_resource_with` / `try_download_resource`） |
+| --- | --- | --- |
+| 客户端 | 由调用方传递 `reqwest::Client`，常见为公共客户端 | `resource_client` 专用客户端，连接超时 15 s + 读空闲 30 s，不设整请求总时长 |
+| 安全上限 | 512 MiB | 2 GiB |
+| 已存在文件 | 无快速跳过（除非调用方显式判断） | 大小命中 + `resource_hash_matches`（SHA-1 或 SHA-512）命中则复用，避免多实例重复下载 |
+| 续传能力 | 每次从头重新请求，不记录 `resume_from` | 使用 `.aurora.part` + `Range: bytes=start-`，收到 206 时按 `Content-Range` 首字节校验是否等于期望偏移 |
+| 服务端不支持 Range | 未声明降级策略，等同于重新下载 | 返回 200 且不满足 `Content-Range` 起始偏移时，关闭 `append`，改回全量写入 |
+| 哈希算法 | 仅 `sha1::Digest` | 同时维护 `sha1::Sha1` 与 `sha2::Sha512`，按 `ResourceHash` 选择校验 |
+| 续传前的哈希补齐 | 不适用 | 续传路径先将已有 part 的字节 `update` 进两个哈希构造器 |
+| 分片写入粒度 | `stream_response_body` 每 262 KiB 上报一次 | `try_download_resource` 同样按 262 KiB 发射 `resource-progress` |
+| 候选 URL 重试范围 | 调用方组织候选，`download_bytes_retry` 对同一 URL 重试 | 外层遍历 `&[String]` 候选列表，每个 URL 内层最多 `DOWNLOAD_ATTEMPTS = 3` |
+| 错误分类 | 仅 `DownloadFail` / 字符串错误 | `ResourceFail::Terminal`（直接跳出 URL 循环）与 `ResourceFail::Retryable`（换下一个 URL） |
+| 文件名与进度 | 由调用方控制 | 通过 `emit_resource_progress` 携带 `filename` |
+
+**本节来源**
+
+- [lib.rs:1565-1615](../../src-tauri/src/lib.rs#L1565-L1615)
+- [lib.rs:1640-1920](../../src-tauri/src/lib.rs#L1640-L1920)
+
 ### 组件 H：断点续传的现状说明
 
-需要明确：**当前 `try_download_stream` 每次均从头重新发起请求**，并使用 `File::create(&part_path)` 每次从零开始写入临时文件，并未实现基于 `seek` 的已传部分复用。也就是说：
+当前 `try_download_stream`（启动管线）仍然每次均从头重新发起请求，并用 `File::create(&part_path)` 每次从零开始写入临时文件，尚未利用 `seek` 做真正的断点续传。也就是说：
 
 - `File::create` 会每次清空 `.aurora.part`，不保留上次进度；
 - 没有使用 `std::io::Seek` / `seek(SeekFrom::Start(...))` 做断点续传；
 - 真正的断线恢复依靠「重试 + 下一个候选 URL」完成，而非文件位置续写；
-- 若需要在未来支持断点续传，应在 `try_download_stream` 中改为 `OpenOptions::new().write(true).create(false).open()` 获取句柄并 `seek`，或在下载失败后记录偏移量，下次 `Content-Range` 续传。
+- 需要说明的是，专用的 `try_download_resource`（资源管线）已经实现了基于 `.aurora.part` 的 `Range` 续传，缺失的是“服务端不声明 Range 时的降级策略”这一场景——当服务器忽略 Range 返回 200 或 `Content-Range` 首字节与期望偏移不一致时，代码会回退到全量写入，而不是再次发送 Range 请求。若未来需要在启动管线也引入断点续传，应在 `try_download_stream` 中改为 `OpenOptions::new().write(true).create(false).open()` 获取句柄并 `seek`，或在下载失败后记录偏移量配合 `Content-Range` 续传。
 
 **本节来源**
 
 - [launch.rs:657-730](../../src-tauri/src/launch.rs#L657-L730)
+- [lib.rs:1800-1920](../../src-tauri/src/lib.rs#L1800-L1920)
 
 ## 依赖关系分析
 
@@ -494,11 +578,20 @@ classDiagram
         +Option~String~ overrides
     }
 
+    class ResourceHash {
+        <<enum>>
+        +None
+        +Sha1(String)
+        +Sha512(String)
+    }
+
     VersionJson --> DownloadItem : "produce"
     AssetObjects --> DownloadItem : "produce"
     MrpackFile --> DownloadItem : "consume via download_pack_file"
     CfManifest --> DownloadItem : "consumed by import_curseforge"
     DownloadItem --> Sha1 : "incremental digest"
+    ResourceHash --> Sha1 : "select algorithm"
+    ResourceHash --> Sha512 : "select algorithm"
 ```
 
 **图表来源**
@@ -506,6 +599,7 @@ classDiagram
 - [launch.rs:200-206](../../src-tauri/src/launch.rs#L200-L206)
 - [launch.rs:187-206](../../src-tauri/src/launch.rs#L187-L206)
 - [packs.rs:38-62](../../src-tauri/src/packs.rs#L38-L62)
+- [lib.rs:1600-1615](../../src-tauri/src/lib.rs#L1600-L1615)
 
 ### 模块间依赖要点
 
@@ -518,9 +612,9 @@ classDiagram
 
 **本节来源**
 
-- [launch.rs:1-650](../../src-tauri/src/launch.rs#L1-L650)
+- [launch.rs:1-900](../../src-tauri/src/launch.rs#L1-L900)
 - [packs.rs:1-6](../../src-tauri/src/packs.rs#L1-L6)
-- [lib.rs:1555-1750](../../src-tauri/src/lib.rs#L1555-L1750)
+- [lib.rs:1530-2000](../../src-tauri/src/lib.rs#L1530-L2000)
 
 ## 性能考量
 
@@ -531,8 +625,11 @@ classDiagram
 5. **进度上报节流**：每 25 个任务报告一次进度，避免高频 UI 刷新开销。
 6. **临时文件写入**：边写边算 SHA-1 避免了两次全量扫描；`write_atomic` 的 `rename` 原子性减少了竞争窗口。
 7. **重试退避**：`600ms × attempt` 线性退避可缓解瞬时抖动造成的连锁重试风暴。
-
-[本节无需源码引用，为通用指导]
+8. **资源管线额外优化**：
+   - `resource_client` 用 15 s 连接超时 + 30 s 读空闲超时替代固定整请求超时，降低慢速国际链路断流概率；
+   - 目标文件大小命中 + 哈希命中时直接跳过，避免多实例重复下载；
+   - Range 续传避免对同一文件的全量重传；
+   - 安全上限提升至 2 GiB，支持更大的模组文件而不至于提前拒绝。
 
 ## 故障排查指南
 
@@ -546,7 +643,8 @@ classDiagram
 
 - `friendly_download_error` 会识别 decode 错误，返回友好消息；
 - `download_bytes_retry` 会按 `DOWNLOAD_ATTEMPTS = 3` 重试；
-- `try_download_stream` 会将 `network/decode` 错误归类为 `Retryable`，从而触发线性退避后的再次请求。
+- `try_download_stream` 会将 `network/decode` 错误归类为 `Retryable`，从而触发线性退避后的再次请求；
+- 资源管线下 `try_download_resource` 会把 `Range` 续传位置失效（`RANGE_NOT_SATISFIABLE` 或不匹配的 `Content-Range`）视为 `Retryable`，从而删除 part 从头下载。
 
 **定位方法**：
 
@@ -556,7 +654,8 @@ classDiagram
 
 **本节来源**
 
-- [lib.rs:1570-1600](../../src-tauri/src/lib.rs#L1570-L1600)
+- [lib.rs:1568-1600](../../src-tauri/src/lib.rs#L1568-L1600)
+- [lib.rs:1725-1780](../../src-tauri/src/lib.rs#L1725-L1780)
 - [launch.rs:799-882](../../src-tauri/src/launch.rs#L799-L882)
 
 ### 校验不符（SHA-1 / SHA-512）
@@ -569,19 +668,20 @@ classDiagram
 
 - 在 `try_download_stream` 中：发现不符则 `fs::remove_file(&part_path)` 删除残片，返回 `Retryable`，外层会继续换候选 URL；
 - 在 `download_pack_file` 中：先判 SHA-512（存在时），再判 SHA-1，不符则 `last_error` 并继续下一个地址；
-- 在 `verified_modrinth_bytes` 中：同理优先 SHA-512，再 SHA-1，失败则 `continue` 切换到下一个候选。
+- 在资源管线 `try_download_resource` 中：`hash_ok` 判定失败会删除 part 并返回 `ResourceFail::Retryable("文件哈希校验失败")`；
+- 在 `download_resource_with` 的已存在剪短路径中，`resource_hash_matches` 通过 `hex_digest_file(path, sha512)` 区分 SHA-1 / SHA-512，任意一种匹配即认为可用。
 
 **定位方法**：
 
 1. 确定失败的条目类别（client.jar / library / asset / logging / pack file）；
 2. 如果是整合包文件，检查 URL 是否在 `allowed_pack_host` 白名单之外，这会导致“来源不在白名单”而非校验失败；
-3. 如果是 Modrinth，可切换到自建 `/modrinth-cdn/` 反代（由 `modrinth_download_candidates` 自动完成）。
+3. 对于资源模组，确认 `ResourceHash` 是按 `sha1` 还是 `sha512` 解析的。
 
 **本节来源**
 
 - [launch.rs:710-728](../../src-tauri/src/launch.rs#L710-L728)
+- [lib.rs:1740-1900](../../src-tauri/src/lib.rs#L1740-L1900)
 - [packs.rs:130-156](../../src-tauri/src/packs.rs#L130-L156)
-- [lib.rs:1788-1805](../../src-tauri/src/lib.rs#L1788-L1805)
 
 ### URL 不可用
 
@@ -594,7 +694,8 @@ classDiagram
 - `candidates` 会自动把 BMCLAPI 或官方镜像纳入候选，依次尝试；
 - `try_download_stream` 遇到 `4xx` 作为 **Terminal** 直接返回，不再重试，但外层仍会继续尝试下一个候选；
 - `download_pack_file` 会依次尝试所有地址，直到全部失败才汇总 `last_error` 返回错误；
-- `download_bytes_retry` 在穷尽 attempts 后汇总最后一次错误。
+- `download_bytes_retry` 在穷尽 attempts 后汇总最后一次错误；
+- 资源管线 `download_resource_with` 会在穷尽所有 URL 与所有 `DOWNLOAD_ATTEMPTS` 后返回“已尝试全部下载源”的汇总错误。
 
 **定位方法**：
 
@@ -607,6 +708,7 @@ classDiagram
 
 - [launch.rs:680-700](../../src-tauri/src/launch.rs#L680-L700)
 - [launch.rs:760-798](../../src-tauri/src/launch.rs#L760-L798)
+- [lib.rs:1725-1900](../../src-tauri/src/lib.rs#L1725-L1900)
 - [packs.rs:100-160](../../src-tauri/src/packs.rs#L100-L160)
 
 ### 下载目录布局示意
@@ -658,9 +760,7 @@ flowchart TD
 
 **图表来源**
 
-- [launch.rs:1237-1448](../../src-tauri/src/launch.rs#L1237-L1448)
-- [launch.rs:799-882](../../src-tauri/src/launch.rs#L799-L882)
-- [launch.rs:657-730](../../src-tauri/src/launch.rs#L657-L730)
+- [launch.rs:657-882](../../src-tauri/src/launch.rs#L657-L882)
 
 ## 结论
 
@@ -669,13 +769,11 @@ Aurora Launcher 的下载子系统围绕 `DownloadItem` 这一个最小单元构
 - **结构化**：五大条目通过 `prepare` 顺序收集，形成统一的 `Vec<DownloadItem>`；
 - **高并发**：`futures::stream::iter` + `buffer_unordered(concurrency=16)` 让网络 I/O 充分重叠；
 - **强校验**：`try_download_stream` 边写边算 `sha1::Digest`，失败即删残片重试；
-- **可回退**：`candidates` 与 `modrinth_download_candidates` 提供镜像/自建反代多地址回退，并在校验链上支持 SHA-512 优先、SHA-1 兜底；
-- **安全底线**：`download_pack_file` 使用白名单严格限定合法 host，`write_atomic` 保证无半成品落盘；
-- **体验细节**：`DOWNLOAD_ATTEMPTS` 控制重试上限，`hide_console` 屏蔽子进程控制台输出，友好错误文案帮助快速定位。
+- **可回退**：`candidates` 与资源管线的候选 URL 列表提供镜像/自建反代多地址回退，并在校验链上支持 SHA-512 优先、SHA-1 兜底；
+- **安全底线**：`download_pack_file` 使用白名单严格限定合法 host，`write_atomic` 保证无半成品落盘，新资源管线将安全上限提升到 2 GiB；
+- **体验细节**：`DOWNLOAD_ATTEMPTS` 控制重试上限，`friendly_download_error` 产出可读错误信息，`hide_console` 屏蔽子进程控制台输出。
 
-同时需要注意，当前实现尚未利用 `File::create` 配合 `seek` 做真正的断点续传，而是以「重试 + 候选切换」方式恢复。若未来需要提升大文件在网络中断下的恢复效率，可在 `try_download_stream` 中引入断点偏移与 `seek` 续写能力。
-
-[本节为总结性内容，无需源码引用]
+需要特别指出的是：下载实现已从通用的 `verified_bytes_streaming` + `download_bytes_retry` 演进为专用的 `resource_client` / `download_resource_with` / `try_download_resource` 管线，带来了更合理的连接/读空闲超时、已存在文件的大小+哈希快速跳过、以及基于 `.aurora.part` 与 `Range` 的断点续传。而传统的 `try_download_stream`（启动管线）目前仍未启用 Range 续传，续传能力主要由“重试 + 候选 URL 切换”承担；若未来需要同步该能力，可按 `try_download_resource` 的模式在 `try_download_stream` 中引入断点偏移与 `seek` 续写。
 
 ## 附录
 
@@ -685,9 +783,14 @@ Aurora Launcher 的下载子系统围绕 `DownloadItem` 这一个最小单元构
 | --- | --- | --- |
 | `DOWNLOAD_ATTEMPTS` | [lib.rs:1563](../../src-tauri/src/lib.rs#L1563) | `3` |
 | `DownloadFail::Terminal` / `Retryable` | [launch.rs:640-645](../../src-tauri/src/launch.rs#L640-L645) | 区分确定性失败与可重试错误 |
+| `ResourceHash::None` / `Sha1` / `Sha512` | [lib.rs:1600-1615](../../src-tauri/src/lib.rs#L1600-L1615) | 资源管线哈希模式 |
+| `ResourceFail::Terminal` / `Retryable` | [lib.rs:1617-1629](../../src-tauri/src/lib.rs#L1617-L1629) | 资源管线失败分类 |
 | `concurrency = 16`（Native） | [launch.rs:815-830](../../src-tauri/src/launch.rs#L815-L830) | 原生管线默认并发度 |
 | `MODRINTH_MIRROR_URL_CDN` | [lib.rs:1766](../../src-tauri/src/lib.rs#L1766) | 自建反代 base |
-| `write_atomic(tmp -> rename)` | [lib.rs:1704-1711](../../src-tauri/src/lib.rs#L1704-L1711) | 原子落盘约定 |
+| `resource_client` | [lib.rs:1565-1585](../../src-tauri/src/lib.rs#L1565-L1585) | 连接超时 15 s + 读空闲 30 s |
+| `download_resource_with` | [lib.rs:1640-1724](../../src-tauri/src/lib.rs#L1640-L1724) | 上限 2 GiB + 已存在复用 + 候选轮询 |
+| `try_download_resource` | [lib.rs:1726-1920](../../src-tauri/src/lib.rs#L1726-L1920) | Range 续传 + 双哈希 + 262 KiB 进度上报 |
+| `write_atomic(tmp -> rename)` | [lib.rs:1996-2000](../../src-tauri/src/lib.rs#L1996-L2000) | 原子落盘约定 |
 | `allowed_pack_host` | [packs.rs:104-113](../../src-tauri/src/packs.rs#L104-L113) | 白名单 host 检查 |
 
 ### 依赖声明摘要

@@ -1,6 +1,7 @@
-//! 游戏缓存清理：删除实例与共享目录下可重新下载的 `assets`、`libraries`。
-//! 存档、配置、模组等用户数据不在清理范围内；只读共享目录里的版本 JSON
-//! 与实例 game 目录其余内容同样保留。
+//! 游戏缓存清理：删除共享目录下的 `assets` 与实例下可重新下载的缓存文件。
+//! 加载器实例的 `game/libraries` 必须保留——Forge / OptiFine 等安装器生成的
+//! patched jar 无法重新下载，删掉会导致启动失败；原版实例的 libraries 可以放心清理。
+//! 存档、配置、模组等用户数据不在清理范围内。
 
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -69,20 +70,26 @@ pub(crate) fn clear_dirs(targets: &[PathBuf]) -> ClearCacheReport {
     report
 }
 
-fn cache_targets(shared_game_dir: &str, instance_dirs: &[PathBuf]) -> Vec<PathBuf> {
+fn is_vanilla_loader(loader: &str) -> bool {
+    let loader = loader.trim().to_ascii_lowercase();
+    loader.is_empty() || loader == "vanilla"
+}
+
+fn cache_targets(shared_game_dir: &str, instances: &[(PathBuf, String)]) -> Vec<PathBuf> {
     let mut targets = Vec::new();
     let shared = shared_game_dir.trim();
     if !shared.is_empty() {
         let root = PathBuf::from(shared);
         if root.exists() {
             targets.push(root.join("assets"));
-            targets.push(root.join("libraries"));
         }
     }
-    for dir in instance_dirs {
+    for (dir, loader) in instances {
         let game = dir.join("game");
         targets.push(game.join("assets"));
-        targets.push(game.join("libraries"));
+        if is_vanilla_loader(loader) {
+            targets.push(game.join("libraries"));
+        }
     }
     targets
 }
@@ -91,9 +98,9 @@ fn cache_targets(shared_game_dir: &str, instance_dirs: &[PathBuf]) -> Vec<PathBu
 pub(crate) fn clear_game_cache(app: tauri::AppHandle) -> Result<ClearCacheReport, String> {
     let settings = read_settings(&app);
     let instances = read_instances(&app)?;
-    let instance_dirs: Vec<PathBuf> = instances
+    let instance_dirs: Vec<(PathBuf, String)> = instances
         .iter()
-        .map(|instance| PathBuf::from(&instance.directory))
+        .map(|instance| (PathBuf::from(&instance.directory), instance.loader.clone()))
         .collect();
     Ok(clear_dirs(&cache_targets(
         &settings.shared_game_dir,
@@ -106,19 +113,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn targets_include_shared_and_instances() {
-        let root = std::env::temp_dir().join("aurora-cache-targets");
+    fn targets_skip_shared_libraries_and_loader_libraries() {
+        let root = std::env::temp_dir().join(format!(
+            "aurora-cache-targets-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&root).unwrap();
         let targets = cache_targets(
             root.to_string_lossy().as_ref(),
-            &[PathBuf::from(r"D:\inst\a"), PathBuf::from(r"D:\inst\b")],
+            &[
+                (PathBuf::from(r"D:\inst\a"), "vanilla".to_string()),
+                (PathBuf::from(r"D:\inst\b"), "forge".to_string()),
+                (PathBuf::from(r"D:\inst\c"), "".to_string()),
+            ],
         );
         let texts: Vec<String> = targets.iter().map(|p| p.display().to_string()).collect();
         assert!(texts.contains(&root.join("assets").display().to_string()));
-        assert!(texts.contains(&root.join("libraries").display().to_string()));
+        assert!(!texts.contains(&root.join("libraries").display().to_string()));
+        assert!(texts
+            .iter()
+            .any(|t| t.ends_with(r"a\game\assets") || t.ends_with("a/game/assets")));
+        assert!(texts
+            .iter()
+            .any(|t| t.ends_with(r"a\game\libraries") || t.ends_with("a/game/libraries")));
+        assert!(texts
+            .iter()
+            .any(|t| t.ends_with(r"c\game\libraries") || t.ends_with("c/game/libraries")));
+        assert!(!texts
+            .iter()
+            .any(|t| t.ends_with(r"b\game\libraries") || t.ends_with("b/game/libraries")));
         assert_eq!(
-            texts.iter().filter(|t| t.ends_with(r"game\assets") || t.ends_with("game/assets")).count(),
-            2
+            texts
+                .iter()
+                .filter(|t| t.ends_with(r"game\assets") || t.ends_with("game/assets"))
+                .count(),
+            3
         );
         std::fs::remove_dir_all(&root).unwrap();
     }

@@ -1,3 +1,8 @@
+# Aurora Launcher v0.7.3.9
+
+- **修复：清除游戏缓存导致 Forge 实例启动失败**——上一版「清除游戏缓存」会删掉实例的 `game/libraries` 与共享目录的 `libraries`，把 Forge 安装器生成的 patched jar（`client-*-srg.jar`、`forge-*-client.jar` 等）一并删除，这些文件无法通过版本 JSON 重新下载，启动时 Mojang 定位器报 `Invalid paths argument, contained no existing paths`。现在共享目录只清理 `assets`，加载器实例的 `libraries` 完整保留；纯原版实例的 `libraries` 仍会清理。
+- **新增：启动前自检**——启动 Forge 实例时先检查安装文件目录，缺失时直接提示「Forge 安装文件缺失，请在 实例管理 → 设置 → 加载器版本 中重新安装 Forge」，不再抛 Java 异常；之前已被清坏的实例在实例管理里点一次「重新安装」即可恢复。
+
 # Aurora Launcher v0.7.3.8
 
 - **新增：实例管理随时更新 / 降级模组加载器**——实例管理 → 设置里的「加载器版本」改为版本下拉列表（Fabric、Legacy Fabric、NeoForge、OptiFine 来自各自官方元数据，Forge 取 Maven 全部适配版本），当前版本与最新版本直接标注；按钮随所选版本自动显示「更新到 x / 降级到 x / 重新安装」。安装完成即切换启动版本，旧版本文件保留可随时切回；版本列表拉取失败时回退为手动输入。LiteLoader / Cleanroom 固定安装官方最新构建；实例运行中会拦截操作，避免安装器写坏版本文件。

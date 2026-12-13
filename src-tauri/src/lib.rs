@@ -3683,6 +3683,39 @@ fn get_instance_log(state: tauri::State<'_, LaunchState>, instance_id: String) -
         .unwrap_or_default()
 }
 
+/// Forge 安装器生成的 patched jar 不在版本 JSON 里，删掉后无法通过重新下载恢复；
+/// 启动前检查安装目录是否存在，缺失时给出可操作的提示而不是让它抛 Java 异常。
+fn ensure_forge_install_files(instance: &Instance, libraries_root: &Path) -> Result<(), String> {
+    if instance.loader.trim().to_ascii_lowercase() != "forge" {
+        return Ok(());
+    }
+    let forge_version = instance
+        .loader_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|version| !version.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            let id = instance.launch_version_id.as_deref()?;
+            let suffix = format!("{}-forge-", instance.minecraft_version);
+            id.strip_prefix(suffix.as_str()).map(str::to_string)
+        });
+    let Some(forge_version) = forge_version else {
+        return Ok(());
+    };
+    let coordinate = format!("{}-{}", instance.minecraft_version, forge_version);
+    if libraries_root
+        .join("net/minecraftforge/forge")
+        .join(&coordinate)
+        .is_dir()
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "Forge 安装文件缺失（{coordinate}，安装器生成的 patched jar 无法重新下载，可能被缓存清理删除）。请在 实例管理 → 设置 → 加载器版本 中重新安装 Forge 后再启动。"
+    ))
+}
+
 #[tauri::command]
 async fn launch_instance(
     app: tauri::AppHandle,
@@ -3731,6 +3764,7 @@ async fn launch_instance(
         .launch_version_id
         .clone()
         .unwrap_or_else(|| instance.minecraft_version.clone());
+    ensure_forge_install_files(&instance, &libraries_root)?;
     let context = launch::LaunchContext {
         instance_dir: instance_dir.clone(),
         game_dir,
@@ -4482,6 +4516,49 @@ mod tests {
         ));
         assert!(!allowed("https://modrinth.com.evil.example/mod.jar"));
         assert!(!allowed("http://cdn.modrinth.com/mod.jar"));
+    }
+}
+
+#[cfg(test)]
+mod forge_install_check_tests {
+    use super::*;
+
+    fn instance(loader: &str, forge_version: &str) -> Instance {
+        Instance {
+            id: "test".into(),
+            name: "test".into(),
+            minecraft_version: "1.20.1".into(),
+            loader: loader.into(),
+            loader_version: Some(forge_version.into()),
+            directory: String::new(),
+            state: "ready".into(),
+            java_path: None,
+            memory_mb: 2048,
+            created_at: 0,
+            launch_version_id: Some(format!("1.20.1-forge-{forge_version}")),
+        }
+    }
+
+    #[test]
+    fn forge_install_dir_required() {
+        let root = std::env::temp_dir().join(format!(
+            "aurora-forge-check-{}",
+            std::process::id()
+        ));
+        let libraries = root.join("libraries");
+        let instance = instance("forge", "47.4.28");
+        assert!(ensure_forge_install_files(&instance, &libraries).is_err());
+        std::fs::create_dir_all(
+            libraries.join("net/minecraftforge/forge/1.20.1-47.4.28"),
+        )
+        .unwrap();
+        assert!(ensure_forge_install_files(&instance, &libraries).is_ok());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn vanilla_instance_skips_check() {
+        assert!(ensure_forge_install_files(&instance("vanilla", ""), Path::new("Z:/none")).is_ok());
     }
 }
 

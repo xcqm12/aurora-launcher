@@ -3713,7 +3713,7 @@ function SettingsPage({
   const clearCache = async () => {
     if (
       !window.confirm(
-        "清除游戏缓存：删除共享目录与所有实例下的 assets、libraries（可重新下载）。存档、模组、配置、日志不受影响。继续？",
+        "清除游戏缓存：删除共享目录与所有实例下的 assets，以及原版实例的 libraries。加载器实例的 libraries 会保留（Forge/OptiFine 等安装器生成的文件无法重新下载）。存档、模组、配置、日志不受影响。继续？",
       )
     ) {
       return;
@@ -4596,7 +4596,7 @@ function SettingsPage({
           </div>
           <div>
             <h3>清除游戏缓存</h3>
-            <p>删除共享目录与所有实例下的 assets、libraries，下次启动会按需重新下载。</p>
+            <p>删除共享目录与所有实例下的 assets、原版实例的 libraries；加载器实例的 libraries 保留（安装器生成的文件不可重新下载）。下次启动会按需重新下载。</p>
           </div>
         </div>
         <div className="settings-actions">

@@ -24,7 +24,7 @@ Windows 优先的 Minecraft 启动器：Rust + Tauri 2 + React 19。真正的游
 - **实例与启动**：多实例管理（独立 libraries/assets/natives/mods 等），自动解析合并继承版本 JSON；Rust 原生下载管线（批次合一并行、并发 16、流式 SHA-1 校验、断流重试）。
 - **加载器自动安装与升降级**：Forge / NeoForge / Fabric / OptiFine / LiteLoader / Cleanroom 一键安装（官方安装器限时代跑 + 失败库镜像预下载重试），进度全程可见；实例管理里可随时切换版本——官方版本下拉、当前/最新标注、自动识别「更新 / 降级 / 重装」，装完自动切换启动版本且旧版本文件保留，实例运行中会拦截安装。
 - **登录**：微软设备码登录（内置自有已过 Mojang 审核的 Client ID，开箱可用）、LittleSkin（Yggdrasil 密码 + OAuth 设备码流）、离线模式；令牌 DPAPI 加密本机保存，密码不落盘。
-- **资源发现**：Modrinth / CurseForge 搜索与校验安装；中文关键词自动路由 MCIM 翻译索引，结果带「中文名（英文名）」，CurseForge 中文搜索免 API Key。
+- **资源发现**：Modrinth / CurseForge 搜索与校验安装；中文关键词自动路由 MCIM 翻译索引，结果带「中文名（英文名）」，CurseForge 中文搜索免 API Key。模组/光影下载流式写盘、断流 Range 续传，Modrinth 双源（官方 CDN / 自建镜像）自动测速择优，已存在的同文件直接跳过。
 - **镜像加速**：下载源 official / BMCLAPI / auto（自动探测更快者）/ 自定义镜像（BMCLAPI 兼容布局）。
 - **音乐舱**：本地音乐导入（mp3 / flac / ogg / wav / m4a）、频谱可视化、自动歌词（内嵌标签 → LRCLIB → 网易云兜底）、网易云 / QQ 音乐歌单导入与在线试听。
 - **联机（实验）**：EasyTier 虚拟局域网，房间码即开即玩，日志面板与虚拟 IP 展示。

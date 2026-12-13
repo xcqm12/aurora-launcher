@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fs,
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex, OnceLock},
@@ -1678,37 +1679,294 @@ where
     Err(format!("{label}失败（已尝试 {attempts} 次）：{last}"))
 }
 
-/// Stream a resource download, emitting `resource-progress` every 256 KiB and
-/// on completion, then verify size and hashes.
-async fn verified_bytes_streaming(
-    app: &tauri::AppHandle,
-    client: &reqwest::Client,
-    parsed: reqwest::Url,
-    expected_size: u64,
-    label: &str,
-) -> Result<Vec<u8>, String> {
-    if expected_size > 512 * 1024 * 1024 {
-        return Err("文件超过 512 MiB 安全上限".into());
+/// 资源下载（模组/光影/资源包等）专用客户端：公共客户端 45 秒整体超时
+/// 会在慢速国际链路中途掐断大文件；这里不设总时长，用连接超时 +
+/// 30 秒读空闲判定卡死，配合 `.aurora.part` 断点续传。
+fn resource_client(app: &tauri::AppHandle) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .user_agent(&launcher_user_agent())
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(30));
+    let proxy = normalized_proxy(&read_settings(app).proxy)?;
+    if !proxy.is_empty() {
+        builder =
+            builder.proxy(reqwest::Proxy::all(&proxy).map_err(|e| format!("代理配置失败：{e}"))?);
     }
-    emit_resource_progress(app, label, 0, expected_size);
-    let bytes = download_bytes_retry(
-        || client.get(parsed.clone()),
-        label,
-        DOWNLOAD_ATTEMPTS,
-        |downloaded, total| emit_resource_progress(app, label, downloaded, total),
-    )
-    .await?;
-    if expected_size > 0 && bytes.len() as u64 != expected_size {
-        return Err("文件大小校验失败".into());
-    }
-    Ok(bytes)
+    builder.build().map_err(|e| e.to_string())
 }
 
-async fn verified_curseforge_bytes(
+#[derive(Clone)]
+enum ResourceHash {
+    None,
+    Sha1(String),
+    Sha512(String),
+}
+
+enum ResourceFail {
+    Terminal(String),
+    Retryable(String),
+}
+
+impl From<std::io::Error> for ResourceFail {
+    fn from(error: std::io::Error) -> Self {
+        ResourceFail::Retryable(format!("写入失败：{error}"))
+    }
+}
+
+fn hex_digest_file(path: &Path, sha512: bool) -> Option<String> {
+    use sha1::Digest;
+    let mut file = fs::File::open(path).ok()?;
+    let mut buffer = [0u8; 65536];
+    if sha512 {
+        let mut hasher = sha2::Sha512::new();
+        loop {
+            let read = file.read(&mut buffer).ok()?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+        Some(hex::encode(hasher.finalize()))
+    } else {
+        let mut hasher = sha1::Sha1::new();
+        loop {
+            let read = file.read(&mut buffer).ok()?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+        Some(hex::encode(hasher.finalize()))
+    }
+}
+
+fn resource_hash_matches(path: &Path, hash: &ResourceHash) -> bool {
+    match hash {
+        ResourceHash::None => true,
+        ResourceHash::Sha1(expected) => {
+            hex_digest_file(path, false).is_some_and(|actual| actual == expected.to_lowercase())
+        }
+        ResourceHash::Sha512(expected) => {
+            hex_digest_file(path, true).is_some_and(|actual| actual == expected.to_lowercase())
+        }
+    }
+}
+
+/// 解析 `Content-Range: bytes 100-199/200` 的起始偏移。
+fn parse_content_range_start(value: &str) -> Option<u64> {
+    let rest = value.trim().strip_prefix("bytes")?.trim();
+    let (range, _) = rest.split_once('/')?;
+    let (start, _) = range.split_once('-')?;
+    start.trim().parse().ok()
+}
+
+/// 流式下载单个资源到 `<target>.aurora.part`，边写边算 SHA-1/SHA-512，
+/// 传输中断后按 `Range` 续传（续传前把已落盘前缀补进哈希），完成后校验
+/// 大小与哈希并原子改名。候选 URL 顺序尝试，每个 URL 最多 `DOWNLOAD_ATTEMPTS` 次。
+async fn download_resource(
+    app: &tauri::AppHandle,
+    client: &reqwest::Client,
+    urls: &[String],
+    target: &Path,
+    expected_size: u64,
+    hash: &ResourceHash,
+    label: &str,
+) -> Result<(), String> {
+    let mut sink = |downloaded: u64, total: u64| {
+        emit_resource_progress(app, label, downloaded, total);
+    };
+    download_resource_with(client, urls, target, expected_size, hash, label, &mut sink).await
+}
+
+async fn download_resource_with<P>(
+    client: &reqwest::Client,
+    urls: &[String],
+    target: &Path,
+    expected_size: u64,
+    hash: &ResourceHash,
+    label: &str,
+    on_progress: &mut P,
+) -> Result<(), String>
+where
+    P: FnMut(u64, u64) + Send,
+{
+    if expected_size > 2 * 1024 * 1024 * 1024 {
+        return Err("文件超过 2 GiB 安全上限".into());
+    }
+    // 目标已存在且大小/哈希一致：直接复用，避免多实例重复下载。
+    if target.is_file() {
+        let size_ok = expected_size > 0
+            && fs::metadata(target)
+                .map(|meta| meta.len() == expected_size)
+                .unwrap_or(false);
+        if size_ok && resource_hash_matches(target, hash) {
+            on_progress(expected_size, expected_size);
+            return Ok(());
+        }
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let part = target.with_extension("aurora.part");
+    let resume_from = fs::metadata(&part).map(|meta| meta.len()).unwrap_or(0);
+    on_progress(resume_from, expected_size);
+    let mut last_error = String::new();
+    for url in urls {
+        for attempt in 1..=DOWNLOAD_ATTEMPTS {
+            if attempt > 1 {
+                tokio::time::sleep(Duration::from_millis(600 * attempt as u64)).await;
+            }
+            match try_download_resource(
+                client,
+                url,
+                &part,
+                expected_size,
+                hash,
+                label,
+                on_progress,
+            )
+            .await
+            {
+                Ok(()) => {
+                    fs::rename(&part, target).map_err(|e| e.to_string())?;
+                    on_progress(expected_size, expected_size);
+                    return Ok(());
+                }
+                Err(ResourceFail::Terminal(message)) => {
+                    last_error = message;
+                    break;
+                }
+                Err(ResourceFail::Retryable(message)) => last_error = message,
+            }
+        }
+    }
+    Err(format!("{label}失败（已尝试全部下载源）：{last_error}"))
+}
+
+async fn try_download_resource<P>(
+    client: &reqwest::Client,
+    url: &str,
+    part: &Path,
+    expected_size: u64,
+    hash: &ResourceHash,
+    label: &str,
+    on_progress: &mut P,
+) -> Result<(), ResourceFail>
+where
+    P: FnMut(u64, u64) + Send,
+{
+    let mut resume_from = fs::metadata(part).map(|meta| meta.len()).unwrap_or(0);
+    if expected_size > 0 && resume_from > expected_size {
+        let _ = fs::remove_file(part);
+        resume_from = 0;
+    }
+    let mut request = client.get(url);
+    if resume_from > 0 {
+        request = request.header(reqwest::header::RANGE, format!("bytes={resume_from}-"));
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|error| ResourceFail::Retryable(friendly_download_error(&error, label)))?;
+    let status = response.status();
+    if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && resume_from > 0 {
+        let _ = fs::remove_file(part);
+        return Err(ResourceFail::Retryable("断点续传位置失效，重新下载".into()));
+    }
+    if !status.is_success() {
+        let message = format!("HTTP {}", status.as_u16());
+        return Err(if status.is_client_error() {
+            ResourceFail::Terminal(format!("{label}：{message}"))
+        } else {
+            ResourceFail::Retryable(format!("{label}：{message}"))
+        });
+    }
+    // 服务器可能忽略 Range 返回 200，或返回与请求不一致的 206 区间。
+    let mut append = resume_from > 0;
+    if append {
+        if status == reqwest::StatusCode::PARTIAL_CONTENT {
+            let start = response
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(parse_content_range_start);
+            if start != Some(resume_from) {
+                append = false;
+            }
+        } else {
+            append = false;
+        }
+    }
+    use sha1::Digest;
+    let (mut file, mut sha1, mut sha512) = if append {
+        let mut existing = fs::File::open(part)?;
+        let mut sha1 = sha1::Sha1::new();
+        let mut sha512 = sha2::Sha512::new();
+        let mut buffer = [0u8; 65536];
+        loop {
+            let read = existing.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            sha1.update(&buffer[..read]);
+            sha512.update(&buffer[..read]);
+        }
+        let file = fs::OpenOptions::new().append(true).open(part)?;
+        (file, sha1, sha512)
+    } else {
+        let _ = fs::remove_file(part);
+        (
+            fs::File::create(part)?,
+            sha1::Sha1::new(),
+            sha2::Sha512::new(),
+        )
+    };
+    let mut written = resume_from;
+    let mut last_emit = written;
+    let mut response = response;
+    loop {
+        let chunk = response
+            .chunk()
+            .await
+            .map_err(|error| ResourceFail::Retryable(friendly_download_error(&error, label)))?;
+        let Some(chunk) = chunk else { break };
+        sha1.update(&chunk);
+        sha512.update(&chunk);
+        written += chunk.len() as u64;
+        if expected_size > 0 && written > expected_size {
+            let _ = fs::remove_file(part);
+            return Err(ResourceFail::Retryable("文件大小超出预期".into()));
+        }
+        file.write_all(&chunk)?;
+        if written - last_emit >= 262_144 {
+            last_emit = written;
+            on_progress(written, expected_size);
+        }
+    }
+    drop(file);
+    if expected_size > 0 && written != expected_size {
+        return Err(ResourceFail::Retryable(format!(
+            "文件大小校验失败（{written}/{expected_size} 字节）"
+        )));
+    }
+    let hash_ok = match hash {
+        ResourceHash::None => true,
+        ResourceHash::Sha1(expected) => hex::encode(sha1.finalize()) == expected.to_lowercase(),
+        ResourceHash::Sha512(expected) => hex::encode(sha512.finalize()) == expected.to_lowercase(),
+    };
+    if !hash_ok {
+        let _ = fs::remove_file(part);
+        return Err(ResourceFail::Retryable("文件哈希校验失败".into()));
+    }
+    Ok(())
+}
+
+async fn download_curseforge_resource(
     app: &tauri::AppHandle,
     file: &CurseForgeFile,
     client: &reqwest::Client,
-) -> Result<Vec<u8>, String> {
+    target: &Path,
+) -> Result<(), String> {
     let download_url = file
         .download_url
         .as_deref()
@@ -1717,21 +1975,20 @@ async fn verified_curseforge_bytes(
     if !is_allowed_curseforge_download_url(&parsed) {
         return Err("下载地址不是受支持的 CurseForge HTTPS 来源".into());
     }
-    let bytes = verified_bytes_streaming(
+    let hash = match file.sha1.as_deref() {
+        Some(expected) if !expected.is_empty() => ResourceHash::Sha1(expected.to_string()),
+        _ => ResourceHash::None,
+    };
+    download_resource(
         app,
         client,
-        parsed,
+        &[download_url.to_string()],
+        target,
         file.file_length,
+        &hash,
         &file.file_name,
     )
-    .await?;
-    if let Some(expected) = file.sha1.as_deref() {
-        use sha1::{Digest, Sha1};
-        if hex::encode(Sha1::digest(&bytes)) != expected.to_lowercase() {
-            return Err("SHA-1 校验失败".into());
-        }
-    }
-    Ok(bytes.to_vec())
+    .await
 }
 
 pub(crate) fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -1752,9 +2009,8 @@ async fn install_curseforge_file(
     let folder = instance_install_dir(&app, &instance_id, &category)?;
     fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
     let target = folder.join(&filename);
-    let client = http_client(&app)?;
-    let bytes = verified_curseforge_bytes(&app, &file, &client).await?;
-    write_atomic(&target, &bytes)?;
+    let client = resource_client(&app)?;
+    download_curseforge_resource(&app, &file, &client, &target).await?;
     Ok(target.display().to_string())
 }
 
@@ -1769,9 +2025,8 @@ async fn download_curseforge_file(
     let folder = instance_root(&app, &instance_id)?.join("downloads");
     fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
     let target = folder.join(&filename);
-    let client = http_client(&app)?;
-    let bytes = verified_curseforge_bytes(&app, &file, &client).await?;
-    write_atomic(&target, &bytes)?;
+    let client = resource_client(&app)?;
+    download_curseforge_resource(&app, &file, &client, &target).await?;
     Ok(target.display().to_string())
 }
 
@@ -1783,57 +2038,90 @@ fn is_allowed_modrinth_download_url(parsed: &reqwest::Url) -> bool {
     parsed.scheme() == "https" && host
 }
 
-/// Modrinth 文件下载候选：官方 CDN 直链优先；被墙/限速时切自建
-/// `/modrinth-cdn/` 反代（nginx 缓存 24h，jar 不可变）。
-fn modrinth_download_candidates(url: &str) -> Vec<String> {
-    let mut out = vec![url.to_string()];
-    if let Some(rest) = url
-        .strip_prefix("https://cdn.modrinth.com/")
+/// Modrinth 文件的自建镜像地址：`/modrinth-cdn/` 反代（nginx 缓存 24h，
+/// jar 不可变），域名与官方 CDN 路径一一对应。
+fn modrinth_mirror_url(url: &str) -> Option<String> {
+    url.strip_prefix("https://cdn.modrinth.com/")
         .or_else(|| url.strip_prefix("https://modrinth.com/"))
-    {
-        out.push(format!("{MODRINTH_MIRROR_URL_CDN}/{rest}"));
-    }
-    out
+        .map(|rest| format!("{MODRINTH_MIRROR_URL_CDN}/{rest}"))
 }
 
 const MODRINTH_MIRROR_URL_CDN: &str = "https://mc.qlm.org.cn/modrinth-cdn";
 
-async fn verified_modrinth_bytes(
+fn ordered_modrinth_urls(url: &str, mirror: &str, mirror_first: bool) -> Vec<String> {
+    if mirror_first {
+        vec![mirror.to_string(), url.to_string()]
+    } else {
+        vec![url.to_string(), mirror.to_string()]
+    }
+}
+
+fn pick_mirror_first(official: Option<Duration>, mirror: Option<Duration>) -> bool {
+    match (official, mirror) {
+        (Some(a), Some(b)) => b < a,
+        (None, Some(_)) => true,
+        _ => false,
+    }
+}
+
+async fn probe_first_byte(client: &reqwest::Client, url: &str) -> Option<Duration> {
+    let start = Instant::now();
+    let response = client
+        .get(url)
+        .header(reqwest::header::RANGE, "bytes=0-0")
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    Some(start.elapsed())
+}
+
+/// 探测官方 CDN 与自建镜像的首字节耗时，先下更快的源；结果缓存 10 分钟
+/// （同一网络环境下选择稳定，避免每次下载都付探测开销）。
+async fn modrinth_source_order(client: &reqwest::Client, url: &str) -> Vec<String> {
+    let Some(mirror_url) = modrinth_mirror_url(url) else {
+        return vec![url.to_string()];
+    };
+    static CACHE: OnceLock<Mutex<Option<(Instant, bool)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Some((at, mirror_first)) = cache.lock().ok().and_then(|guard| *guard) {
+        if at.elapsed() < Duration::from_secs(600) {
+            return ordered_modrinth_urls(url, &mirror_url, mirror_first);
+        }
+    }
+    let (official, mirror) = futures::join!(
+        probe_first_byte(client, url),
+        probe_first_byte(client, &mirror_url)
+    );
+    let mirror_first = pick_mirror_first(official, mirror);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), mirror_first));
+    }
+    ordered_modrinth_urls(url, &mirror_url, mirror_first)
+}
+
+async fn download_modrinth_resource(
     app: &tauri::AppHandle,
     file: &ResourceFile,
     client: &reqwest::Client,
-) -> Result<Vec<u8>, String> {
+    target: &Path,
+) -> Result<(), String> {
     let parsed = reqwest::Url::parse(&file.url).map_err(|_| "下载地址无效".to_string())?;
     if !is_allowed_modrinth_download_url(&parsed) {
         return Err("下载地址不是受支持的 Modrinth HTTPS 来源".into());
     }
-    let mut last_error = String::new();
-    for candidate in modrinth_download_candidates(&file.url) {
-        let parsed = match reqwest::Url::parse(&candidate) {
-            Ok(u) => u,
-            Err(_) => continue,
-        };
-        match verified_bytes_streaming(app, client, parsed, file.size, &file.filename).await {
-            Ok(bytes) => {
-                if let Some(expected) = file.hashes.get("sha512").and_then(|v| v.as_str()) {
-                    use sha2::{Digest, Sha512};
-                    if hex::encode(Sha512::digest(&bytes)) != expected.to_lowercase() {
-                        last_error = "SHA-512 校验失败".into();
-                        continue;
-                    }
-                } else if let Some(expected) = file.hashes.get("sha1").and_then(|v| v.as_str()) {
-                    use sha1::{Digest, Sha1};
-                    if hex::encode(Sha1::digest(&bytes)) != expected.to_lowercase() {
-                        last_error = "SHA-1 校验失败".into();
-                        continue;
-                    }
-                }
-                return Ok(bytes);
-            }
-            Err(error) => last_error = error,
-        }
-    }
-    Err(last_error)
+    let hash = if let Some(expected) = file.hashes.get("sha512").and_then(|value| value.as_str()) {
+        ResourceHash::Sha512(expected.to_string())
+    } else if let Some(expected) = file.hashes.get("sha1").and_then(|value| value.as_str()) {
+        ResourceHash::Sha1(expected.to_string())
+    } else {
+        ResourceHash::None
+    };
+    let urls = modrinth_source_order(client, &file.url).await;
+    download_resource(app, client, &urls, target, file.size, &hash, &file.filename).await
 }
 
 #[tauri::command]
@@ -1848,9 +2136,8 @@ async fn install_modrinth_file(
     let folder = instance_install_dir(&app, &instance_id, &category)?;
     fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
     let target = folder.join(&filename);
-    let client = http_client(&app)?;
-    let bytes = verified_modrinth_bytes(&app, &file, &client).await?;
-    write_atomic(&target, &bytes)?;
+    let client = resource_client(&app)?;
+    download_modrinth_resource(&app, &file, &client, &target).await?;
     Ok(target.display().to_string())
 }
 
@@ -1865,9 +2152,8 @@ async fn download_modrinth_file(
     let folder = instance_root(&app, &instance_id)?.join("downloads");
     fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
     let target = folder.join(&filename);
-    let client = http_client(&app)?;
-    let bytes = verified_modrinth_bytes(&app, &file, &client).await?;
-    write_atomic(&target, &bytes)?;
+    let client = resource_client(&app)?;
+    download_modrinth_resource(&app, &file, &client, &target).await?;
     Ok(target.display().to_string())
 }
 
@@ -4142,20 +4428,214 @@ mod modrinth_download_tests {
     use super::*;
 
     #[test]
-    fn download_candidates_include_cdn_mirror() {
+    fn mirror_url_maps_cdn_path() {
         let url = "https://cdn.modrinth.com/data/nmoqTijg/versions/X/x.jar";
-        let cands = modrinth_download_candidates(url);
-        assert_eq!(cands.len(), 2);
-        assert_eq!(cands[0], url);
         assert_eq!(
-            cands[1],
-            "https://mc.qlm.org.cn/modrinth-cdn/data/nmoqTijg/versions/X/x.jar"
+            modrinth_mirror_url(url).as_deref(),
+            Some("https://mc.qlm.org.cn/modrinth-cdn/data/nmoqTijg/versions/X/x.jar")
         );
+        assert_eq!(modrinth_mirror_url("https://example.com/a.jar"), None);
     }
 
     #[test]
-    fn download_candidates_single_for_unknown_host() {
-        assert_eq!(modrinth_download_candidates("https://example.com/a.jar").len(), 1);
+    fn source_order_prefers_faster_probe() {
+        let url = "https://cdn.modrinth.com/data/a/versions/1/a.jar";
+        let mirror = modrinth_mirror_url(url).unwrap();
+        assert!(pick_mirror_first(Some(Duration::from_millis(400)), Some(Duration::from_millis(80))));
+        assert!(!pick_mirror_first(Some(Duration::from_millis(80)), Some(Duration::from_millis(400))));
+        assert!(pick_mirror_first(None, Some(Duration::from_millis(400))));
+        assert!(!pick_mirror_first(Some(Duration::from_millis(400)), None));
+        assert!(!pick_mirror_first(None, None));
+        assert_eq!(
+            ordered_modrinth_urls(url, &mirror, true),
+            vec![mirror.clone(), url.to_string()]
+        );
+        assert_eq!(ordered_modrinth_urls(url, &mirror, false)[0], url);
+    }
+
+    #[test]
+    fn content_range_start_parses() {
+        assert_eq!(parse_content_range_start("bytes 100-199/200"), Some(100));
+        assert_eq!(parse_content_range_start("bytes 0-0/12345"), Some(0));
+        assert_eq!(parse_content_range_start("bytes */200"), None);
+        assert_eq!(parse_content_range_start("garbage"), None);
+    }
+}
+
+#[cfg(test)]
+mod resource_download_tests {
+    use super::*;
+    use sha1::Digest;
+
+    /// 本地 mock HTTP 服务器：`support_range` 为 false 时忽略 Range 一律 200。
+    fn spawn_mock_server(body: Vec<u8>, support_range: bool) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr").to_string();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = match stream {
+                    Ok(stream) => stream,
+                    Err(_) => break,
+                };
+                let mut buf = Vec::new();
+                loop {
+                    let mut chunk = [0u8; 4096];
+                    let read = match stream.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(read) => read,
+                        Err(_) => break,
+                    };
+                    buf.extend_from_slice(&chunk[..read]);
+                    if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+                let start = text
+                    .lines()
+                    .find(|line| line.starts_with("range:"))
+                    .and_then(|line| line.split_once("bytes=").map(|(_, value)| value.to_string()))
+                    .and_then(|value| value.split('-').next().unwrap_or("0").parse::<usize>().ok());
+                if let (Some(start), true) = (start, support_range) {
+                    let start = start.min(body.len());
+                    let slice = &body[start..];
+                    let _ = stream.write_all(
+                        format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{}/{}\r\nConnection: close\r\n\r\n",
+                            slice.len(),
+                            body.len().saturating_sub(1),
+                            body.len()
+                        )
+                        .as_bytes(),
+                    );
+                    let _ = stream.write_all(slice);
+                } else {
+                    let _ = stream.write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    );
+                    let _ = stream.write_all(&body);
+                }
+            }
+        });
+        format!("http://{addr}/file.jar")
+    }
+
+    fn test_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .expect("client")
+    }
+
+    fn temp_target(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "aurora-resource-test-{}-{name}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        dir.join("mod.jar")
+    }
+
+    fn sha1_hex(data: &[u8]) -> String {
+        hex::encode(sha1::Sha1::digest(data))
+    }
+
+    fn body() -> Vec<u8> {
+        (0..=255u8).cycle().take(300_000).collect()
+    }
+
+    #[tokio::test]
+    async fn download_writes_and_verifies_hash() {
+        let body = body();
+        let url = spawn_mock_server(body.clone(), true);
+        let target = temp_target("full");
+        let hash = ResourceHash::Sha1(sha1_hex(&body));
+        download_resource_with(
+            &test_client(),
+            &[url],
+            &target,
+            body.len() as u64,
+            &hash,
+            "mod.jar",
+            &mut |_, _| {},
+        )
+        .await
+        .expect("download");
+        assert_eq!(fs::read(&target).unwrap(), body);
+        assert!(!target.with_extension("aurora.part").exists());
+        let _ = fs::remove_dir_all(target.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn download_resumes_from_part() {
+        let body = body();
+        let url = spawn_mock_server(body.clone(), true);
+        let target = temp_target("resume");
+        let half = body.len() / 2;
+        fs::write(target.with_extension("aurora.part"), &body[..half]).expect("seed part");
+        let hash = ResourceHash::Sha1(sha1_hex(&body));
+        download_resource_with(
+            &test_client(),
+            &[url],
+            &target,
+            body.len() as u64,
+            &hash,
+            "mod.jar",
+            &mut |_, _| {},
+        )
+        .await
+        .expect("resume");
+        assert_eq!(fs::read(&target).unwrap(), body);
+        let _ = fs::remove_dir_all(target.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn download_resets_when_server_ignores_range() {
+        let body = body();
+        let url = spawn_mock_server(body.clone(), false);
+        let target = temp_target("no-range");
+        let half = body.len() / 2;
+        fs::write(target.with_extension("aurora.part"), &body[..half]).expect("seed part");
+        let hash = ResourceHash::Sha1(sha1_hex(&body));
+        download_resource_with(
+            &test_client(),
+            &[url],
+            &target,
+            body.len() as u64,
+            &hash,
+            "mod.jar",
+            &mut |_, _| {},
+        )
+        .await
+        .expect("full");
+        assert_eq!(fs::read(&target).unwrap(), body);
+        let _ = fs::remove_dir_all(target.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn download_skips_existing_verified_file() {
+        let body = body();
+        let target = temp_target("skip");
+        fs::write(&target, &body).expect("seed target");
+        // 不可达地址：若没有提前跳过会直接失败。
+        let hash = ResourceHash::Sha1(sha1_hex(&body));
+        download_resource_with(
+            &test_client(),
+            &["http://127.0.0.1:9/file.jar".to_string()],
+            &target,
+            body.len() as u64,
+            &hash,
+            "mod.jar",
+            &mut |_, _| {},
+        )
+        .await
+        .expect("skip");
+        let _ = fs::remove_dir_all(target.parent().unwrap());
     }
 }
 

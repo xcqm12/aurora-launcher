@@ -3768,9 +3768,9 @@ function SettingsPage({
         await api.applyUpdate(result.path);
       } else {
         setUpdateDone(
-          `已下载并校验通过（SHA256 一致）：${result.path}。便携版请退出启动器后手动替换文件。`,
+          "已下载并校验通过：正在用新版便携包替换当前程序并自动重启——旧版本文件会自动清除，实例、账户与设置数据保留…",
         );
-        await api.openUpdateFolder();
+        await api.applyPortableUpdate(result.path);
       }
     } catch (error) {
       setUpdateDone("");

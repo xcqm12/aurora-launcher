@@ -1,6 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
+    if let Some(code) =
+        aurora_launcher_lib::portable_update_helper(&std::env::args_os().collect::<Vec<_>>())
+    {
+        std::process::exit(code);
+    }
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|arg| arg == "--launch-smoke") {
         let position = args

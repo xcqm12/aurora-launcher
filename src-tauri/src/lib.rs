@@ -5100,7 +5100,13 @@ pub fn self_test() -> Result<String, String> {
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+/// 便携版自更新助手入口（main 在 Tauri 初始化前调用），详见 update 模块。
+pub fn portable_update_helper(args: &[std::ffi::OsString]) -> Option<i32> {
+    update::run_portable_update_helper(args)
+}
+
 pub fn run() {
+    update::cleanup_portable_update_leftovers();
     load_local_env();
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -5133,6 +5139,7 @@ pub fn run() {
             update::check_for_update,
             update::download_update,
             update::apply_update,
+            update::apply_portable_update,
             cache::clear_game_cache,
             update::open_update_folder,
             install_curseforge_file,

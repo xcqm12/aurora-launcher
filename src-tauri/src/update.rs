@@ -1,11 +1,13 @@
 //! 启动器在线更新：从 GitHub Release 检查新版本、下载到数据目录 `updates/`
 //! 并校验 SHA256。安装版下载完成后自动静默运行安装器完成更新：安装器就
 //! 地覆盖旧版本（沿用原安装位置与快捷方式），数据目录（实例、账户、设置）
-//! 不受影响，装完自动重启启动器。便携版不能走安装器，仍由用户手动替换。
+//! 不受影响，装完自动重启启动器。便携版由启动器自身带参数拉起替换助手：
+//! 先备份为 `*.old`，新版顶替原位后自动拉起，旧文件在下次启动时清理。
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use tauri::Emitter;
 
 use crate::{data_dir, github_api_request, github_public_request, send_github_request};
@@ -479,9 +481,9 @@ pub(crate) fn open_update_folder(app: tauri::AppHandle) -> Result<(), String> {
         .map_err(|e| format!("无法打开目录：{e}"))
 }
 
-/// 校验安装包路径：必须位于更新目录内、是存在的 exe，且文件名带 `setup`
-/// （便携版是单文件，不能交给安装器覆盖）。
-fn validate_update_installer(dir: &std::path::Path, path: &str) -> Result<PathBuf, String> {
+/// 校验更新包路径：必须位于更新目录内且是存在的 exe（文件名形态由调用方
+/// 按安装版 / 便携版分别约束）。
+fn validate_update_package(dir: &Path, path: &str) -> Result<PathBuf, String> {
     let dir = dir
         .canonicalize()
         .map_err(|e| format!("更新目录不可用：{e}"))?;
@@ -497,14 +499,33 @@ fn validate_update_installer(dir: &std::path::Path, path: &str) -> Result<PathBu
         .map(|e| e.eq_ignore_ascii_case("exe"))
         == Some(true);
     if !is_exe {
-        return Err("更新文件不是可执行安装包".into());
+        return Err("更新文件不是可执行文件".into());
     }
+    Ok(canonical)
+}
+
+/// 安装版更新包：文件名带 `setup`（便携版是单文件，不能交给安装器覆盖）。
+fn validate_update_installer(dir: &Path, path: &str) -> Result<PathBuf, String> {
+    let canonical = validate_update_package(dir, path)?;
     let name = canonical
         .file_name()
         .map(|n| n.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
     if !name.contains("setup") {
-        return Err("便携版不支持自动更新，请退出启动器后手动替换文件".into());
+        return Err("该文件不是安装版更新包，请选择安装版（setup）".into());
+    }
+    Ok(canonical)
+}
+
+/// 便携版更新包：文件名带 `portable`。
+fn validate_update_portable(dir: &Path, path: &str) -> Result<PathBuf, String> {
+    let canonical = validate_update_package(dir, path)?;
+    let name = canonical
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !name.contains("portable") {
+        return Err("该文件不是便携版更新包，请选择便携版（portable）".into());
     }
     Ok(canonical)
 }
@@ -533,6 +554,174 @@ pub(crate) fn apply_update(app: tauri::AppHandle, path: String) -> Result<(), St
         handle.exit(0);
     });
     Ok(())
+}
+
+/// 替换助手的启动参数：`--portable-update-swap <下载包> <当前程序>`。
+const PORTABLE_SWAP_FLAG: &str = "--portable-update-swap";
+
+/// 同名附加后缀：`Aurora Launcher.exe` → `Aurora Launcher.exe.old`。
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(suffix);
+    path.with_file_name(name)
+}
+
+/// 用已就位的 `<程序>.new` 顶替原程序：原程序改名 `.old` 备份，新版改名
+/// 回原位；任一步失败尝试回滚，保证原程序仍可启动。
+fn install_staged_program(dest: &Path, staged: &Path) -> Result<(), String> {
+    let old = with_suffix(dest, ".old");
+    if old.exists() {
+        std::fs::remove_file(&old).map_err(|e| format!("无法清理上次的旧版本备份：{e}"))?;
+    }
+    std::fs::rename(dest, &old).map_err(|e| format!("无法备份当前程序：{e}"))?;
+    if let Err(error) = std::fs::rename(staged, dest) {
+        let _ = std::fs::rename(&old, dest);
+        return Err(format!("无法写入新版程序：{error}"));
+    }
+    Ok(())
+}
+
+fn spawn_program(path: &Path, work_dir: Option<&Path>) -> std::io::Result<()> {
+    let mut command = std::process::Command::new(path);
+    if let Some(dir) = work_dir {
+        command.current_dir(dir);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command.spawn().map(|_| ())
+}
+
+/// 替换助手日志：助手没有 Tauri 上下文，排障信息写临时目录。
+fn log_swap_event(message: &str) {
+    use std::io::Write;
+    let path = std::env::temp_dir().join("aurora-portable-update.log");
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{message}");
+    }
+}
+
+/// 便携版替换助手入口（main 在 Tauri 初始化前调用）：返回 Some(退出码)
+/// 表示当前进程是助手、已处理完毕；None 表示正常启动。
+pub(crate) fn run_portable_update_helper(args: &[OsString]) -> Option<i32> {
+    let index = args
+        .iter()
+        .position(|arg| arg.to_str() == Some(PORTABLE_SWAP_FLAG))?;
+    let (Some(download), Some(dest)) = (args.get(index + 1), args.get(index + 2)) else {
+        log_swap_event("便携版更新助手参数缺失");
+        return Some(2);
+    };
+    let download = PathBuf::from(download);
+    let dest = PathBuf::from(dest);
+    // 助手只允许替换自己所在的程序，防止被当作任意文件改名工具使用。
+    let targets_self = |current: &Path| -> bool {
+        let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        canonical(current) == canonical(&dest)
+    };
+    match std::env::current_exe() {
+        Ok(current) if targets_self(&current) => {}
+        _ => {
+            log_swap_event(&format!(
+                "便携版更新助手拒绝执行：目标不是当前程序（{}）",
+                dest.display()
+            ));
+            return Some(3);
+        }
+    }
+    log_swap_event(&format!("便携版更新：替换 {}", dest.display()));
+    // 旧启动器被要求 800ms 后退出；多等一会儿避免新旧实例的退出/启动
+    // 状态交错。运行中的 exe 允许改名，即使旧进程尚未退出也能完成替换。
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    if let Err(error) = install_staged_program(&dest, &with_suffix(&dest, ".new")) {
+        log_swap_event(&format!("便携版更新失败：{error}"));
+        return Some(1);
+    }
+    if let Err(error) = spawn_program(&dest, dest.parent()) {
+        log_swap_event(&format!(
+            "便携版已替换但新版启动失败：{error}；旧版本备份保留为 {}",
+            with_suffix(&dest, ".old").display()
+        ));
+        return Some(1);
+    }
+    let _ = std::fs::remove_file(&download);
+    log_swap_event("便携版更新完成：新版已启动，旧版本备份将在下次启动时清理");
+    Some(0)
+}
+
+/// 便携版自更新：先把已校验的新版复制为 `<当前程序>.new`（目录不可写立即
+/// 报错，安装到 Program Files 的版本应改用安装版更新），再拉起自身替换
+/// 助手完成改名与重启，本进程随后退出。
+#[tauri::command]
+pub(crate) fn apply_portable_update(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    let download = validate_update_portable(&updates_dir(&app)?, &path)?;
+    let dest = std::env::current_exe().map_err(|e| format!("无法定位当前程序：{e}"))?;
+    if download == dest {
+        return Err("更新文件与当前程序相同".into());
+    }
+    let staged = with_suffix(&dest, ".new");
+    let _ = std::fs::remove_file(&staged);
+    std::fs::copy(&download, &staged).map_err(|e| {
+        format!("无法写入当前程序目录（{e}）。安装版请改用安装版更新包（setup），便携版请确认程序目录可写")
+    })?;
+    let expected = std::fs::metadata(&download)
+        .map_err(|e| format!("更新文件不可用：{e}"))?
+        .len();
+    let staged_len = std::fs::metadata(&staged)
+        .map(|m| m.len())
+        .unwrap_or_default();
+    if staged_len != expected {
+        let _ = std::fs::remove_file(&staged);
+        return Err("新版程序写入不完整（磁盘空间不足？），请重试".into());
+    }
+    let mut command = std::process::Command::new(&dest);
+    command.arg(PORTABLE_SWAP_FLAG).arg(&download).arg(&dest);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    if let Err(error) = command.spawn() {
+        let _ = std::fs::remove_file(&staged);
+        return Err(format!("无法启动更新助手：{error}"));
+    }
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        // 给助手留出启动时间后退出；助手在新旧交错前会再等 1.5s 再替换。
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        handle.exit(0);
+    });
+    Ok(())
+}
+
+/// 启动时清理便携版更新残留：上次替换后旧版本备份 `<程序>.old` 由新进程
+/// 删除（替换助手自身还占用着该文件，需等它退出后再删）。
+pub(crate) fn cleanup_portable_update_leftovers() {
+    std::thread::spawn(|| {
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let old = with_suffix(&exe, ".old");
+        for _ in 0..20 {
+            if !old.exists() {
+                return;
+            }
+            if std::fs::remove_file(&old).is_ok() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+    });
 }
 
 #[cfg(test)]
@@ -764,6 +953,61 @@ mod update_tests {
         assert!(validate_update_installer(&dir, outside.to_str().unwrap()).is_err());
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_file(&outside);
+    }
+
+    #[test]
+    fn validate_update_portable_enforces_dir_and_name() {
+        let dir = std::env::temp_dir().join(format!(
+            "aurora-update-portable-validate-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let portable = dir.join("Aurora-Launcher-0.7.4-standard-portable.exe");
+        std::fs::write(&portable, b"x").expect("write portable");
+        assert!(validate_update_portable(&dir, portable.to_str().unwrap()).is_ok());
+        // 安装包与目录外的文件都不能交给便携版替换流程。
+        let setup = dir.join("Aurora-Launcher-0.7.4-standard-x64-setup.exe");
+        std::fs::write(&setup, b"x").expect("write setup");
+        assert!(validate_update_portable(&dir, setup.to_str().unwrap()).is_err());
+        let outside = std::env::temp_dir().join(format!(
+            "aurora-outside-portable-{}.exe",
+            std::process::id()
+        ));
+        std::fs::write(&outside, b"x").expect("write outside");
+        assert!(validate_update_portable(&dir, outside.to_str().unwrap()).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&outside);
+    }
+
+    #[test]
+    fn install_staged_program_swaps_and_backs_up() {
+        let dir = std::env::temp_dir().join(format!(
+            "aurora-update-swap-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let dest = dir.join("Aurora Launcher.exe");
+        let staged = with_suffix(&dest, ".new");
+        std::fs::write(&dest, b"old-version").expect("write dest");
+        std::fs::write(&staged, b"new-version").expect("write staged");
+        install_staged_program(&dest, &staged).expect("swap");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new-version");
+        assert_eq!(
+            std::fs::read(with_suffix(&dest, ".old")).unwrap(),
+            b"old-version"
+        );
+        assert!(!staged.exists());
+        // 再次更新：旧备份被替换，不累积多个 .old。
+        std::fs::write(&staged, b"newer-version").expect("write staged again");
+        install_staged_program(&dest, &staged).expect("second swap");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"newer-version");
+        assert_eq!(
+            std::fs::read(with_suffix(&dest, ".old")).unwrap(),
+            b"new-version"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -368,6 +368,8 @@ export const api = {
       sha256: asset.sha256 ?? null,
     }),
   applyUpdate: (path: string) => invoke<void>("apply_update", { path }),
+  applyPortableUpdate: (path: string) =>
+    invoke<void>("apply_portable_update", { path }),
   openUpdateFolder: () => invoke<void>("open_update_folder"),
   clearGameCache: () => invoke<ClearCacheReport>("clear_game_cache"),
   instances: () => invoke<Instance[]>("list_instances"),

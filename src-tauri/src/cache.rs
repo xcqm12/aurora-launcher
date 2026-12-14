@@ -1,6 +1,6 @@
-//! 游戏缓存清理：删除共享目录下的 `assets` 与实例下可重新下载的缓存文件。
-//! 加载器实例的 `game/libraries` 必须保留——Forge / OptiFine 等安装器生成的
-//! patched jar 无法重新下载，删掉会导致启动失败；原版实例的 libraries 可以放心清理。
+//! 游戏缓存清理：只删除共享目录与实例下可重新下载的 `assets`（声音、语言等
+//! 官方资源）。`libraries` 一律保留：其中既有原版库，也有 Forge / OptiFine 等
+//! 安装器生成的 patched jar（无法重新下载，删掉会导致启动失败）。
 //! 存档、配置、模组等用户数据不在清理范围内。
 
 use serde::Serialize;
@@ -70,12 +70,7 @@ pub(crate) fn clear_dirs(targets: &[PathBuf]) -> ClearCacheReport {
     report
 }
 
-fn is_vanilla_loader(loader: &str) -> bool {
-    let loader = loader.trim().to_ascii_lowercase();
-    loader.is_empty() || loader == "vanilla"
-}
-
-fn cache_targets(shared_game_dir: &str, instances: &[(PathBuf, String)]) -> Vec<PathBuf> {
+fn cache_targets(shared_game_dir: &str, instances: &[PathBuf]) -> Vec<PathBuf> {
     let mut targets = Vec::new();
     let shared = shared_game_dir.trim();
     if !shared.is_empty() {
@@ -84,12 +79,8 @@ fn cache_targets(shared_game_dir: &str, instances: &[(PathBuf, String)]) -> Vec<
             targets.push(root.join("assets"));
         }
     }
-    for (dir, loader) in instances {
-        let game = dir.join("game");
-        targets.push(game.join("assets"));
-        if is_vanilla_loader(loader) {
-            targets.push(game.join("libraries"));
-        }
+    for dir in instances {
+        targets.push(dir.join("game").join("assets"));
     }
     targets
 }
@@ -98,9 +89,9 @@ fn cache_targets(shared_game_dir: &str, instances: &[(PathBuf, String)]) -> Vec<
 pub(crate) fn clear_game_cache(app: tauri::AppHandle) -> Result<ClearCacheReport, String> {
     let settings = read_settings(&app);
     let instances = read_instances(&app)?;
-    let instance_dirs: Vec<(PathBuf, String)> = instances
+    let instance_dirs: Vec<PathBuf> = instances
         .iter()
-        .map(|instance| (PathBuf::from(&instance.directory), instance.loader.clone()))
+        .map(|instance| PathBuf::from(&instance.directory))
         .collect();
     Ok(clear_dirs(&cache_targets(
         &settings.shared_game_dir,
@@ -113,7 +104,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn targets_skip_shared_libraries_and_loader_libraries() {
+    fn targets_only_cover_assets() {
         let root = std::env::temp_dir().join(format!(
             "aurora-cache-targets-{}",
             std::process::id()
@@ -122,33 +113,21 @@ mod tests {
         let targets = cache_targets(
             root.to_string_lossy().as_ref(),
             &[
-                (PathBuf::from(r"D:\inst\a"), "vanilla".to_string()),
-                (PathBuf::from(r"D:\inst\b"), "forge".to_string()),
-                (PathBuf::from(r"D:\inst\c"), "".to_string()),
+                PathBuf::from(r"D:\inst\a"),
+                PathBuf::from(r"D:\inst\b"),
             ],
         );
         let texts: Vec<String> = targets.iter().map(|p| p.display().to_string()).collect();
         assert!(texts.contains(&root.join("assets").display().to_string()));
-        assert!(!texts.contains(&root.join("libraries").display().to_string()));
+        // libraries（原版库与加载器 patched jar）一律不清理。
+        assert!(!texts.iter().any(|t| t.contains("libraries")));
         assert!(texts
             .iter()
             .any(|t| t.ends_with(r"a\game\assets") || t.ends_with("a/game/assets")));
         assert!(texts
             .iter()
-            .any(|t| t.ends_with(r"a\game\libraries") || t.ends_with("a/game/libraries")));
-        assert!(texts
-            .iter()
-            .any(|t| t.ends_with(r"c\game\libraries") || t.ends_with("c/game/libraries")));
-        assert!(!texts
-            .iter()
-            .any(|t| t.ends_with(r"b\game\libraries") || t.ends_with("b/game/libraries")));
-        assert_eq!(
-            texts
-                .iter()
-                .filter(|t| t.ends_with(r"game\assets") || t.ends_with("game/assets"))
-                .count(),
-            3
-        );
+            .any(|t| t.ends_with(r"b\game\assets") || t.ends_with("b/game/assets")));
+        assert_eq!(texts.len(), 3);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

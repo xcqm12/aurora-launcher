@@ -230,15 +230,9 @@ pub(crate) async fn download_update(
     let filename = safe_name.clone();
     let emitter = app.clone();
     let client = crate::http_client_long(&app, UPDATE_DOWNLOAD_TIMEOUT_SECS)?;
-    let (downloaded, digest) = download_update_file(
-        &client,
-        &url,
-        &target,
-        size,
-        &filename,
-        &emitter,
-    )
-    .await?;
+    let sources = update_source_order(&client, &url, &safe_name).await;
+    let (downloaded, digest) =
+        download_update_file(&client, &sources, &target, size, &filename, &emitter).await?;
     if let Some(expected) = sha256
         .as_deref()
         .map(str::trim)
@@ -269,6 +263,10 @@ const UPDATE_DOWNLOAD_TIMEOUT_SECS: u64 = 600;
 const UPDATE_MAX_BYTES: u64 = 512 * 1024 * 1024;
 /// 断点续传重试次数。
 const UPDATE_ATTEMPTS: usize = 5;
+/// 镜像源的重试次数：失败后还要回退 GitHub，不必重试太多次。
+const UPDATE_MIRROR_ATTEMPTS: usize = 2;
+/// 更新包镜像：分发站下载目录（与 GitHub Release 同名资产）。
+const UPDATE_MIRROR_BASE: &str = "https://aurora.qlm.org.cn/download";
 
 fn part_path(target: &std::path::Path) -> std::path::PathBuf {
     let mut name = target
@@ -279,52 +277,105 @@ fn part_path(target: &std::path::Path) -> std::path::PathBuf {
     target.with_file_name(name)
 }
 
+/// 更新包的下载源顺序：分发站镜像优先（国内直连比 GitHub 快），探测失败
+/// （5 秒内无响应或返回错误）时改为 GitHub 优先，另一端始终作为兜底。
+async fn update_source_order(
+    client: &reqwest::Client,
+    github: &str,
+    asset_name: &str,
+) -> Vec<String> {
+    let mirror = format!("{UPDATE_MIRROR_BASE}/{asset_name}");
+    let mirror_ok = client
+        .get(&mirror)
+        .header("Range", "bytes=0-0")
+        .timeout(std::time::Duration::from_secs(5))
+        .send()
+        .await
+        .map(|response| response.status().is_success())
+        .unwrap_or(false);
+    if mirror_ok {
+        vec![mirror, github.to_string()]
+    } else {
+        vec![github.to_string(), mirror]
+    }
+}
+
+fn is_mirror_url(url: &str) -> bool {
+    url.starts_with(UPDATE_MIRROR_BASE)
+}
+
+/// 镜像源不带 GitHub 令牌（避免把令牌发给分发站），其余与 GitHub 请求一致。
+fn update_request(client: &reqwest::Client, url: &str) -> reqwest::RequestBuilder {
+    if is_mirror_url(url) {
+        github_public_request(client, url)
+    } else {
+        github_api_request(client, url)
+    }
+}
+
 /// 文件式下载（支持 HTTP Range 断点续传）：进度写入 `target.part`，
 /// 流式喂 SHA-256，整个 45s 全局超时卡死慢速链路的问题由此绕开
 /// （专用客户端 600s + 续传从已收字节继续）。返回 (字节数, sha256hex)。
 async fn download_update_file(
     client: &reqwest::Client,
-    url: &str,
+    urls: &[String],
     target: &std::path::Path,
     size_hint: u64,
     filename: &str,
     emitter: &tauri::AppHandle,
 ) -> Result<(u64, String), String> {
-    download_update_file_with(
-        client,
-        url,
-        target,
-        size_hint,
-        move |downloaded, total| {
-            let _ = emitter.emit(
-                "update-progress",
-                UpdateProgress {
-                    filename: filename.to_string(),
-                    downloaded,
-                    total: if total > 0 { total } else { size_hint },
-                },
-            );
-        },
-    )
-    .await
+    let mut on_progress = move |downloaded: u64, total: u64| {
+        let _ = emitter.emit(
+            "update-progress",
+            UpdateProgress {
+                filename: filename.to_string(),
+                downloaded,
+                total: if total > 0 { total } else { size_hint },
+            },
+        );
+    };
+    download_update_from_sources(client, urls, target, size_hint, &mut on_progress).await
+}
+
+/// 多源下载：按顺序尝试每个 URL（共享同一个 `.part` 续传进度），全部失败
+/// 才报错。镜像部分文件损坏时由命令层的 SHA256 校验兜底。
+async fn download_update_from_sources(
+    client: &reqwest::Client,
+    urls: &[String],
+    target: &std::path::Path,
+    size_hint: u64,
+    on_progress: &mut (dyn FnMut(u64, u64) + Send),
+) -> Result<(u64, String), String> {
+    let mut last_error = String::new();
+    for (index, url) in urls.iter().enumerate() {
+        let attempts = if index + 1 < urls.len() {
+            UPDATE_MIRROR_ATTEMPTS
+        } else {
+            UPDATE_ATTEMPTS
+        };
+        match download_update_file_with(client, url, target, size_hint, attempts, on_progress).await
+        {
+            Ok(result) => return Ok(result),
+            Err(error) => last_error = error,
+        }
+    }
+    Err(last_error)
 }
 
 /// 文件式断点续传下载核心（进度回调解耦，便于测试）：请求带 Range 从
 /// `target.part` 已收字节继续，流式喂 SHA-256；服务器不支持 Range（200）
 /// 自动丢弃重下，Range 越界（416）重置。返回 (字节数, sha256hex)。
-async fn download_update_file_with<P>(
+async fn download_update_file_with(
     client: &reqwest::Client,
     url: &str,
     target: &std::path::Path,
     size_hint: u64,
-    mut on_progress: P,
-) -> Result<(u64, String), String>
-where
-    P: FnMut(u64, u64) + Send,
-{
+    attempts: usize,
+    on_progress: &mut (dyn FnMut(u64, u64) + Send),
+) -> Result<(u64, String), String> {
     use std::io::Write;
     let part = part_path(target);
-    let emit = &mut on_progress;
+    let emit = &mut *on_progress;
 
     // 已有 part：续传（长度超上限则丢弃重来）。
     let mut received: u64 = match std::fs::metadata(&part) {
@@ -341,14 +392,14 @@ where
     }
 
     let mut last_error = String::new();
-    for attempt in 1..=UPDATE_ATTEMPTS {
+    for attempt in 1..=attempts {
         if attempt > 1 {
             tokio::time::sleep(std::time::Duration::from_millis(
                 600 * attempt as u64,
             ))
             .await;
         }
-        let mut request = github_api_request(client, url);
+        let mut request = update_request(client, url);
         if received > 0 {
             request = request.header("Range", format!("bytes={received}-"));
         }
@@ -453,7 +504,7 @@ where
             }
         }
     }
-    Err(format!("更新下载失败（已尝试 {UPDATE_ATTEMPTS} 次）：{last_error}"))
+    Err(format!("更新下载失败（已尝试 {attempts} 次）：{last_error}"))
 }
 
 fn hash_file(path: &std::path::Path) -> Result<String, String> {
@@ -832,7 +883,8 @@ mod update_tests {
             &url,
             &target,
             body.len() as u64,
-            |_, _| {},
+            UPDATE_ATTEMPTS,
+            &mut |_, _| {},
         )
         .await
         .expect("download");
@@ -855,10 +907,16 @@ mod update_tests {
         let client = test_client();
         // 用一个记录 Range 的代理层不可行，这里直接看结果：续传成功且
         // 哈希正确即说明 Range 语义正确（mock 只在 Range 命中时回 206）。
-        let (n, digest) =
-            download_update_file_with(&client, &url, &target, body.len() as u64, |_, _| {})
-                .await
-                .expect("resume download");
+        let (n, digest) = download_update_file_with(
+            &client,
+            &url,
+            &target,
+            body.len() as u64,
+            UPDATE_ATTEMPTS,
+            &mut |_, _| {},
+        )
+        .await
+        .expect("resume download");
         assert_eq!(n as usize, body.len());
         assert_eq!(digest, sha256_hex(&body));
         let _ = std::fs::remove_dir_all(target.parent().unwrap());
@@ -876,7 +934,8 @@ mod update_tests {
             &url,
             &target,
             body.len() as u64,
-            |_, _| {},
+            UPDATE_ATTEMPTS,
+            &mut |_, _| {},
         )
         .await
         .expect("download");
@@ -884,6 +943,37 @@ mod update_tests {
         assert_eq!(digest, sha256_hex(&body));
         let _ = std::fs::remove_dir_all(target.parent().unwrap());
             }
+
+    #[tokio::test]
+    async fn download_falls_back_to_next_source() {
+        let body: Vec<u8> = (0..=255u8).cycle().take(150_000).collect();
+        let good = spawn_mock_server(body.clone(), true);
+        // 第一个源不可达（连接被拒绝），应自动切换到第二个源。
+        let bad = "http://127.0.0.1:9/file".to_string();
+        let target = temp_target("fallback");
+        let (n, digest) = download_update_from_sources(
+            &test_client(),
+            &[bad, good],
+            &target,
+            body.len() as u64,
+            &mut |_, _| {},
+        )
+        .await
+        .expect("fallback download");
+        assert_eq!(n as usize, body.len());
+        assert_eq!(digest, sha256_hex(&body));
+        let _ = std::fs::remove_dir_all(target.parent().unwrap());
+    }
+
+    #[test]
+    fn mirror_url_detection() {
+        assert!(is_mirror_url(
+            "https://aurora.qlm.org.cn/download/Aurora-Launcher-0.7.4.3-standard-portable.exe"
+        ));
+        assert!(!is_mirror_url(
+            "https://github.com/xcqm12/aurora-launcher/releases/download/v0.7.4.3/a.exe"
+        ));
+    }
 
     #[test]
     fn version_compare_four_segments() {

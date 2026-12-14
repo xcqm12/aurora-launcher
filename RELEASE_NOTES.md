@@ -1,3 +1,7 @@
+# Aurora Launcher v0.7.4.3
+
+- **在线更新下载加速**——下载正式安装包时不再只走 GitHub：先探测自建分发站镜像（aurora.qlm.org.cn/download，与 Release 同名资产），5 秒内可达即优先使用，国内网络通常快数倍；镜像失败或尚未同步时自动回退 GitHub Releases，两源共享断点续传进度，SHA256 校验不变。
+
 # Aurora Launcher v0.7.4.2
 
 - **修复：清除游戏缓存不再删除 libraries**——上一版对原版实例仍会清理 `game/libraries`，其中既有 Minecraft 原版库，也可能混有 Forge / OptiFine 安装器生成的文件。现在「清除游戏缓存」只删除共享目录与各实例的 `assets`（声音、语言等可重新下载的资源），`libraries` 一律保留，避免误删后需要重新下载或无法恢复。

@@ -47,7 +47,7 @@ Aurora Minecraft Launcher（`aurora-launcher`）在启动流程中需要下载�
 | 文件 | 职责 |
 | --- | --- |
 | [launch.rs](../../src-tauri/src/launch.rs) | 启动准备、`prepare` 流水线、`DownloadItem`、`download_all`、`download_one`、`download_streaming`、`try_download_stream`、候选 URL 生成 |
-| [lib.rs](../../src-tauri/src/lib.rs) | `DOWNLOAD_ATTEMPTS`、`friendly_download_error`、`stream_response_body`、`download_bytes_retry`、`resource_client`、`download_resource_with`、`try_download_resource`、`download_curseforge_resource`、`write_atomic`、`hide_console` |
+| [lib.rs](../../src-tauri/src/lib.rs) | `DOWNLOAD_ATTEMPTS`、`friendly_download_error`、`stream_response_body`、`download_bytes_retry`、`resource_client`、`download_resource_with`、`try_download_resource`、`download_curseforge_resource`、`write_atomic` |
 | [packs.rs](../../src-tauri/src/packs.rs) | `.mrpack` / CurseForge 打包导入、`download_pack_file`、`allowed_pack_host` 白名单、`safe_relative` 安全检查 |
 | [Cargo.toml](../../src-tauri/Cargo.toml) | 声明 `reqwest` 的 `stream` 特性、`sha1`/`sha2`、`hex`、`futures`、`zip` 等依赖 |
 
@@ -77,7 +77,6 @@ graph TB
         RETRY["download_bytes_retry"]
         VERIFY["verified_modrinth_bytes / verified_curseforge_bytes"]
         ATOMIC["write_atomic"]
-        CONSOLE["hide_console"]
         PACKS["download_pack_file<br/>白名单 + SHA-512/SHA-1"]
     end
 
@@ -95,7 +94,6 @@ graph TB
     BATCH --> RETRY
     RETRY --> VERIFY
     PACKS --> ATOMIC
-    PREP --> CONSOLE
 ```
 
 **图表来源**

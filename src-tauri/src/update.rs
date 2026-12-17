@@ -966,6 +966,12 @@ pub(crate) fn run_portable_update_helper(args: &[OsString]) -> Option<i32> {
 #[tauri::command]
 pub(crate) fn apply_portable_update(app: tauri::AppHandle, path: String) -> Result<(), String> {
     let download = validate_update_portable(&updates_dir(&app)?, &path)?;
+    // Linux 只有 AppImage 运行形态能自替换：deb/rpm 装出来的程序由系统包
+    // 管理器管理，直接改名覆盖会让包数据库与实际文件对不上。
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("APPIMAGE").is_none() {
+        return Err("当前程序不是 AppImage 便携版，请改用 deb / rpm 安装包更新".into());
+    }
     let dest = self_program_path().ok_or_else(|| "无法定位当前程序".to_string())?;
     if download == dest {
         return Err("更新文件与当前程序相同".into());

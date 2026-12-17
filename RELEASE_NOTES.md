@@ -3,6 +3,7 @@
 - **在线更新适配 Linux 及其他变体**——检查更新时按「平台 + 架构 + 发行变体」筛选 Release 资产，不再只认 Windows exe：Windows 仍列出 setup / portable，Linux 列出 AppImage / deb / rpm，macOS 的 dmg 仅下载并提示手动安装；arm64 等跨架构资产不会误投给 x64 客户端。
 - **Linux 一键更新**——AppImage 复用便携版自替换流程（`$APPIMAGE` 定位真实文件，替换后自动重启）；deb / rpm 经 pkexec 弹出系统授权后由 apt/dpkg 或 dnf/rpm 安装并自动拉起新版；旧文件自动清理，实例、账户与设置数据保留。
 - **新增 Linux x64 预览构建**——CI 为 standard / cn-restricted 双变体构建 AppImage、deb、rpm 并随 Release 发布，分发站与 `SHA256SUMS.txt` 同步收录。Linux 版为早期预览：界面与在线更新可用，游戏启动与加载器安装链路仍以 Windows 为主。
+- **安装包版本跟随发布标签**——deb / rpm 的包版本改用 tag 全量版本（如 `0.7.4.4`，此前始终是 `0.7.4`），否则 apt / dnf 会认为「已是最新版本」而跳过升级；AppImage 便携自替换仅在 AppImage 运行形态下开放，deb / rpm 安装的程序由包管理器管理，会提示改用对应安装包更新。
 
 # Aurora Launcher v0.7.4.3
 

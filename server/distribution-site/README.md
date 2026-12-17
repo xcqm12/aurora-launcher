@@ -55,4 +55,4 @@ ssh -p 17402 -i ~/.ssh/mc45205_ed25519 root@45.205.23.64 \
   'chown -R www:www /www/wwwroot/aurora.qlm.org.cn/index.html /www/wwwroot/aurora.qlm.org.cn/wiki'
 ```
 
-发版时需同步更新：版本号徽章（`v0.7.4.3 · 2026-12-14`）、4 个下载链接与体积文案、`download/SHA256SUMS.txt`。资产走 154 中转（GitHub → 154 → 本机 → 45），落地后 `tr -d "\r" < SHA256SUMS.txt | sha256sum -c -` 复核；页面与资产同步后提交 IndexNow（key 文件在站点根 `indexnow-key.txt`）。
+发版时需同步更新：版本号徽章与 `当前版本` 统计（`v0.7.4.4 · 2026-12-17`）、JSON-LD 的 `downloadUrl` / `softwareVersion` / `operatingSystem`、下载区链接与体积文案（Windows 安装版 + 便携版 × 标准 / 锁区，Linux AppImage / deb / rpm）、`download/SHA256SUMS.txt`。Linux 资产名形如 `Aurora-Launcher-0.7.4.4-standard-linux-x64.{AppImage,deb,rpm}`，0.7.4.4 起随 CI 一并上传。资产走 154 中转（GitHub → 154 → 本机 → 45），落地后 `tr -d "\r" < SHA256SUMS.txt | sha256sum -c -` 复核；页面与资产同步后提交 IndexNow（key 文件在站点根 `indexnow-key.txt`）。

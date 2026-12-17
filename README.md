@@ -34,15 +34,17 @@ Windows 优先的 Minecraft 启动器：Rust + Tauri 2 + React 19。真正的游
 
 ## 下载安装
 
-四个发行变体随版本发布（见 Release 或分发站 `download/`）：
+Windows 与 Linux 发行变体随版本发布（见 Release 或分发站 `download/`）：
 
-| 变体 | 适合 | 形态 |
-| --- | --- | --- |
-| `standard` | 海外/标准环境 | 便携版（免安装）/ NSIS 安装版 |
-| `cn-restricted` | 中国大陆锁区版（资源下载受限提示） | 便携版 / 安装版 |
+| 平台 | 变体 | 适合 | 形态 |
+| --- | --- | --- | --- |
+| Windows | `standard` | 海外/标准环境 | 便携版 exe（免安装）/ NSIS 安装版 exe |
+| Windows | `cn-restricted` | 中国大陆锁区版（资源下载受限提示） | 便携版 / 安装版 |
+| Linux（x64，预览） | `standard` / `cn-restricted` | 同上 | AppImage 便携包 / deb / rpm 安装包 |
 
-- 产物均带自签名代码签名（`CN=SevenZeroMeowTeam`，未受公共信任，首次运行可能有 SmartScreen 提示），并附 `SHA256SUMS.txt` 供校验。
-- **在线更新**（0.7.1.8 起）：设置 → 关于 → 「检查更新」，自动比对 GitHub Release 四段全量版本，下载与本机变体一致的安装包并做 SHA256 校验；安装版（0.7.3.5 起）校验通过后静默就地升级并自动重启，便携版（0.7.4.1 起）自动替换当前程序并重启，旧版本文件自动清除，实例、账户与设置完整保留。下载优先走自建分发站镜像（0.7.4.3 起，5 秒探测不可达自动回退 GitHub，双向兜底）；弱网支持 Range 断点续传，失效的 GitHub 令牌会自动回退匿名请求。
+- Windows 产物均带自签名代码签名（`CN=SevenZeroMeowTeam`，未受公共信任，首次运行可能有 SmartScreen 提示），并附 `SHA256SUMS.txt` 供校验。
+- Linux 版为早期预览：界面与在线更新已可用（AppImage 自替换、deb/rpm 经 pkexec 授权安装并自动重启），游戏启动链路仍以 Windows 为主，建议仅尝鲜。
+- **在线更新**（0.7.1.8 起）：设置 → 关于 → 「检查更新」，自动比对 GitHub Release 四段全量版本，按当前平台、架构与发行变体筛选资产（Windows setup / portable exe，Linux AppImage / deb / rpm，macOS dmg 仅下载手动安装），下载并做 SHA256 校验；安装版（0.7.3.5 起）校验通过后静默就地升级并自动重启，便携版（0.7.4.1 起）自动替换当前程序并重启，旧版本文件自动清除，实例、账户与设置完整保留。下载优先走自建分发站镜像（0.7.4.3 起，5 秒探测不可达自动回退 GitHub，双向兜底）；弱网支持 Range 断点续传，失效的 GitHub 令牌会自动回退匿名请求。
 
 ## 快速上手
 
@@ -59,11 +61,11 @@ npm install
 node node_modules/typescript/bin/tsc --noEmit
 node node_modules/vite/bin/vite.js build     # dist 必须先于 cargo（generate_context! 编译期读取）
 cargo test --manifest-path src-tauri/Cargo.toml
-node scripts/build-variant.mjs standard      # target/release
+node scripts/build-variant.mjs standard      # target/release（Windows: NSIS；Linux: AppImage/deb/rpm）
 node scripts/build-variant.mjs cn            # target/cn（锁区变体）
 ```
 
-发布：小版本不改版本文件，递增四段 tag（`v0.7.1.8` → `v0.7.1.9`，第四段到 9 后第三段顺延）；推送 `v*` tag 触发 CI（双变体构建 + 自动签名 + SHA256SUMS + Release）。CI 构建时注入 `AURORA_BUILD_VERSION`（tag 全量版本）供在线更新比较。更新正文写进 `RELEASE_NOTES.md`，会同时作为 Release 正文与启动器内置「更新内容」页。
+发布：小版本不改版本文件，递增四段 tag（`v0.7.1.8` → `v0.7.1.9`，第四段到 9 后第三段顺延）；推送 `v*` tag 触发 CI（Windows + Linux 双平台、standard / cn-restricted 双变体构建 + 自动签名 + SHA256SUMS + Release）。CI 构建时注入 `AURORA_BUILD_VERSION`（tag 全量版本）供在线更新比较。更新正文写进 `RELEASE_NOTES.md`，会同时作为 Release 正文与启动器内置「更新内容」页。
 
 ## 文档索引
 
@@ -78,6 +80,7 @@ node scripts/build-variant.mjs cn            # target/cn（锁区变体）
 
 - CurseForge 搜索与文件列表默认走自建免 Key 代理，有自定义 Key/代理时优先使用；镜像或官方接口返回与查询无关的结果时会被整体拒收（CurseForge 对中文检索支持较差，中文搜索推荐用 Modrinth 来源）；Modrinth 中文搜索由 MCIM 简介索引 + 自建 MC百科中文名库（精准匹配，不受当前实例版本过滤限制）双路支撑；中文名库覆盖模组与整合包（服务端每天自动同步 MC百科；材质包/数据包/光影包走中文名种子），多源分发（自建同步服务 / 分发站 / jsDelivr / GitHub Release），启动器自动择可用源下载并缓存 14 天。
 - 1.21.1 本地 asset index 与版本 JSON 声明不一致时会按严格校验重新下载，属预期行为。
+- Linux 版为早期预览：在线更新已适配（AppImage 自替换、deb/rpm 系统安装），游戏启动与加载器安装链路仍以 Windows 为主，联机（EasyTier）仅支持 Windows。
 - LabyMod 4 是独立启动器，只提供官方下载页跳转；LiteLoader 仅支持 ≤1.12.2。
 - 真正的服务端锁区需要部署 region-gate 并只发布网关链接；`cn-restricted` 客户端检查只是提示，可被绕过。
 - 樱花随机图接口返回内容不受本项目控制，功能默认关闭、可自建接口。

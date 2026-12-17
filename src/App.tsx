@@ -3755,22 +3755,57 @@ function SettingsPage({
     }
   };
 
+  const updateAssetLabel = (kind: string) => {
+    switch (kind) {
+      case "setup":
+        return "安装版";
+      case "portable":
+        return "便携版";
+      case "appimage":
+        return "AppImage";
+      case "deb":
+        return "DEB 安装包";
+      case "rpm":
+        return "RPM 安装包";
+      case "dmg":
+        return "macOS 安装包";
+      case "archive":
+        return "压缩包";
+      default:
+        return "更新包";
+    }
+  };
+
   const downloadUpdateAsset = async (asset: UpdateAsset) => {
     setUpdateBusy(true);
     setUpdateProgress({ filename: asset.name, downloaded: 0, total: asset.size });
     setUpdateDone("");
     try {
       const result = await api.downloadUpdate(asset);
-      if (asset.name.toLowerCase().includes("setup")) {
+      if (asset.kind === "setup") {
         setUpdateDone(
           "已下载并校验通过：正在自动完成更新——安装器就地覆盖旧版本，实例、账户与设置数据保留，随后自动重启启动器…",
         );
         await api.applyUpdate(result.path);
-      } else {
+      } else if (asset.kind === "deb" || asset.kind === "rpm") {
+        setUpdateDone(
+          "已下载并校验通过：即将弹出系统授权安装新版本，安装完成后自动重启启动器——实例、账户与设置数据保留…",
+        );
+        await api.applyUpdate(result.path);
+      } else if (asset.kind === "portable") {
         setUpdateDone(
           "已下载并校验通过：正在用新版便携包替换当前程序并自动重启——旧版本文件会自动清除，实例、账户与设置数据保留…",
         );
         await api.applyPortableUpdate(result.path);
+      } else if (asset.kind === "appimage") {
+        setUpdateDone(
+          "已下载并校验通过：正在用新版 AppImage 替换当前程序并自动重启——旧版本文件会自动清除，实例、账户与设置数据保留…",
+        );
+        await api.applyPortableUpdate(result.path);
+      } else {
+        setUpdateDone(
+          "已下载并校验通过：该更新包不支持自动安装，请从更新目录手动安装（可点「打开更新目录」）。",
+        );
       }
     } catch (error) {
       setUpdateDone("");
@@ -4784,7 +4819,7 @@ function SettingsPage({
                 onClick={() => void downloadUpdateAsset(asset)}
                 disabled={updateBusy}
               >
-                <Download size={15} /> 下载{asset.name.includes("portable") ? "便携版" : "安装版"} ·{" "}
+                <Download size={15} /> 下载{updateAssetLabel(asset.kind)} ·{" "}
                 {formatBytes(asset.size)}
               </button>
             ))}

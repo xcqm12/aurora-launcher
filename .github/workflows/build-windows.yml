@@ -1,4 +1,4 @@
-name: Windows Build
+name: Desktop Build
 
 on:
   workflow_dispatch:
@@ -82,9 +82,72 @@ jobs:
           path: staging/*
           if-no-files-found: error
 
+  build-linux:
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: standard
+            output_dir: target/release
+          - variant: cn
+            output_dir: target/cn/release
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev build-essential curl wget file \
+            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev \
+            patchelf rpm libfuse2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "."
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build frontend
+        run: node node_modules/typescript/bin/tsc --noEmit && node node_modules/vite/bin/vite.js build
+
+      - name: Run Rust tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build ${{ matrix.variant }} Linux bundles
+        run: node scripts/build-variant.mjs ${{ matrix.variant }}
+        env:
+          AURORA_MS_CLIENT_ID: ${{ secrets.AURORA_MS_CLIENT_ID }}
+          AURORA_GITHUB_TOKEN: ${{ secrets.AURORA_GITHUB_TOKEN }}
+          AURORA_BUILD_VERSION: ${{ github.ref_name }}
+          # linuxdeploy 打包 AppImage 时在无 FUSE 环境可用解包运行。
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p staging
+          cp "${{ matrix.output_dir }}/bundle/appimage/"*.AppImage "staging/aurora-launcher-${{ matrix.variant }}.AppImage"
+          cp "${{ matrix.output_dir }}/bundle/deb/"*.deb "staging/aurora-launcher-${{ matrix.variant }}.deb"
+          cp "${{ matrix.output_dir }}/bundle/rpm/"*.rpm "staging/aurora-launcher-${{ matrix.variant }}.rpm"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aurora-linux-${{ matrix.variant }}
+          path: staging/*
+          if-no-files-found: error
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, build-linux]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -115,9 +178,15 @@ jobs:
           Copy-Item "artifacts/aurora-standard/aurora-launcher-standard-setup.exe" "release/Aurora-Launcher-$version-standard-x64-setup.exe"
           Copy-Item "artifacts/aurora-cn/aurora-launcher-cn.exe" "release/Aurora-Launcher-$version-cn-restricted-portable.exe"
           Copy-Item "artifacts/aurora-cn/aurora-launcher-cn-setup.exe" "release/Aurora-Launcher-$version-cn-restricted-x64-setup.exe"
+          Copy-Item "artifacts/aurora-linux-standard/aurora-launcher-standard.AppImage" "release/Aurora-Launcher-$version-standard-linux-x64.AppImage"
+          Copy-Item "artifacts/aurora-linux-standard/aurora-launcher-standard.deb" "release/Aurora-Launcher-$version-standard-linux-x64.deb"
+          Copy-Item "artifacts/aurora-linux-standard/aurora-launcher-standard.rpm" "release/Aurora-Launcher-$version-standard-linux-x64.rpm"
+          Copy-Item "artifacts/aurora-linux-cn/aurora-launcher-cn.AppImage" "release/Aurora-Launcher-$version-cn-restricted-linux-x64.AppImage"
+          Copy-Item "artifacts/aurora-linux-cn/aurora-launcher-cn.deb" "release/Aurora-Launcher-$version-cn-restricted-linux-x64.deb"
+          Copy-Item "artifacts/aurora-linux-cn/aurora-launcher-cn.rpm" "release/Aurora-Launcher-$version-cn-restricted-linux-x64.rpm"
           # LF 换行：Windows 的 Set-Content 默认 CRLF，会让 Linux/macOS 用户
           # 的 `sha256sum -c` 报 "No such file or directory"。
-          $lines = Get-ChildItem release -Filter *.exe | ForEach-Object {
+          $lines = Get-ChildItem release -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | Sort-Object Name | ForEach-Object {
             $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
             "$hash  $($_.Name)"
           }

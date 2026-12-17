@@ -93,6 +93,7 @@ export type UpdateAsset = {
   url: string;
   size: number;
   sha256?: string | null;
+  kind: string;
 };
 export type UpdateCheck = {
   current: string;

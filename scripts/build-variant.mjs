@@ -25,11 +25,19 @@ const vite = spawnSync(
 );
 if (vite.status !== 0) process.exit(vite.status ?? 1);
 
+// Bundle targets are platform-specific: Windows ships NSIS installers,
+// Linux ships AppImage (portable) + deb/rpm (installers).
+const bundles =
+  process.platform === "win32"
+    ? ["nsis"]
+    : process.platform === "linux"
+      ? ["appimage", "deb", "rpm"]
+      : ["app", "dmg"];
 const args = [
   path.join("node_modules", "@tauri-apps", "cli", "tauri.js"),
   "build",
   "--bundles",
-  "nsis",
+  ...bundles,
 ];
 if (variant === "cn") {
   args.push("--config", path.join("src-tauri", "tauri.cn.conf.json"));

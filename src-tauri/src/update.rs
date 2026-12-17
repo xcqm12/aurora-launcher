@@ -1,8 +1,11 @@
 //! 启动器在线更新：从 GitHub Release 检查新版本、下载到数据目录 `updates/`
-//! 并校验 SHA256。安装版下载完成后自动静默运行安装器完成更新：安装器就
-//! 地覆盖旧版本（沿用原安装位置与快捷方式），数据目录（实例、账户、设置）
-//! 不受影响，装完自动重启启动器。便携版由启动器自身带参数拉起替换助手：
-//! 先备份为 `*.old`，新版顶替原位后自动拉起，旧文件在下次启动时清理。
+//! 并校验 SHA256。资产按「平台 + 架构 + 发行变体」筛选：Windows 的
+//! `setup.exe` / `portable.exe`、Linux 的 `.deb` / `.rpm` / `.AppImage`、
+//! macOS 的 `.dmg`（仅下载，手动安装）。安装版下载完成后自动运行安装器：
+//! Windows 静默 NSIS 就地覆盖旧版本；Linux 经 pkexec 授权后用 apt/dpkg 或
+//! dnf/rpm 安装，装完自动重启启动器。便携版（Windows exe / Linux AppImage）
+//! 由启动器自身带参数拉起替换助手：先备份为 `*.old`，新版顶替原位后自动
+//! 拉起，旧文件在下次启动时清理。
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -21,6 +24,8 @@ pub(crate) struct UpdateAsset {
     url: String,
     size: u64,
     sha256: Option<String>,
+    /// `setup` / `portable` / `deb` / `rpm` / `appimage` / `dmg` / `archive`。
+    kind: String,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -82,6 +87,162 @@ fn version_newer(candidate: &str, current: &str) -> bool {
     false
 }
 
+/// 更新包形态（由资产文件名推断）。
+const KIND_SETUP: &str = "setup";
+const KIND_PORTABLE: &str = "portable";
+const KIND_APPIMAGE: &str = "appimage";
+const KIND_DEB: &str = "deb";
+const KIND_RPM: &str = "rpm";
+const KIND_DMG: &str = "dmg";
+const KIND_ARCHIVE: &str = "archive";
+const KIND_UNKNOWN: &str = "unknown";
+
+/// 当前系统平台标识（`windows` / `linux` / `macos`）。
+fn host_platform() -> &'static str {
+    std::env::consts::OS
+}
+
+/// 当前 CPU 架构标识：`x64` / `arm64` / `x86` / `arm`。
+fn host_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        "x86" => "x86",
+        "arm" => "arm",
+        other => other,
+    }
+}
+
+/// Release 资产的平台 / 架构 / 形态，全部由文件名推断。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AssetInfo {
+    platform: &'static str,
+    arch: &'static str,
+    kind: &'static str,
+}
+
+fn infer_platform(lower: &str) -> &'static str {
+    if lower.ends_with(".exe") || lower.ends_with(".msi") {
+        "windows"
+    } else if lower.ends_with(".appimage")
+        || lower.ends_with(".deb")
+        || lower.ends_with(".rpm")
+    {
+        "linux"
+    } else if lower.ends_with(".dmg") || lower.ends_with(".pkg") {
+        "macos"
+    } else if lower.contains("windows") {
+        "windows"
+    } else if lower.contains("linux") {
+        "linux"
+    } else if lower.contains("macos") || lower.contains("osx") || lower.contains("darwin") {
+        "macos"
+    } else {
+        ""
+    }
+}
+
+fn infer_arch(lower: &str) -> &'static str {
+    if lower.contains("arm64") || lower.contains("aarch64") {
+        "arm64"
+    } else if lower.contains("x64") || lower.contains("x86_64") || lower.contains("amd64") {
+        "x64"
+    } else if lower.contains("x86") || lower.contains("i686") || lower.contains("i386") {
+        "x86"
+    } else {
+        // 未标注架构的资产（历史 Windows 安装包）按 x64 处理。
+        "x64"
+    }
+}
+
+fn classify_asset(name: &str) -> AssetInfo {
+    let lower = name.to_ascii_lowercase();
+    let kind = if lower.ends_with(".exe") {
+        if lower.contains("setup") {
+            KIND_SETUP
+        } else if lower.contains("portable") {
+            KIND_PORTABLE
+        } else {
+            KIND_UNKNOWN
+        }
+    } else if lower.ends_with(".msi") {
+        KIND_SETUP
+    } else if lower.ends_with(".appimage") {
+        KIND_APPIMAGE
+    } else if lower.ends_with(".deb") {
+        KIND_DEB
+    } else if lower.ends_with(".rpm") {
+        KIND_RPM
+    } else if lower.ends_with(".dmg") || lower.ends_with(".pkg") {
+        KIND_DMG
+    } else if lower.ends_with(".tar.gz")
+        || lower.ends_with(".tgz")
+        || lower.ends_with(".tar.xz")
+        || lower.ends_with(".zip")
+    {
+        KIND_ARCHIVE
+    } else {
+        KIND_UNKNOWN
+    };
+    AssetInfo {
+        platform: infer_platform(&lower),
+        arch: infer_arch(&lower),
+        kind,
+    }
+}
+
+/// 安装版（交给系统包管理器 / 安装器）支持的形态。
+fn installer_kind_supported(kind: &str, platform: &str) -> bool {
+    matches!(
+        (kind, platform),
+        (KIND_SETUP, "windows") | (KIND_DEB, "linux") | (KIND_RPM, "linux")
+    )
+}
+
+/// 便携版（启动器自替换）支持的形态。
+fn portable_kind_supported(kind: &str, platform: &str) -> bool {
+    matches!(
+        (kind, platform),
+        (KIND_PORTABLE, "windows") | (KIND_APPIMAGE, "linux")
+    )
+}
+
+fn installer_kind_hint() -> &'static str {
+    if cfg!(windows) {
+        "请选择安装版（setup）"
+    } else if cfg!(target_os = "linux") {
+        "请选择 .deb 或 .rpm 安装包"
+    } else {
+        "当前系统暂不支持自动安装"
+    }
+}
+
+fn portable_kind_hint() -> &'static str {
+    if cfg!(windows) {
+        "请选择便携版（portable）"
+    } else if cfg!(target_os = "linux") {
+        "请选择 AppImage 便携包"
+    } else {
+        "当前系统暂不支持自动替换"
+    }
+}
+
+/// 磁盘上真正可被替换的程序文件：Linux AppImage 内运行时 `current_exe`
+/// 指向临时挂载目录，真实文件是 `$APPIMAGE`；其余情况用 `current_exe`。
+fn self_program_path() -> Option<PathBuf> {
+    if let Some(appimage) = std::env::var_os("APPIMAGE").map(PathBuf::from) {
+        if appimage.is_file() {
+            return Some(appimage);
+        }
+    }
+    std::env::current_exe().ok()
+}
+
+fn same_file(left: &Path, right: &Path) -> bool {
+    let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    canonical(left) == canonical(right)
+}
+
 /// SHA256SUMS.txt（`<sha256>  <文件名>`，sha256sum 标准格式）里找资产的
 /// 哈希；格式不合法的行忽略。
 fn sha256_for_asset(sums: &str, asset_name: &str) -> Option<String> {
@@ -140,12 +301,15 @@ pub(crate) async fn check_for_update(app: tauri::AppHandle) -> Result<UpdateChec
         .chars()
         .take(1500)
         .collect();
-    // 只列当前发行版变体的资产（锁区版 ↔ cn-restricted，标准版 ↔ standard）。
+    // 只列当前发行版变体（锁区版 ↔ cn-restricted，标准版 ↔ standard）且
+    // 适用于当前平台与架构的资产（Linux 会同时列出 deb / rpm / AppImage）。
     let variant = if crate::region_lock_enabled() {
         "cn-restricted"
     } else {
         "standard"
     };
+    let platform = host_platform();
+    let arch = host_arch();
     let mut assets = Vec::new();
     let mut sums_text = String::new();
     if let Some(list) = value.get("assets").and_then(|v| v.as_array()) {
@@ -172,12 +336,16 @@ pub(crate) async fn check_for_update(app: tauri::AppHandle) -> Result<UpdateChec
                 continue;
             }
             if name.contains(variant) && !url.is_empty() {
-                assets.push(UpdateAsset {
-                    name,
-                    url,
-                    size,
-                    sha256: None,
-                });
+                let info = classify_asset(&name);
+                if info.platform == platform && info.arch == arch && info.kind != KIND_UNKNOWN {
+                    assets.push(UpdateAsset {
+                        name,
+                        url,
+                        size,
+                        sha256: None,
+                        kind: info.kind.to_string(),
+                    });
+                }
             }
         }
     }
@@ -209,7 +377,8 @@ pub(crate) async fn download_update(
     if !allowed {
         return Err("更新下载地址不在官方 Release 域名内".into());
     }
-    // 文件名只保留安全字符（资产名都是 `Aurora-Launcher-…-*.exe` 形态）。
+    // 文件名只保留安全字符（资产名都是
+    // `Aurora-Launcher-<版本>-<变体>-<平台>-<架构>.<扩展名>` 形态）。
     let safe_name: String = name
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || "-._".contains(*c))
@@ -532,8 +701,8 @@ pub(crate) fn open_update_folder(app: tauri::AppHandle) -> Result<(), String> {
         .map_err(|e| format!("无法打开目录：{e}"))
 }
 
-/// 校验更新包路径：必须位于更新目录内且是存在的 exe（文件名形态由调用方
-/// 按安装版 / 便携版分别约束）。
+/// 校验更新包路径：必须位于更新目录内，且文件名能被识别为当前平台的
+/// 更新包（安装版 / 便携版的形态由调用方进一步约束）。
 fn validate_update_package(dir: &Path, path: &str) -> Result<PathBuf, String> {
     let dir = dir
         .canonicalize()
@@ -544,66 +713,145 @@ fn validate_update_package(dir: &Path, path: &str) -> Result<PathBuf, String> {
     if !canonical.starts_with(&dir) {
         return Err("更新文件不在更新目录内".into());
     }
-    let is_exe = canonical
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.eq_ignore_ascii_case("exe"))
-        == Some(true);
-    if !is_exe {
-        return Err("更新文件不是可执行文件".into());
+    let name = canonical
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let info = classify_asset(&name);
+    if info.kind == KIND_UNKNOWN || info.platform.is_empty() {
+        return Err("更新文件格式无法识别".into());
+    }
+    if info.platform != host_platform() {
+        return Err(format!(
+            "该更新包适用于 {}，与当前系统不匹配",
+            info.platform
+        ));
     }
     Ok(canonical)
 }
 
-/// 安装版更新包：文件名带 `setup`（便携版是单文件，不能交给安装器覆盖）。
+/// 安装版更新包：Windows 是 `setup` exe，Linux 是 deb/rpm。
 fn validate_update_installer(dir: &Path, path: &str) -> Result<PathBuf, String> {
     let canonical = validate_update_package(dir, path)?;
     let name = canonical
         .file_name()
         .map(|n| n.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-    if !name.contains("setup") {
-        return Err("该文件不是安装版更新包，请选择安装版（setup）".into());
+    let info = classify_asset(&name);
+    if !installer_kind_supported(info.kind, host_platform()) {
+        return Err(format!(
+            "该文件不是当前系统可用的安装版更新包，{}",
+            installer_kind_hint()
+        ));
     }
     Ok(canonical)
 }
 
-/// 便携版更新包：文件名带 `portable`。
+/// 便携版更新包：Windows 是 `portable` exe，Linux 是 AppImage。
 fn validate_update_portable(dir: &Path, path: &str) -> Result<PathBuf, String> {
     let canonical = validate_update_package(dir, path)?;
     let name = canonical
         .file_name()
         .map(|n| n.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-    if !name.contains("portable") {
-        return Err("该文件不是便携版更新包，请选择便携版（portable）".into());
+    let info = classify_asset(&name);
+    if !portable_kind_supported(info.kind, host_platform()) {
+        return Err(format!(
+            "该文件不是当前系统可用的便携版更新包，{}",
+            portable_kind_hint()
+        ));
     }
     Ok(canonical)
 }
 
-/// 静默运行已校验的安装包完成更新：安装器就地覆盖旧版本（原安装位置、
-/// 快捷方式与注册项沿用），用户数据目录不随升级清理；`/R` 让安装完成后
-/// 自动重新拉起启动器。当前进程随后主动退出，释放主程序文件占用。
+/// 静默运行已校验的安装包完成更新：Windows 用 NSIS `/S /R` 就地覆盖旧
+/// 版本（原安装位置、快捷方式与注册项沿用）；Linux 用 pkexec 弹一次系统
+/// 授权，由 apt/dpkg（deb）或 dnf/rpm（rpm）安装并自动重启新版。用户数据
+/// 目录不随升级清理；当前进程随后主动退出，释放主程序文件占用。
 #[tauri::command]
 pub(crate) fn apply_update(app: tauri::AppHandle, path: String) -> Result<(), String> {
     let target = validate_update_installer(&updates_dir(&app)?, &path)?;
-    let mut command = std::process::Command::new(&target);
-    command.args(["/S", "/R"]);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        let mut command = std::process::Command::new(&target);
+        command.args(["/S", "/R"]);
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
+        command
+            .spawn()
+            .map_err(|e| format!("无法启动更新安装包：{e}"))?;
     }
-    command
-        .spawn()
-        .map_err(|e| format!("无法启动更新安装包：{e}"))?;
+    #[cfg(target_os = "linux")]
+    {
+        spawn_linux_package_install(&target)?;
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = &target;
+        return Err("当前系统暂不支持自动安装更新，请手动安装下载的更新包".into());
+    }
     let handle = app.clone();
     std::thread::spawn(move || {
         // 给安装器留出接管时间；静默模式下它也会主动结束仍在运行的旧进程。
         std::thread::sleep(std::time::Duration::from_millis(800));
         handle.exit(0);
     });
+    Ok(())
+}
+
+/// Linux 安装包（deb/rpm）：外层 shell 保持当前用户身份，只有包管理器
+/// 步骤经 pkexec 提权；安装成功后再拉起新版启动器。日志写到临时目录。
+#[cfg(target_os = "linux")]
+fn spawn_linux_package_install(package: &Path) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("无法定位当前程序：{e}"))?;
+    let pkexec_available = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("command -v pkexec >/dev/null 2>&1")
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false);
+    if !pkexec_available {
+        return Err("未找到 pkexec（polkit），无法弹出系统授权；请手动安装下载的更新包".into());
+    }
+    let name = package
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let install = if name.ends_with(".deb") {
+        "apt-get install -y -- \"$1\" || dpkg -i -- \"$1\""
+    } else {
+        "dnf install -y -- \"$1\" || rpm -Uvh --replacepkgs -- \"$1\""
+    };
+    let script = format!(
+        "sleep 2; pkexec sh -c '{install}' sh \"$1\"; rc=$?; \
+         if [ $rc -eq 0 ]; then exec \"$2\"; fi; exit $rc"
+    );
+    let mut command = std::process::Command::new("sh");
+    command
+        .arg("-c")
+        .arg(script)
+        .arg("aurora-update")
+        .arg(package)
+        .arg(&exe)
+        .stdin(std::process::Stdio::null());
+    match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(std::env::temp_dir().join("aurora-linux-update.log"))
+    {
+        Ok(file) => {
+            command.stdout(file.try_clone().map_err(|e| e.to_string())?);
+            command.stderr(file);
+        }
+        Err(_) => {
+            command.stdout(std::process::Stdio::null());
+            command.stderr(std::process::Stdio::null());
+        }
+    }
+    command
+        .spawn()
+        .map_err(|e| format!("无法启动系统安装程序：{e}"))?;
     Ok(())
 }
 
@@ -640,6 +888,8 @@ fn spawn_program(path: &Path, work_dir: Option<&Path>) -> std::io::Result<()> {
     if let Some(dir) = work_dir {
         command.current_dir(dir);
     }
+    // 不把旧 AppImage 的挂载环境变量带给新进程；新 AppImage 运行时自己会重设。
+    command.env_remove("APPIMAGE").env_remove("APPDIR");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -675,19 +925,20 @@ pub(crate) fn run_portable_update_helper(args: &[OsString]) -> Option<i32> {
     let download = PathBuf::from(download);
     let dest = PathBuf::from(dest);
     // 助手只允许替换自己所在的程序，防止被当作任意文件改名工具使用。
-    let targets_self = |current: &Path| -> bool {
-        let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        canonical(current) == canonical(&dest)
-    };
-    match std::env::current_exe() {
-        Ok(current) if targets_self(&current) => {}
-        _ => {
-            log_swap_event(&format!(
-                "便携版更新助手拒绝执行：目标不是当前程序（{}）",
-                dest.display()
-            ));
-            return Some(3);
-        }
+    // Linux AppImage 内运行时 current_exe 指向临时挂载目录，真实程序是
+    // `$APPIMAGE`，两者任一命中 dest 即可。
+    let current_ok = std::env::current_exe()
+        .map(|current| same_file(&current, &dest))
+        .unwrap_or(false)
+        || std::env::var_os("APPIMAGE")
+            .map(|path| same_file(Path::new(&path), &dest))
+            .unwrap_or(false);
+    if !current_ok {
+        log_swap_event(&format!(
+            "便携版更新助手拒绝执行：目标不是当前程序（{}）",
+            dest.display()
+        ));
+        return Some(3);
     }
     log_swap_event(&format!("便携版更新：替换 {}", dest.display()));
     // 旧启动器被要求 800ms 后退出；多等一会儿避免新旧实例的退出/启动
@@ -709,20 +960,20 @@ pub(crate) fn run_portable_update_helper(args: &[OsString]) -> Option<i32> {
     Some(0)
 }
 
-/// 便携版自更新：先把已校验的新版复制为 `<当前程序>.new`（目录不可写立即
-/// 报错，安装到 Program Files 的版本应改用安装版更新），再拉起自身替换
-/// 助手完成改名与重启，本进程随后退出。
+/// 便携版自更新（Windows portable exe / Linux AppImage）：先把已校验的
+/// 新版复制为 `<当前程序>.new`（目录不可写立即报错，装到系统目录的版本
+/// 应改用安装版更新），再拉起自身替换助手完成改名与重启，本进程随后退出。
 #[tauri::command]
 pub(crate) fn apply_portable_update(app: tauri::AppHandle, path: String) -> Result<(), String> {
     let download = validate_update_portable(&updates_dir(&app)?, &path)?;
-    let dest = std::env::current_exe().map_err(|e| format!("无法定位当前程序：{e}"))?;
+    let dest = self_program_path().ok_or_else(|| "无法定位当前程序".to_string())?;
     if download == dest {
         return Err("更新文件与当前程序相同".into());
     }
     let staged = with_suffix(&dest, ".new");
     let _ = std::fs::remove_file(&staged);
     std::fs::copy(&download, &staged).map_err(|e| {
-        format!("无法写入当前程序目录（{e}）。安装版请改用安装版更新包（setup），便携版请确认程序目录可写")
+        format!("无法写入当前程序目录（{e}）。安装版请改用对应的安装包，便携版请确认程序目录可写")
     })?;
     let expected = std::fs::metadata(&download)
         .map_err(|e| format!("更新文件不可用：{e}"))?
@@ -733,6 +984,16 @@ pub(crate) fn apply_portable_update(app: tauri::AppHandle, path: String) -> Resu
     if staged_len != expected {
         let _ = std::fs::remove_file(&staged);
         return Err("新版程序写入不完整（磁盘空间不足？），请重试".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(error) =
+            std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
+        {
+            let _ = std::fs::remove_file(&staged);
+            return Err(format!("无法设置新版程序执行权限：{error}"));
+        }
     }
     let mut command = std::process::Command::new(&dest);
     command.arg(PORTABLE_SWAP_FLAG).arg(&download).arg(&dest);
@@ -759,7 +1020,7 @@ pub(crate) fn apply_portable_update(app: tauri::AppHandle, path: String) -> Resu
 /// 删除（替换助手自身还占用着该文件，需等它退出后再删）。
 pub(crate) fn cleanup_portable_update_leftovers() {
     std::thread::spawn(|| {
-        let Ok(exe) = std::env::current_exe() else {
+        let Some(exe) = self_program_path() else {
             return;
         };
         let old = with_suffix(&exe, ".old");
@@ -1098,6 +1359,78 @@ mod update_tests {
             b"new-version"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classify_assets_by_platform_arch_kind() {
+        let win_setup = classify_asset("Aurora-Launcher-0.7.4.4-standard-x64-setup.exe");
+        assert_eq!(win_setup.platform, "windows");
+        assert_eq!(win_setup.arch, "x64");
+        assert_eq!(win_setup.kind, KIND_SETUP);
+
+        let win_portable = classify_asset("Aurora-Launcher-0.7.4.3-standard-portable.exe");
+        assert_eq!(win_portable.platform, "windows");
+        assert_eq!(win_portable.arch, "x64");
+        assert_eq!(win_portable.kind, KIND_PORTABLE);
+
+        let cn_portable = classify_asset("Aurora-Launcher-0.7.4.4-cn-restricted-portable.exe");
+        assert_eq!(cn_portable.kind, KIND_PORTABLE);
+
+        let arm_portable = classify_asset("Aurora-Launcher-0.7.4.4-standard-windows-arm64-portable.exe");
+        assert_eq!(arm_portable.platform, "windows");
+        assert_eq!(arm_portable.arch, "arm64");
+
+        let appimage = classify_asset("Aurora-Launcher-0.7.4.4-standard-linux-x64.AppImage");
+        assert_eq!(appimage.platform, "linux");
+        assert_eq!(appimage.arch, "x64");
+        assert_eq!(appimage.kind, KIND_APPIMAGE);
+
+        let deb = classify_asset("Aurora-Launcher-0.7.4.4-cn-restricted-linux-x64.deb");
+        assert_eq!(deb.platform, "linux");
+        assert_eq!(deb.arch, "x64");
+        assert_eq!(deb.kind, KIND_DEB);
+
+        let rpm = classify_asset("Aurora-Launcher-0.7.4.4-standard-linux-aarch64.rpm");
+        assert_eq!(rpm.platform, "linux");
+        assert_eq!(rpm.arch, "arm64");
+        assert_eq!(rpm.kind, KIND_RPM);
+
+        let dmg = classify_asset("Aurora-Launcher-0.7.4.4-standard-macos-arm64.dmg");
+        assert_eq!(dmg.platform, "macos");
+        assert_eq!(dmg.arch, "arm64");
+        assert_eq!(dmg.kind, KIND_DMG);
+
+        let archive = classify_asset("Aurora-Launcher-0.7.4.4-standard-linux-x64.tar.gz");
+        assert_eq!(archive.platform, "linux");
+        assert_eq!(archive.kind, KIND_ARCHIVE);
+
+        let unknown = classify_asset("SHA256SUMS.txt");
+        assert_eq!(unknown.kind, KIND_UNKNOWN);
+        assert!(unknown.platform.is_empty());
+    }
+
+    #[test]
+    fn installer_and_portable_kinds_are_platform_specific() {
+        assert!(installer_kind_supported(KIND_SETUP, "windows"));
+        assert!(!installer_kind_supported(KIND_PORTABLE, "windows"));
+        assert!(installer_kind_supported(KIND_DEB, "linux"));
+        assert!(installer_kind_supported(KIND_RPM, "linux"));
+        assert!(!installer_kind_supported(KIND_APPIMAGE, "linux"));
+        assert!(!installer_kind_supported(KIND_SETUP, "linux"));
+        assert!(!installer_kind_supported(KIND_DEB, "windows"));
+        assert!(!installer_kind_supported(KIND_DMG, "macos"));
+
+        assert!(portable_kind_supported(KIND_PORTABLE, "windows"));
+        assert!(portable_kind_supported(KIND_APPIMAGE, "linux"));
+        assert!(!portable_kind_supported(KIND_DEB, "linux"));
+        assert!(!portable_kind_supported(KIND_APPIMAGE, "windows"));
+        assert!(!portable_kind_supported(KIND_SETUP, "windows"));
+    }
+
+    #[test]
+    fn host_identifiers_are_canonical() {
+        assert!(matches!(host_platform(), "windows" | "linux" | "macos"));
+        assert!(matches!(host_arch(), "x64" | "arm64" | "x86" | "arm"));
     }
 
     #[test]

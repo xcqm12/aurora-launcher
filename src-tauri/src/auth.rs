@@ -1,6 +1,6 @@
-use crate::{
-    data_dir, dpapi_decrypt, dpapi_encrypt, http_client, read_settings, unix_now, write_settings,
-};
+use crate::{data_dir, http_client, read_settings, unix_now, write_settings};
+#[cfg(windows)]
+use crate::{dpapi_decrypt, dpapi_encrypt};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::fs;

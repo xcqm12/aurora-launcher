@@ -818,10 +818,13 @@ fn spawn_linux_package_install(package: &Path) -> Result<(), String> {
         .file_name()
         .map(|n| n.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
+    // 小版本号（0.7.4.4）进不了包版本（tauri 要求 semver，始终是 0.7.4），
+    // apt / dnf 会按「版本没变」判定已是最新而跳过，所以先强制安装给定文件，
+    // 依赖不满足时再交给包管理器补齐。
     let install = if name.ends_with(".deb") {
-        "apt-get install -y -- \"$1\" || dpkg -i -- \"$1\""
+        "dpkg -i -- \"$1\" || apt-get install -y -f -- \"$1\""
     } else {
-        "dnf install -y -- \"$1\" || rpm -Uvh --replacepkgs -- \"$1\""
+        "rpm -Uvh --replacepkgs -- \"$1\" || dnf install -y -- \"$1\""
     };
     let script = format!(
         "sleep 2; pkexec sh -c '{install}' sh \"$1\"; rc=$?; \

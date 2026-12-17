@@ -42,14 +42,8 @@ const args = [
 if (variant === "cn") {
   args.push("--config", path.join("src-tauri", "tauri.cn.conf.json"));
 }
-// 安装包版本跟随 tag 全量版本（0.7.4.4）。Linux 的 deb/rpm 由包管理器按
-// 版本大小判断是否升级，若始终停在 0.7.4，在线更新会被「已是最新版本」
-// 跳过；Windows 的「应用和功能」也借此显示真实小版本。
-const bundleVersion = (process.env.AURORA_BUILD_VERSION || "").replace(/^v/, "");
-if (/^\d+\.\d+\.\d+(\.\d+)?$/.test(bundleVersion)) {
-  args.push("--config", JSON.stringify({ version: bundleVersion }));
-  console.log(`Bundle version: ${bundleVersion}`);
-}
+// 包版本只能是大版本号（tauri 要求 semver，四段 tag 会被拒），deb/rpm 的
+// 同版本覆盖由 update.rs 的强制安装命令负责。
 console.log(`Building ${variant} variant...`);
 const result = spawnSync(process.execPath, args, { stdio: "inherit", env });
 process.exit(result.status ?? 1);

@@ -26,7 +26,7 @@
 
 ## 引言
 
-本章节聚焦 Aurora 启动器的在线更新能力：用户在「设置→关于」界面点击「检查更新」后，前端通过 Tauri 命令调用 `update.rs`；后端请求 GitHub 最新版本 Release、解析 JSON、执行四段版本号全量比较，并返回当前版本、最新版本、是否可升级、Release 说明和资产列表。下载过程支持断点续传与 SHA256 校验，安装包执行后静默覆盖旧版本并重启启动器。
+本章节聚焦 Aurora 启动器的在线更新能力：用户在「设置→关于」界面点击「检查更新」后，前端通过 Tauri 命令调用 `update.rs`；后端请求 GitHub 最新版本 Release、解析 JSON、按平台与架构筛选匹配资产、执行四段版本号全量比较，并返回当前版本、最新版本、是否可升级、Release 说明和可用安装包列表。下载过程支持断点续传与 SHA256 校验，安装版下载完成后自动运行安装器；Linux 上同时列出 deb / rpm / AppImage 三种安装包形态，供后续选择。
 
 需要特别指出：仓库中并未实现 `AURORA_VERSION` 或 `AURORA_BUILD_TIMESTAMP` 注入逻辑；实际使用的构建期环境变量是 `AURORA_BUILD_VERSION`（由 `option_env!` 在运行时读取）以及编译期常量 `CARGO_PKG_VERSION`。若未来改用 `AURORA_VERSION` / `AURORA_BUILD_TIMESTAMP`，应同步修改版本读取函数，而不改变现有的比较算法。
 
@@ -43,7 +43,9 @@ flowchart TD
     Cmd --> GHAPI["lib.rs: github_api_request()"]
     GHAPI --> Release["GitHub Releases API"]
     Release --> JSON["tag_name / body / assets"]
-    JSON --> Compare["version_newer()"]
+    JSON --> Classify["classify_asset()"]
+    Classify --> Filter["platform==host_platform()<br/>arch==host_arch()<br/>kind!=unknown"]
+    Filter --> Compare["version_newer()"]
     Compare --> Result["UpdateCheck"]
     UI -- "收到结果" --> Notice{"有更新？"}
     Notice -->|是| Install["download_update()<br/>apply_update()"]
@@ -64,21 +66,29 @@ flowchart TD
 
 ## 核心组件
 
-更新模块以四个导出结构和三个主要函数为中心：
+更新模块以四个导出结构和多个辅助判断函数为中心：
 
 | 类型 | 位置 | 用途 |
 |---|---|---|
-| `UpdateAsset` | `update.rs` | 单个安装包的名称、下载地址、大小与可选 SHA256 |
+| `UpdateAsset` | `update.rs` | 单个安装包的名称、下载地址、大小、可选 SHA256 与 `kind` |
 | `UpdateCheck` | `update.rs` | 一次更新检查的完整响应 |
 | `UpdateDownload` | `update.rs` | 下载完成后的本地路径、哈希与字节数 |
 | `UpdateProgress` | `update.rs` | 流式上传至前端的进度事件 |
+| `AssetInfo` | `update.rs` | 内部结构，保存资产推断出的平台、架构与 `kind` |
 | `build_version()` | `update.rs` | 取 `AURORA_BUILD_VERSION`，回退 `CARGO_PKG_VERSION` |
 | `parse_version()` | `update.rs` | 按 `.` 分段解析为非负整数 |
 | `version_newer()` | `update.rs` | 四段版本号逐段比较 |
 | `sha256_for_asset()` | `update.rs` | 从 `SHA256SUMS.txt` 匹配文件名 |
-| `check_for_update()` | `update.rs` | 请求最新 Release、过滤变体、组装结果 |
+| `classify_asset()` | `update.rs` | 由资产文件名推断 `platform` / `arch` / `kind` |
+| `infer_platform()` | `update.rs` | 按扩展名与关键字映射目标平台 |
+| `infer_arch()` | `update.rs` | 按关键字映射 CPU 架构，未标注时默认 `x64` |
+| `host_platform()` | `update.rs` | 当前系统平台（`windows` / `linux` / `macos`） |
+| `host_arch()` | `update.rs` | 当前 CPU 架构（`x64` / `arm64` / `x86` / `arm`） |
+| `installer_kind_supported()` | `update.rs` | 判断安装包形态是否在对应平台上受支持 |
+| `portable_kind_supported()` | `update.rs` | 判断便携包形态是否在对应平台上受支持 |
+| `check_for_update()` | `update.rs` | 请求最新 Release、过滤变体、按平台架构筛选、组装结果 |
 | `download_update()` | `update.rs` | 校验域名与文件名、断点续传下载、校验哈希 |
-| `apply_update()` | `update.rs` | 运行安装包 `/S /R` 并退出主进程 |
+| `apply_update()` | `update.rs` | 运行安装包并退出主进程 |
 
 `build_version()` 优先使用构建时注入的 `AURORA_BUILD_VERSION`，去除首字符 `v`，为空时再使用编译期常量 `CARGO_PKG_VERSION`。这种设计保证了 CI 打 tag 时用 tag 版本参与比较，避免大版本号不变、小版本持续递增时被错误地判定为“已是最新”。
 
@@ -86,11 +96,13 @@ flowchart TD
 
 **本节来源**
 - [update.rs:20-45](file://src-tauri/src/update.rs#L20-L45)
-- [update.rs:50-75](file://src-tauri/src/update.rs#L50-L75)
+- [update.rs:46-52](file://src-tauri/src/update.rs#L46-L52)
+- [update.rs:56-75](file://src-tauri/src/update.rs#L56-L75)
+- [update.rs:100-205](file://src-tauri/src/update.rs#L100-L205)
 
 ## 架构总览
 
-更新流程跨越前端、Tauri IPC、外部 HTTP 和网络资源四类参与者。
+更新流程跨越前端、Tauri IPC、外部 HTTP 和网络资源四类参与者。其中资产筛选新增了对平台、架构与安装包形态三键位的同时匹配。
 
 ```mermaid
 graph TB
@@ -107,6 +119,10 @@ graph TB
         BuildVer["build_version()"]
         Compare["version_newer()"]
         SumMatcher["sha256_for_asset()"]
+        Classify["classify_asset()"]
+        InferPlat["infer_platform()"]
+        InferArch["infer_arch()"]
+        HostInfo["host_platform() / host_arch()"]
     end
 
     subgraph Network["外部服务"]
@@ -117,7 +133,7 @@ graph TB
 
     subgraph Disk["本地磁盘"]
         Updates["data_dir/updates/"]
-        Installer[".exe"]
+        Installer[".exe / .deb / .rpm / .dmg"]
         Part[".part"]
     end
 
@@ -128,8 +144,16 @@ graph TB
     CheckCmd --> Releases
     Releases --> Sums
     Releases --> Assets
-    Assets --> DownloadCmd
+    Assets --> Classify
+    Classify --> InferPlat
+    Classify --> InferArch
+    CheckCmd --> HostInfo
+    InferPlat --> Filter{"platform == host_platform() ?"}
+    InferArch --> Filter
+    HostInfo --> Filter
+    Filter -->|"三者都匹配"| Assets
     Sums --> SumMatcher
+    Assets --> DownloadCmd
     DownloadCmd --> Updates
     Updates --> Installer
     Installer --> ApplyCmd
@@ -138,7 +162,7 @@ graph TB
 ```
 
 **图表来源**
-- [update.rs:100-200](file://src-tauri/src/update.rs#L100-L200)
+- [update.rs:100-205](file://src-tauri/src/update.rs#L100-L205)
 - [lib.rs:346-390](file://src-tauri/src/lib.rs#L346-L390)
 - [App.tsx:3600-3655](file://src/App.tsx#L3600-L3655)
 
@@ -157,18 +181,110 @@ graph TB
 7. 取出 `html_url` 作为发布页地址；
 8. 截取 `body` 的前 1500 个字符作为更新说明；
 9. 根据 `region_lock_enabled()` 决定筛选标准：国内受限版筛选含 `cn-restricted` 的资产，否则筛选 `standard`；
-10. 遍历 `assets`，先收集 `SHA256SUMS.txt` 的下载地址并单独拉取，再保留同变体的安装包资产；
-11. 为每个资产从 `SHA256SUMS.txt` 查找对应行并提取 64 位十六进制哈希；
-12. 调用 `version_newer(&latest, &current)` 判断是否有新版本；
-13. 返回 `UpdateCheck`。
+10. 遍历 `assets`，先收集 `SHA256SUMS.txt` 的下载地址并单独拉取；
+11. 保留同时满足三项条件的资产：文件名包含变体关键词、且 `info.platform == host_platform()`、且 `info.arch == host_arch()`、且 `info.kind != KIND_UNKNOWN`；
+12. 为每个资产从 `SHA256SUMS.txt` 查找对应行并提取 64 位十六进制哈希；
+13. 调用 `version_newer(&latest, &current)` 判断是否有新版本；
+14. 返回 `UpdateCheck`。
 
 前端收到结果后显示差异提示文案：有新版本时提示具体目标版本和当前版本，否则提示已是最新版本。下载阶段通过事件 `update-progress` 推送 `filename`、已下载字节和总字节。
 
 **本节来源**
 - [update.rs:100-196](file://src-tauri/src/update.rs#L100-L196)
+- [update.rs:300-360](file://src-tauri/src/update.rs#L300-L360)
 - [api.ts:357](file://src/api.ts#L357)
 - [App.tsx:3606-3612](file://src/App.tsx#L3606-L3612)
 - [App.tsx:3647-3655](file://src/App.tsx#L3647-L3655)
+
+### 资产分类与平台/架构推断
+
+资产的「平台 + 架构 + 发行形态」全部由文件名推断，不再依赖任何外部元数据。核心入口是 `classify_asset(name)`，它会先把文件名转成小写，然后依次判断扩展名与关键字，确定 `kind`；最后把平台交给 `infer_platform()`、架构交给 `infer_arch()` 填充。
+
+`infer_platform()` 的判定优先级如下：
+
+| 判定顺序 | 条件 | 返回 |
+|---|---|---|
+| 1 | 以 `.exe` 或 `.msi` 结尾 | `windows` |
+| 2 | 以 `.appimage`、`.deb` 或 `.rpm` 结尾 | `linux` |
+| 3 | 以 `.dmg` 或 `.pkg` 结尾 | `macos` |
+| 4 | 文件名包含 `windows` | `windows` |
+| 5 | 文件名包含 `linux` | `linux` |
+| 6 | 文件名包含 `macos`、`osx` 或 `darwin` | `macos` |
+| 7 | 以上都不匹配 | 空字符串（不参与后续筛选） |
+
+`infer_arch()` 只识别三类标记，其余一律回退到 `x64`：
+
+| 判定顺序 | 条件 | 返回 |
+|---|---|---|
+| 1 | 包含 `arm64` 或 `aarch64` | `arm64` |
+| 2 | 包含 `x64`、`x86_64` 或 `amd64` | `x64` |
+| 3 | 包含 `x86`、`i686` 或 `i386` | `x86` |
+| 4 | 以上都不匹配 | `x64` |
+
+这里第 4 条的历史语义是：没有明确标注架构的旧版 Windows 安装包默认为 `x64`。
+
+`classify_asset()` 把上述两项组合为 `AssetInfo { platform, arch, kind }`，其中 `kind` 取值包括 `setup`、`portable`、`appimage`、`deb`、`rpm`、`dmg`、`archive` 与 `unknown`。所有已知扩展名都以 `.tar.gz` / `.tgz` / `.tar.xz` / `.zip` 归档为 `archive`，其他未知扩展统一归为 `unknown`——这是被过滤掉的关键标志。
+
+### 平台/架构匹配与未知态过滤
+
+`check_for_update()` 在遍历资产前先通过 `host_platform()` 与 `host_arch()` 采集本机信息：
+
+- `host_platform()` 直接取自 `std::env::consts::OS`，结果为 `windows` / `linux` / `macos` 之一；
+- `host_arch()` 将 `x86_64` 归一化为 `x64`、`aarch64` 归一化为 `arm64`、`x86` 与 `arm` 原样返回，其它值透传。
+
+随后在循环内对每个资产调用 `classify_asset(&name)`，仅当以下三条全部成立时才加入候选列表：
+
+1. `name.contains(variant)` —— 文件名含 `standard` 或 `cn-restricted`，与区域锁变体一致；
+2. `info.platform == platform` —— 平台必须与本机完全相同；
+3. `info.arch == arch` —— 架构必须与本机完全相同；
+4. `info.kind != KIND_UNKNOWN` —— 未知安装包形态一律拒绝。
+
+这意味着无头元数据的归档制品不会被误当作可直接运行的安装包，而 Linux 下会同时输出 `.deb`、`.rpm`、`.AppImage`（同变体同架构），为后续手动选择留出空间。
+
+安装与替换路径也复用这套推断：`apply_update()` 通过 `installer_kind_supported(kind, host_platform())` 只放行 `(setup, windows)`、`(deb, linux)`、`(rpm, linux)`；而便携更新分支通过 `portable_kind_supported()` 放行对应的便携包形式。两者均以主机平台和推断结果双重约束。
+
+```mermaid
+flowchart TD
+    Name["资产文件名"] --> Lower["转小写"]
+    Lower --> Ext{"扩展名？"}
+    Ext -->|.exe| EXE{"含 setup ?"}
+    EXE -->|是| KS["KIND_SETUP"]
+    EXE -->|否| KP["KIND_PORTABLE"]
+    Ext -->|.msi| KM["KIND_SETUP"]
+    Ext -->|.appimage| KA["KIND_APPIMAGE"]
+    Ext -->|.deb| KD["KIND_DEB"]
+    Ext -->|.rpm| KR["KIND_RPM"]
+    Ext -->|.dmg / .pkg| KDM["KIND_DMG"]
+    Ext -->|tar.gz / tgz / tar.xz / zip| KAR["KIND_ARCHIVE"]
+    Ext -->|其他| KU["KIND_UNKNOWN"]
+
+    Lower --> Plat["infer_platform()"]
+    Lower --> Arch["infer_arch()"]
+    Plat --> Info["AssetInfo { platform, arch, kind }"]
+    Arch --> Info
+    KS --> Info
+    KP --> Info
+    KM --> Info
+    KA --> Info
+    KD --> Info
+    KR --> Info
+    KDM --> Info
+    KAR --> Info
+    KU --> Info
+
+    Info --> Check{"platform == host_platform()<br/>&& arch == host_arch()<br/>&& kind != unknown"}
+    Check -->|是| Keep["加入 UpdateAsset.assets"]
+    Check -->|否| Drop["丢弃"]
+```
+
+**图表来源**
+- [update.rs:101-205](file://src-tauri/src/update.rs#L101-L205)
+- [update.rs:311-360](file://src-tauri/src/update.rs#L311-L360)
+
+**本节来源**
+- [update.rs:101-205](file://src-tauri/src/update.rs#L101-L205)
+- [update.rs:311-360](file://src-tauri/src/update.rs#L311-L360)
+- [update.rs:720-760](file://src-tauri/src/update.rs#L720-L760)
 
 ### GitHub Release 拉取与 JSON 解析
 
@@ -306,7 +422,7 @@ sequenceDiagram
 | `browser_download_url` | `string` | 浏览器直接下载地址 |
 | `size` | `integer` | 字节数 |
 
-服务端返回的 `prerelease` 标志未被用于跳过比较，真正影响筛选的是资产文件名是否包含所选变体标记。
+服务端返回的 `prerelease` 标志未被用于跳过比较，真正影响筛选的是资产文件名是否包含所选变体标记，以及 `classify_asset()` 推断出的平台、架构与形态是否与本机一致。
 
 ```mermaid
 classDiagram
@@ -315,6 +431,13 @@ classDiagram
         +String url
         +u64 size
         +Option~String~ sha256
+        +String kind
+    }
+
+    class AssetInfo {
+        +&str platform
+        +&str arch
+        +&str kind
     }
 
     class UpdateCheck {
@@ -339,10 +462,12 @@ classDiagram
     }
 
     UpdateCheck "1" o--> "*" UpdateAsset : "包含"
+    UpdateAsset "1" --> "1" AssetInfo : "由 classify_asset() 推导"
 ```
 
 **图表来源**
 - [update.rs:20-45](file://src-tauri/src/update.rs#L20-L45)
+- [update.rs:116-205](file://src-tauri/src/update.rs#L116-L205)
 
 ### 下载、校验与安装
 
@@ -361,7 +486,7 @@ classDiagram
 9. 完成后与 `SHA256SUMS.txt` 中的期望值比较；
 10. 校验通过后把 `.part` 重命名为最终安装包。
 
-`apply_update()` 再次校验目标路径必须在更新目录内、必须是 `.exe`、文件名须含 `setup`。便携版不含 `setup`，因此会拒绝自动更新并提示手动替换。Windows 下以无窗口方式创建子进程，并传参 `/S /R`：前者静默安装，后者安装后自动重启启动器。主进程在新进程拉起后休眠 800 毫秒再主动退出，释放原安装文件的占用。
+`apply_update()` 再次校验目标路径必须在更新目录内，并根据 `installer_kind_supported()` 判断是否走安装器路径（Windows 静默 NSIS、Linux 经 pkexec 授权后用 apt/dpkg 或 dnf/rpm 安装）。同时检测便携版：Windows exe / Linux AppImage 由启动器自身带参数拉起替换助手，先备份为 `*.old`，新版顶替原位后自动拉起，旧文件在下次启动时清理。无法自动更新的便携版会提示退出后手动替换。
 
 ```mermaid
 sequenceDiagram
@@ -385,11 +510,11 @@ sequenceDiagram
     alt 不匹配
         Cmd-->>UI: 返回错误，删除 part 与产物
     else 匹配
-        Cmd->>FS: 重命名为 exe
+        Cmd->>FS: 重命名为最终安装包
         Cmd-->>UI: 成功
         UI->>Inst: 传入安装路径
-        Inst->>Inst: 验证 setup exe
-        Inst-->>UI: 静默执行并退出主进程
+        Inst->>Inst: 校验 installer/portable kind
+        Inst-->>UI: 静默执行并按平台安装或替换
     end
 ```
 
@@ -418,8 +543,10 @@ sequenceDiagram
 | 下载超过 512 MiB | 中断并结束 chunk 循环 | “更新文件超过 512 MiB 安全上限” |
 | 连续 5 次都失败 | 累积最后一次错误 | “更新下载失败（已尝试 5 次）：<最后错误>” |
 | SHA256 不匹配 | 删除 `.part` 与最终产物 | “更新文件 SHA256 校验失败（期望…，实际…）” |
-| 目标文件不是 `setup` exe | 拒绝 | “便携版不支持自动更新，请退出启动器后手动替换文件” |
+| 目标文件不是受支持的 kind | 拒绝 | 见下方各分支文案 |
 | 无法启动安装包 | 返回错误 | “无法启动更新安装包：<原始错误>” |
+
+资产推断层面的差异体现在平台/架构不匹配与未知 `kind` 上：当资产的平台、架构或形态与本机不符时，该资产直接跳过，不会出现在 `UpdateCheck.assets` 中，也不会向用户上报错误；只有所有条件全部满足才会列入。这解释了为什么某些 Release 在其他机器上能看到更多安装包。
 
 当前代码未针对“全球网络不可达”单独给出离线提示，用户看到的是统一的 “无法访问 GitHub Release” 错误。因此建议在前端统一捕获 `checkForUpdate()` 的错误，并显示中文提示：网络连接、GitHub 不可达、接口限流、最新发布信息缺失等分支。
 
@@ -430,6 +557,7 @@ sequenceDiagram
 - [update.rs:200-260](file://src-tauri/src/update.rs#L200-L260)
 - [update.rs:316-430](file://src-tauri/src/update.rs#L316-L430)
 - [update.rs:520-600](file://src-tauri/src/update.rs#L520-L600)
+- [update.rs:720-760](file://src-tauri/src/update.rs#L720-L760)
 - [App.tsx:3606-3612](file://src/App.tsx#L3606-L3612)
 - [App.tsx:3647-3655](file://src/App.tsx#L3647-L3655)
 
@@ -447,6 +575,7 @@ graph LR
     Update --> Data["lib.rs : data_dir"]
     Update --> Client["lib.rs : http_client / github_api_request"]
     Update --> Region["lib.rs : region_lock_enabled"]
+    Update --> Consts["std::env::consts<br/>OS / ARCH"]
     Cargo["Cargo.toml"] --> Update
     Build["build.rs"] --> Update
     Variant["build-variant.mjs"] --> Build
@@ -454,6 +583,7 @@ graph LR
 
 **图表来源**
 - [update.rs:1-15](file://src-tauri/src/update.rs#L1-L15)
+- [update.rs:101-115](file://src-tauri/src/update.rs#L101-L115)
 - [Cargo.toml:13-27](file://src-tauri/Cargo.toml#L13-L27)
 - [build.rs:1-7](file://src-tauri/build.rs#L1-L7)
 - [build-variant.mjs:1-39](file://scripts/build-variant.mjs#L1-L39)
@@ -465,12 +595,14 @@ graph LR
 3. **限流与 Token 注入耦合**：`github_api_request()` 只在 `AURORA_GITHUB_TOKEN` 存在时添加授权头，不修改日志和持久化配置。
 4. **包元信息与发布配置重复**：`src-tauri/Cargo.toml` 和 `tauri.conf.json` 各自声明 `0.7.3`，需要同步维护。
 5. **缓存失效耦合**：`build.rs` 的 `rerun-if-env-changed` 只有两处；新增构建环境变量需手动补充。
+6. **主机信息推断耦合**：`host_platform()` / `host_arch()` 依赖 `std::env::consts::OS` / `ARCH`，而非跨平台运行时探测；因此资产名的平台与架构后缀必须与编译器目标严格一致，否则 `classify_asset()` 推出来的平台/架构无法匹配 `host_*()` 的结果。
+7. **未知 `kind` 即拒绝**：`classify_asset()` 对未知扩展名统一返回 `KIND_UNKNOWN`，并在检查环节被 `kind != KIND_UNKNOWN` 过滤掉，形成一道额外的输入保护。
 
 **本节来源**
 - [update.rs:46-52](file://src-tauri/src/update.rs#L46-L52)
-- [update.rs:145-150](file://src-tauri/src/update.rs#L145-L150)
-- [lib.rs:363-390](file://src-tauri/src/lib.rs#L363-L390)
-- [lib.rs:404-410](file://src-tauri/src/lib.rs#L404-L410)
+- [update.rs:101-205](file://src-tauri/src/update.rs#L101-L205)
+- [update.rs:311-360](file://src-tauri/src/update.rs#L311-L360)
+- [update.rs:720-760](file://src-tauri/src/update.rs#L720-L760)
 - [Cargo.toml:1-37](file://src-tauri/Cargo.toml#L1-L37)
 - [tauri.conf.json:1-8](file://src-tauri/tauri.conf.json#L1-L8)
 
@@ -487,6 +619,7 @@ graph LR
 | 连接超时 | 下载客户端保留 15 秒 | 避免长时间挂起 |
 | 重试 | 指数倍延时，最多 5 次 | 对抗瞬时抖动 |
 | 流式哈希 | 256 KiB 缓冲区滚动累加 | 内存恒定，适合几百 MB 的安装包 |
+| 资产分类 | 每次 O(文件名长度)，只做大小写转换与模式匹配 | 极快，不构成瓶颈 |
 
 ### 安全边界
 
@@ -497,18 +630,20 @@ graph LR
 3. 文件名不能为空或以点开头；
 4. 临时文件写入到固定的 `data_dir/updates` 子目录；
 5. 安装前校验目标必须以更新目录为根；
-6. 扩展名必须为 `exe`；
-7. 文件名必须包含 `setup`；
+6. 扩展名必须为 `exe`（安装器路径）或符合便携包约定；
+7. 文件名必须包含 `setup`（安装器路径）；
 8. 大小限制 512 MiB；
 9. 校验 SHA256 后才重命名产出；
-10. 便携版因不含 `setup` 而拒绝自动覆盖。
+10. 便携版因不含 `setup` 而拒绝自动覆盖；
+11. 资产必须由 `classify_asset()` 推断出合法的 `platform`、`arch` 与 `kind != unknown` 才会出现在结果集。
 
-这些约束共同防止攻击者通过修改配置文件诱导启动器下载和运行任意路径上的程序。
+这些约束共同防止攻击者通过修改配置文件诱导启动器下载和运行任意路径上的程序。尤其第 11 条新增的三重匹配，使得即使上游 Release 混入异构平台的资产，也不会泄露给不匹配的本机用户。
 
 **本节来源**
 - [update.rs:200-260](file://src-tauri/src/update.rs#L200-L260)
 - [update.rs:260-430](file://src-tauri/src/update.rs#L260-L430)
 - [update.rs:520-560](file://src-tauri/src/update.rs#L520-L560)
+- [update.rs:116-205](file://src-tauri/src/update.rs#L116-L205)
 - [lib.rs:346-380](file://src-tauri/src/lib.rs#L346-L380)
 
 ## 故障排查指南
@@ -520,19 +655,24 @@ graph LR
 | 始终提示已是最新 | 对比 `CARGO_PKG_VERSION`、`AURORA_BUILD_VERSION` 与 GitHub `tag_name` | 确认 CI 确实更新了 `AURORA_BUILD_VERSION`，并确保重新构建了 Rust 代码 |
 | CI 复用 rust-cache 后版本号不更新 | 查看 `build.rs` 中的 `rerun-if-env-changed` | 为新增环境变量补齐重建指令 |
 | 检测到新版本但没有资产 | 检查 `AURORA_REGION_LOCK` 是否与资产名中的 `standard` 或 `cn-restricted` 一致 | 调整环境变量或发布产物命名 |
+| 检测到新版本但资产列表中缺少某平台产物 | 核对 `classify_asset()` 推断的平台/架构/`kind` 是否与本机匹配 | 确认资产名后缀（如 `windows-x64`、`linux-aarch64.rpm`）准确无误 |
 | 下载卡在等待 | 观察是否处于 600 秒专用超时或重试 | 检查慢速链路、代理吞吐和断点续传兼容性 |
 | SHA256 校验失败 | 核对 `SHA256SUMS.txt` 与实际文件 | 删除 `updates/` 残留后重新下载 |
 | 自动更新被拒绝 | 文件名是否含 `setup`，路径是否在更新目录 | 便携版改手动替换 |
 | 安装后未重启 | 检查安装包参数是否包含 `/R` | 确认 `apply_update()` 正常派生子进程并退出主进程 |
+| Linux 上资产数量多于预期 | 同变体同架构可能同时命中 `.deb`、`.rpm` 与 `.AppImage` | 属预期行为，由 `installer_kind_supported` / `portable_kind_supported` 分流 |
 
 **本节来源**
 - [update.rs:107-196](file://src-tauri/src/update.rs#L107-L196)
 - [update.rs:200-430](file://src-tauri/src/update.rs#L200-L430)
 - [update.rs:520-600](file://src-tauri/src/update.rs#L520-L600)
+- [update.rs:720-760](file://src-tauri/src/update.rs#L720-L760)
 - [build.rs:1-7](file://src-tauri/build.rs#L1-L7)
 
 ## 结论
 
-该版本比较与 Release 发现模块实现了从前端入口到 GitHub Release 拉取、JSON 解析、变体资产筛选、四段版本号比较、断点续传下载、SHA256 校验及静默安装的完整闭环。比较算法简单稳健，对不完整和带 `v` 前缀的版本字符串具有良好容错；安全防护围绕 URL、文件名、路径根目录、扩展名和哈希展开，降低了指令注入和任意文件覆写风险。
+该版本比较与 Release 发现模块实现了从前端入口到 GitHub Release 拉取、JSON 解析、变体资产筛选、平台与架构判定、四段版本号比较、断点续传下载、SHA256 校验及按平台自动安装/替换的完整闭环。比较算法简单稳健，对不完整和带 `v` 前缀的版本字符串具有良好容错；安全防护围绕 URL、文件名、路径根目录、扩展名、哈希以及资产推断结果展开，降低了指令注入和任意文件覆写风险。
 
-现有实现的关键约束是：当前运行版本来自 `AURORA_BUILD_VERSION` 与 `CARGO_PKG_VERSION`，而不是问题陈述中提到的 `AURORA_VERSION` 或 `AURORA_BUILD_TIMESTAMP`。同时，`pre-release` 字段不会被用于控制发布可见性，真正的筛选依据是 `AURORA_REGION_LOCK` 所决定的变体关键词。若将来扩展为完整语义化版本号比较、增加预发布优先级、或改用新的环境变量，应优先保持 `version_newer()` 的逐段比较语义、完善 `build.rs` 的重建钩子，并在前端把网络、限流和空结果等错误分类为用户可读的中文提示。
+当前版本的改进集中在资产分类环节：`classify_asset()` 统一由文件名推断 `platform`、`arch` 与 `kind`；`infer_platform()` 通过扩展名（`.exe`/`.msi`→`windows`、`.appimage`/`.deb`/`.rpm`→`linux`、`.dmg`/`.pkg`→`macos`）与关键字完成归属；`infer_arch()` 识别 `arm64`/`aarch64`、`x64`/`x86_64`/`amd64`、`x86`/`i686`/`i386`，未标注时默认 `x64`。匹配条件收紧为 `platform==host_platform()` 且 `arch==host_arch()` 且 `kind!=unknown`，从而保证返回给用户的安装包一定是本机可运行的，同时将 `unknown` 形态彻底隔离。
+
+现有实现的关键约束是：当前运行版本来自 `AURORA_BUILD_VERSION` 与 `CARGO_PKG_VERSION`，而不是问题陈述中提到的 `AURORA_VERSION` 或 `AURORA_BUILD_TIMESTAMP`。同时，`pre-release` 字段不会被用于控制发布可见性，真正的筛选依据是 `AURORA_REGION_LOCK` 所决定的变体关键词，以及 `classify_asset()` 推断出的平台、架构与形态。若将来扩展为完整语义化版本号比较、增加预发布优先级、或改用新的环境变量，应优先保持 `version_newer()` 的逐段比较语义、完善 `build.rs` 的重建钩子，并在前端把网络、限流和空结果等错误分类为用户可读的中文提示。

@@ -4,12 +4,9 @@
 **本文引用的文件**
 - [capabilities/default.json](file://src-tauri/capabilities/default.json)
 - [tauri.conf.json](file://src-tauri/tauri.conf.json)
-- [tauri.cn.conf.json](file://src-tauri/tauri.cn.conf.json)
 - [api.ts](file://src/api.ts)
 - [lib.rs](file://src-tauri/src/lib.rs)
-- [content.rs](file://src-tauri/src/content.rs)
-- [Cargo.toml](file://src-tauri/Cargo.toml)
-- [package.json](file://package.json)
+- [auth.rs](file://src-tauri/src/auth.rs)
 </cite>
 
 ## 目录
@@ -49,9 +46,8 @@ graph TB
     subgraph "Tauri 后端"
         CAP["能力配置<br/>src-tauri/capabilities/default.json"]
         CONF["应用配置<br/>src-tauri/tauri.conf.json"]
-        CN["中国区域变体<br/>src-tauri/tauri.cn.conf.json"]
         LIB["命令注册中心<br/>src-tauri/src/lib.rs"]
-        MODULES["功能模块<br/>content.rs 等"]
+        AUTH["认证模块<br/>src-tauri/src/auth.rs"]
     end
 
     subgraph "运行时"
@@ -65,9 +61,9 @@ graph TB
     CAP --> WINDOW
     CONF --> WINDOW
     WINDOW --> LIB
-    LIB --> MODULES
-    MODULES --> OS
-    MODULES --> NETWORK
+    LIB --> AUTH
+    LIB --> OS
+    LIB --> NETWORK
 ```
 
 **图表来源**
@@ -82,21 +78,16 @@ graph TB
 |---|---|---|
 | `src-tauri/capabilities/default.json` | 声明默认能力对象，关联主窗口并启用基础插件能力 | 决定 IPC 允许范围 |
 | `src-tauri/tauri.conf.json` | 应用名称、版本号、构建参数、CSP、打包目标、`opener` 插件 | 决定 Webview 内容与外链行为 |
-| `src-tauri/tauri.cn.conf.json` | 中国区域构建变体，覆盖产品名、标识符与打包目标 | 不直接写入能力，但会影响最终产物 |
-| `src/api.ts` | 前端通过 `@tauri-apps/api/core` 的 `invoke` 发起跨进程调用 | 是能力校验的“请求方” |
-| `src-tauri/src/lib.rs` | 注册多个 `#[tauri::command]` 并暴露给前端 | 是 IPC 调用的“服务端” |
-| `src-tauri/src/content.rs` | 实例、模组、服务器列表、配置文件读取等持久化逻辑 | 实际读写文件系统的场景之一 |
-| `src-tauri/Cargo.toml` | 定义 `tauri`、`tauri-plugin-opener`、网络与压缩依赖 | 决定可用插件类型 |
-| `package.json` | 依赖 `@tauri-apps/api ^2.5.0` 及构建脚本 | 决定前端可用的 IPC SDK 版本 |
+| `src/api.ts` | 前端通过 `@tauri-apps/api/core` 的 `invoke` 发起跨进程调用 | 是能力校验的「请求方」 |
+| `src-tauri/src/lib.rs` | 注册多个 `#[tauri::command]`，暴露凭据加解密与平台相关能力给前端 | 是 IPC 调用的「服务端」 |
+| `src-tauri/src/auth.rs` | Microsoft 设备码登录、账户校验等流程 | 在 Windows 上以条件编译方式调用 DPAPI |
 
 **章节来源**
 - [capabilities/default.json:1-7](file://src-tauri/capabilities/default.json#L1-L7)
 - [tauri.conf.json:1-49](file://src-tauri/tauri.conf.json#L1-L49)
-- [tauri.cn.conf.json:1-7](file://src-tauri/tauri.cn.conf.json#L1-L7)
 - [api.ts:1-200](file://src/api.ts#L1-L200)
 - [lib.rs:1-100](file://src-tauri/src/lib.rs#L1-L100)
-- [Cargo.toml:1-37](file://src-tauri/Cargo.toml#L1-L37)
-- [package.json:1-30](file://package.json#L1-L30)
+- [auth.rs:1-30](file://src-tauri/src/auth.rs#L1-L30)
 
 ## 核心安全组件
 
@@ -118,15 +109,16 @@ Tauri 当前采用两种主要防护机制：
 
 ```mermaid
 sequenceDiagram
-    participant UI as "React 前端<br/>src/App.tsx 或业务组件"
+    participant UI as "React 前端<br/>业务组件"
     participant API as "API 封装层<br/>src/api.ts"
     participant Core as "Tauri Core IPC<br/>@tauri-apps/api/core"
     participant Shell as "Tauri 消息桥"
     participant Cmd as "Rust 命令<br/>src-tauri/src/lib.rs"
+    participant Auth as "认证与凭据模块<br/>src-tauri/src/auth.rs"
     participant FS as "本地文件系统"
     participant Net as "外部网络服务"
 
-    UI->>API: "调用实例管理或下载相关函数"
+    UI->>API: "调用实例管理、设置或认证函数"
     API->>Core: "使用 invoke 发出命名命令"
     Core->>Shell: "进入 Tauri 命令路由"
     Shell->>Cap: "校验 default 能力与 window 'main'"
@@ -135,6 +127,7 @@ sequenceDiagram
         API-->>UI: "拒绝调用并抛出异常"
     else 能力已放行
         Shell->>Cmd: "转发到 #[tauri::command] 方法"
+        Cmd->>Auth: "需要账号信息时委托认证模块"
         Cmd->>FS: "读取或写入实例目录、设置、缓存"
         Cmd->>Net: "下载资源、搜索 Mod 包、更新信息"
         FS-->>Cmd: "返回文件或状态"
@@ -158,7 +151,7 @@ sequenceDiagram
 该能力文件定义如下语义元素：
 
 | 键 | 类型 | 当前值或意义 | 安全含义 |
-|---|---|---:|---|
+|---|---|---|---|
 | `$schema` | 字符串 | `../gen/schemas/desktop-schema.json` | IDE 与工具链依据此 schema 提供默认能力字段校验，缺失时会降低静态检查质量 |
 | `identifier` | 字符串 | `default` | 能力标识，用于在更大项目中区分多窗口或多环境能力 |
 | `description` | 字符串 | 默认为主窗口定义的基础能力说明 | 文档用途，不影响运行时行为 |
@@ -192,7 +185,6 @@ sequenceDiagram
 | `app.security.csp` | 内容安全策略 | 控制可执行脚本、内联样式、图片、媒体等加载域 |
 | `bundle.targets` | 生成 `nsis` 与 `msi` | Windows 安装包目标 |
 | `plugins.opener` | 启用 opener 插件 | 使 `open_external` 等外链能力可用 |
-| `tauri.cn.conf.json` | 中国区域变体 | 覆盖产品名、标识符和打包目标；与 `tauri.conf.json` 合并使用 |
 
 #### 内容安全策略
 
@@ -227,7 +219,7 @@ CSP 能阻止的内容主要包括：
 
 #### 开发期和 SSL 相关选项
 
-当前项目没有直接在 `tauri.conf.json` 中填写 `sslCertificate`。这意味着项目未在此处声明自定义证书。Windows WebView 通常使用系统或 MSWebView 提供的证书链；生产签名后的安装程序还会参与 Windows 代码签名信任链。部署时仍需关注：
+当前项目没有在 `tauri.conf.json` 中填写 `sslCertificate`。这意味着项目未在此处声明自定义证书。Windows WebView 通常使用系统或 MSWebView 提供的证书链；生产签名后的安装程序还会参与 Windows 代码签名信任链。部署时仍需关注：
 
 - 是否正确使用有效的安装包签名证书；
 - 是否因企业环境中的代理、根证书或 Webview 更新导致证书校验失败；
@@ -235,9 +227,33 @@ CSP 能阻止的内容主要包括：
 
 `devUrl` 的作用很明确：开发期 Tauri 将 `http://localhost:1420` 作为前端源加载。此时浏览器同源策略主要由本地回环连接保护，不应把该端口暴露在公网。打包后的生产版本则以 `dist` 目录下资源为主，不应再向用户机器上的任意开发服务发起 IPC 调用。
 
+### 与凭据加解密的条件编译差异
+
+`src-tauri/src/auth.rs` 开头导入了 `dpapi_decrypt` 与 `dpapi_encrypt`，并使用 `#[cfg(windows)]` 将其约束到 Windows 平台：
+
+- `use crate::{dpapi_decrypt, dpapi_encrypt};` 位于 `#[cfg(windows)]` 之下；
+- 保存凭据时使用 `#[cfg(windows)]` 调用加密写入，`#[cfg(not(windows))]` 分支则把明文写回；
+- 读取凭据时同样按 Windows 与非 Windows 分派。
+
+`#[tauri::command]` 对应的读写命令则定义在 `src-tauri/src/lib.rs`，其中 `dpapi_encrypt` 与 `dpapi_decrypt` 函数均带有 `#[cfg(windows)]`，仅在 Windows 目标中生成符号；其他平台的读取逻辑走 `fs::read(...)` 原文返回分支。
+
+这样做的实际意义是：
+
+| 平台 | 行为 | 对白名单的影响 |
+|---|---|---|
+| Windows | 凭据经过系统 DPAPI 加解密；能力仍通过 `core` 能力集打开 | 不额外引入网络或插件能力 |
+| Linux 及其他非 Windows 平台 | 不编译 DPAPI 导入；凭据存储走明文读取分支 | 避免未实现的 DPAPI 导入引发 Linux 构建失败 |
+| 所有平台 | 能力层面仍然只是 `core:default`、`core:event:default`、`opener:default` | 认证功能不依赖新的 capability 类型 |
+
+因此，即使认证涉及敏感凭据，本次更改也不会改变现有 capabilities 白名单内容，也不会扩大 Webview 对外部资源的加载范围。新增跨平台敏感数据存储命令时，应保持同样的模式：仅在目标平台启用平台原生存储，并在 Rust 条件编译范围内暴露命令，而不是放宽通用 IPC 权限。
+
+**章节来源**
+- [auth.rs:1-10](file://src-tauri/src/auth.rs#L1-L10)
+- [auth.rs:260-290](file://src-tauri/src/auth.rs#L260-L290)
+- [lib.rs:538-610](file://src-tauri/src/lib.rs#L538-L610)
+
 **章节来源**
 - [tauri.conf.json:1-49](file://src-tauri/tauri.conf.json#L1-L49)
-- [tauri.cn.conf.json:1-7](file://src-tauri/tauri.cn.conf.json#L1-L7)
 
 ## 前端调用与后端命令映射
 
@@ -270,7 +286,7 @@ CSP 能阻止的内容主要包括：
 - `LittleSkinOauthDevice`
 - `MpStatus`
 
-这些类型描述前后端协议，但没有直接暴露每个命令名。与之对应的 Rust 命令集中在 `src-tauri/src/lib.rs`，其中可见大量 `#[tauri::command]` 标记函数，涵盖应用信息、CurseForge 密钥管理、实例列举与创建、实例更新、删除、外部浏览器打开、实例文件夹打开、Java 检测、设置读写、Modrinth/ CurseForge 搜索与发现、更新检查与下载、资源进度事件等。
+这些类型描述前后端协议，但没有直接暴露每个命令名。与之对应的 Rust 命令集中在 `src-tauri/src/lib.rs`，其中可见大量 `#[tauri::command]` 标记函数，涵盖应用信息、CurseForge 密钥管理、实例列举与创建、实例更新、删除、外部浏览器打开、实例文件夹打开、Java 检测、设置读写、Modrinth/ CurseForge 搜索与发现、更新检查与下载、资源进度事件等。认证相关的 `check_client_id`、设备码与轮询流程由 `src-tauri/src/auth.rs` 提供，并以条件编译方式接入 Windows 的 DPAPI。
 
 ```mermaid
 flowchart TD
@@ -278,14 +294,14 @@ flowchart TD
     INVOKE --> CAPCHECK["Tauri 校验 default 能力"]
     CAPCHECK --> ROUTE["路由到 #[tauri::command]"]
     ROUTE --> CORE["lib.rs 命令入口"]
-    ROUTE --> CONTENT["content.rs 配置与实例处理"]
     ROUTE --> AUTH["auth.rs 账号与设备码流程"]
+    ROUTE --> CONTENT["content.rs 配置与实例处理"]
     ROUTE --> LAUNCH["launch.rs 版本解析与启动参数"]
     ROUTE --> LOADERS["loaders.rs 第三方加载器安装"]
     ROUTE --> UPDATE["update.rs 更新流程"]
     CORE --> RESULT["Promise 返回前端类型"]
-    CONTENT --> RESULT
     AUTH --> RESULT
+    CONTENT --> RESULT
     LAUNCH --> RESULT
     LOADERS --> RESULT
     UPDATE --> RESULT
@@ -294,7 +310,6 @@ flowchart TD
 **图表来源**
 - [api.ts:1-200](file://src/api.ts#L1-L200)
 - [lib.rs:620-833](file://src-tauri/src/lib.rs#L620-L833)
-- [content.rs:685-1118](file://src-tauri/src/content.rs#L685-L1118)
 
 ### 能力与实际命令之间的关系
 
@@ -304,7 +319,7 @@ flowchart TD
 |---|---|---|
 | `core:default` | 允许部分 Tauri Core 命令 | 如应用信息、URL 打开、窗口管理等通用命令可被调用 |
 | `core:event:default` | 允许事件相关核心功能 | 前端接收进度或日志事件时依赖此能力 |
-| `opener:default` | 启用 `opener` 插件默认权限 | `lib.rs` 中打开外部浏览器的调用可执行 |
+| `opener:default` | 启用 `opener` 插件默认权限 | 打开外部浏览器的调用可执行 |
 
 这并不意味着所有 `#[tauri::command]` 都已显式出现在 `permissions` 列表中。真实行为取决于 Tauri 2.x 的命令注册表与默认权限表。可以观察到的事实是：
 
@@ -316,8 +331,7 @@ flowchart TD
 **章节来源**
 - [capabilities/default.json:1-7](file://src-tauri/capabilities/default.json#L1-L7)
 - [lib.rs:620-2474](file://src-tauri/src/lib.rs#L620-L2474)
-- [content.rs:685-1118](file://src-tauri/src/content.rs#L685-L1118)
-- [Cargo.toml:15-22](file://src-tauri/Cargo.toml#L15-L22)
+- [auth.rs:235-295](file://src-tauri/src/auth.rs#L235-L295)
 
 ## 依赖关系分析
 
@@ -325,12 +339,13 @@ flowchart TD
 
 ```mermaid
 graph LR
-    PKG["package.json<br/>@tauri-apps/api"] --> FE["src/api.ts"]
+    PKG["@tauri-apps/api<br/>package.json"] --> FE["src/api.ts"]
     CONF["tauri.conf.json<br/>csp、plugins、window"] --> RUNTIME["Tauri 运行时"]
     CAP["capabilities/default.json<br/>default 能力"] --> RUNTIME
     CMD["lib.rs<br/>#[tauri::command]"] --> RUNTIME
     FE --> CMD
     RUNTIME --> CMD
+    CMD --> AUTH["auth.rs<br/>Windows 条件编译 DPAPI"]
     CMD --> FS["文件系统"]
     CMD --> NET["网络请求"]
 ```
@@ -339,7 +354,7 @@ graph LR
 - [package.json:1-30](file://package.json#L1-L30)
 - [tauri.conf.json:1-49](file://src-tauri/tauri.conf.json#L1-L49)
 - [capabilities/default.json:1-7](file://src-tauri/capabilities/default.json#L1-L7)
-- [lib.rs:1-100](file://src-tauri/src/lib.rs#L1-L100)
+- [lib.rs:538-610](file://src-tauri/src/lib.rs#L538-L610)
 
 **章节来源**
 - [package.json:1-30](file://package.json#L1-L30)
@@ -354,6 +369,7 @@ graph LR
 - 能力对象使用 `default` 标识，便于后续在多窗口或多环境中拆分。
 - `script-src` 仅允许 `'self'`，减少外部 JavaScript 注入面。
 - `default-src` 回落到 `'self'`，避免未匹配资源被其他域名随意加载。
+- 平台相关敏感逻辑通过 Rust 条件编译收敛到目标平台，不在 Linux 等非 Windows 目标中引入无法运行的 DPAPI 符号。
 
 但仍存在可扩展的最小权限改进点：
 
@@ -363,7 +379,7 @@ graph LR
 | 未列出具体命令 | 用命令名白名单约束前端可调用的边界 |
 | 未声明 `default-scope` | 若使用 scope 语法，应显式声明未命中规则的兜底权限为空或最小集合 |
 | `img-src` 接受任意 `https:` | 如能收敛到具体上游域名，可收紧为只允许的站点 |
-| `style-src` 包含 `unsafe-inline` | 如技术条件允许，逐步迁移到 nonce 或 source map / asset hash 方案 |
+| `style-src` 包含 `unsafe-inline` | 如技术条件允许，逐步迁移到 nonce 或 asset hash 方案 |
 | `default-domain`、`default-file` 等未使用 | 对网络域名与文件系统路径做更细粒度白名单 |
 | `devUrl` 指向 HTTP 本地服务 | 仅限开发环境，不得在公网暴露 1420 端口 |
 
@@ -375,9 +391,12 @@ flowchart TD
     Purpose -->|是| ScopePath["使用 file scope 限定目录，而非全量根目录"]
     Purpose -->|否| Network{"是否必须访问远端域名？"}
     Network -->|是| DomainScope["限定域名或使用 default-domain 白名单"]
-    Network -->|否| Plugin{"是否使用 opener 或其他插件？"}
+    Network -->|否| Platform{"是否是平台专属能力？"}
+    Platform -->|是| Conditional["使用 #[cfg(windows)] 限制符号"]
+    Platform -->|否| Plugin{"是否使用 opener 或其他插件？"}
+    Conditional --> KeepMinimal["保持 core 最小权限"]
     Plugin -->|是| AllowPlugin["只启用该插件的最小权限"]
-    Plugin -->|否| KeepMinimal["保持 core 最小权限"]
+    Plugin -->|否| KeepMinimal
     ScopePath --> Validate["验证未授权调用返回 Permission Denied"]
     DomainScope --> Validate
     AllowPlugin --> Validate
@@ -388,7 +407,7 @@ flowchart TD
 **图表来源**
 - [capabilities/default.json:1-7](file://src-tauri/capabilities/default.json#L1-L7)
 - [tauri.conf.json:16-29](file://src-tauri/tauri.conf.json#L16-L29)
-- [Cargo.toml:15-22](file://src-tauri/Cargo.toml#L15-L22)
+- [auth.rs:1-10](file://src-tauri/src/auth.rs#L1-L10)
 
 ## 新增 Tauri Command 同步清单
 
@@ -404,6 +423,7 @@ flowchart TD
 | 6 | 检查是否需要 `core:event` | 使用事件发送的组件可能收不到回调 |
 | 7 | 在 `src/api.ts` 中补充或对齐 TypeScript 类型 | 不影响运行时，但会增加类型错误提示，降低维护成本 |
 | 8 | 开发期与生产区分别测试 | `devUrl` 与 `dist` 资源路径不同，可能出现开发期成功而生产期失败 |
+| 9 | 若是平台相关命令，添加 `#[cfg(windows)]` 等条件编译 | 在非 Windows 目标上产生未解析符号或链接失败 |
 
 常见失败表现对照：
 
@@ -415,11 +435,13 @@ flowchart TD
 | 图片不显示 | `img-src` 不允许对应域名或 `https:` | 检查上游来源是否已被策略接受 |
 | 开发期正常、打包后失败 | 前端依赖了未打包资源或 `devUrl` 行为差异 | 以构建产物为准重复复现 |
 | 本地网络请求被拒 | 网络请求发生在 Rust 侧时不受 CSP 直接保护 | 检查 Rust 命令是否正确校验目标域名与协议 |
+| 非 Windows 构建因 DPAPI 失败 | 跨平台条件编译遗漏或误将 Windows 专属符号暴露到全部目标 | 在 `use`、`fn`、调用点和读取分支同时加上 `#[cfg(windows)]` |
 
 **章节来源**
 - [capabilities/default.json:1-7](file://src-tauri/capabilities/default.json#L1-L7)
 - [tauri.conf.json:16-29](file://src-tauri/tauri.conf.json#L16-L29)
-- [lib.rs:620-833](file://src-tauri/src/lib.rs#L620-L833)
+- [lib.rs:538-610](file://src-tauri/src/lib.rs#L538-L610)
+- [auth.rs:1-10](file://src-tauri/src/auth.rs#L1-L10)
 - [api.ts:1-200](file://src/api.ts#L1-L200)
 
 ## 性能与打包影响
@@ -432,7 +454,8 @@ flowchart TD
 | `img-src https:` | 允许任意 HTTPS 图片可能在界面渲染时触发多次远端请求 |
 | `core:event:default` | 前端接收进度事件时会产生更多 IPC 与序列化开销 |
 | 大量 `#[tauri::command]` | 构建期增加命令注册表，首次 IPC 路由也有极小额外开销 |
-| `nsis`、`msi` 同时打包 | 增大安装包体积，CI 构建时间更长 |
+| 非 Windows 构建跳过 DPAPI | 不链接 `Kernel32` 的 DPAPI 入口，减小目标文件体积 |
+| 同时生成 `nsis`、`msi` | 增大安装包体积，CI 构建时间更长 |
 | `downloadBootstrapper` WebView 安装模式 | 首次运行可能需要下载安装 WebView 组件 |
 
 优化建议聚焦在白名单收敛和日志事件节流上：例如对下载进度、日志输出设定合理上限，将图片来源收敛到可信 CDN，并仅在必要时开启宽泛的网络资源来源。
@@ -449,8 +472,9 @@ stateDiagram-v2
     能力检查 --> 拒绝权限 : "命令未在白名单"
     命令查找 --> 执行命令 : "找到 #[tauri::command]"
     命令查找 --> 未找到命令 : "命令不存在或命名不一致"
-    执行命令 --> 返回结果 : "异步成功"
-    执行命令 --> 执行失败 : "磁盘、网络或参数错误"
+    执行命令 --> 平台分派 : "Windows 或非 Windows"
+    平台分派 --> 返回结果 : "异步成功"
+    平台分派 --> 执行失败 : "磁盘、网络或参数错误"
     返回结果 --> 完成 : "Promise 解析"
     执行失败 --> 完成 : "前端捕获错误"
     拒绝权限 --> 完成 : "报告 Permission Denied"
@@ -459,7 +483,7 @@ stateDiagram-v2
 
 **图表来源**
 - [capabilities/default.json:1-7](file://src-tauri/capabilities/default.json#L1-L7)
-- [lib.rs:620-833](file://src-tauri/src/lib.rs#L620-L833)
+- [lib.rs:538-610](file://src-tauri/src/lib.rs#L538-L610)
 
 ### 排障步骤
 
@@ -492,6 +516,10 @@ stateDiagram-v2
    - CSP 主要影响前端资源加载。
    - 若下载和搜索发生在 Rust 侧，还需检查命令内部的目标域名白名单，而不只是 CSP。
 
+8. **检查平台条件编译**
+   - Windows 专属 DPAPI 导入、外部库 `link`、调用点都应成对加上 `#[cfg(windows)]`。
+   - 非 Windows 分支应保留明确的读写字节路径，避免出现未解析符号导致的编译失败。
+
 ### 典型错误对照表
 
 | 错误信息或现象 | 推荐定位文件 |
@@ -503,18 +531,21 @@ stateDiagram-v2
 | 图片无法加载 | `tauri.conf.json` 的 `img-src` |
 | 外部链接无法打开 | `tauri.conf.json` 的 `plugins.opener` 与能力 `opener:default` |
 | 开发期成功但生产失败 | `tauri.conf.json` 的 `build.frontendDist`、`devUrl` 与构建脚本 |
+| 非 Windows 构建报 DPAPI 未定义 | `auth.rs`、`lib.rs` 中 `#[cfg(windows)]` 导入、函数与调用点 |
 
 **章节来源**
 - [capabilities/default.json:1-7](file://src-tauri/capabilities/default.json#L1-L7)
 - [tauri.conf.json:1-49](file://src-tauri/tauri.conf.json#L1-L49)
-- [lib.rs:620-833](file://src-tauri/src/lib.rs#L620-L833)
+- [lib.rs:538-610](file://src-tauri/src/lib.rs#L538-L610)
+- [auth.rs:1-10](file://src-tauri/src/auth.rs#L1-L10)
 
 ## 结论
 
-当前 Aurora Launcher 的 Tauri 安全配置采取“默认能力 + 主窗口 + 核心命令 + 事件与 opener 插件 + 较保守 CSP 脚本源”的组合：
+当前 Aurora Launcher 的 Tauri 安全配置采取「默认能力 + 主窗口 + 核心命令 + 事件与 opener 插件 + 较保守 CSP 脚本源 + 平台条件编译敏感逻辑」的组合：
 
 - 能力层面：`default.json` 把权限集中在 `main` 窗口，并开放 `core:default`、`core:event:default`、`opener:default`。
 - CSP 层面：`script-src` 只允许同源，`default-src` 回落到 `self`，有助于阻止任意外部脚本执行；`style-src` 保留 `unsafe-inline`，`img-src` 接受 `https:`，为兼容现代前端工程保留了空间。
 - 实际命令层：`lib.rs` 暴露了大量 `#[tauri::command]`，但当前能力文件没有逐项列出命令或文件系统路径，因此最小权限仍处于可演进阶段。
+- 平台层面：认证与凭据的 Windows DPAPI 入口、调用点与存储分支已通过 `#[cfg(windows)]` 限制，Linux 等非 Windows 构建不再引入未实现的 DPAPI 符号，消除了此前可能导致非 Windows 构建失败的风险。
 
-最佳实践是：每新增一个命令，都评估其是否真的需要当前全部权限，并在能力和 CSP 上收敛到最小可用范围。这样可以显著降低因 XSS、恶意脚本注入、不当文件重写或外部资源劫持引发的安全风险。
+最佳实践是：每新增一个命令，都评估其是否真的需要当前全部权限；平台专属能力要保持在目标平台条件编译内；能力和 CSP 上收敛到最小可用范围。这样可以显著降低因 XSS、恶意脚本注入、不当文件重写、外部资源劫持或跨平台构建失效引发的安全风险。

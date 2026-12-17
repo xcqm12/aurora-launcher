@@ -3,8 +3,8 @@
 
 **本文档引用的文件**
 
-- [lib.rs](../../src-tauri/src/lib.rs)
 - [launch.rs](../../src-tauri/src/launch.rs)
+- [lib.rs](../../src-tauri/src/lib.rs)
 - [packs.rs](../../src-tauri/src/packs.rs)
 - [Cargo.toml](../../src-tauri/Cargo.toml)
 
@@ -31,12 +31,12 @@ Aurora Minecraft Launcher（`aurora-launcher`）在启动流程中需要下载�
 
 本技术设计文档聚焦以下目标：
 
-- 说明 `DownloadItem` 数据结构（url、path、sha1、size）及其在并发流水线中的角色；
-- 说明基于 `futures::stream::StreamExt` 实现的并发度控制；
+- 说明 `DownloadItem` 数据结构（`url`、`path`、`sha1`、`size`）及其在并发流水线中的角色；
+- 说明基于 `futures::stream::StreamExt` 实现的并发度控制（原生管线默认 **16**）；
 - 梳理五类条目（Library/artifact、AssetIndex、Assets Object、Logging File、client.jar）各自收集清单的时序；
 - 解析专用 `resource_client` / `download_resource_with` / `try_download_resource` 管线中 `.aurora.part` 的分片写入与 `Range: bytes=start-` 断点续传实现；
 - 每块到达时用 `sha1::Digest` / `sha2::Sha512` 进行实时增量校验并与清单比对，失败则删除残片并重试；
-- 说明重试次数由 `DOWNLOAD_ATTEMPTS` 控制、异常信息经 `friendly_download_error` 转成友好提示、错误经 `hide_console` 隐藏控制台输出的机制；
+- 说明重试次数由 `DOWNLOAD_ATTEMPTS` 控制、异常信息经 `friendly_download_error` 转成友好提示、外部命令输出经 `hide_console` 隐藏控制台输出的机制；
 - 说明整合包场景（`packs.rs` 的 `download_pack_file`）使用多地址回退白名单与 SHA-512 / SHA-1 校验；
 - 给出完整调用流程图、下载目录布局示意，以及常见失败场景的定位方法。
 
@@ -47,7 +47,7 @@ Aurora Minecraft Launcher（`aurora-launcher`）在启动流程中需要下载�
 | 文件 | 职责 |
 | --- | --- |
 | [launch.rs](../../src-tauri/src/launch.rs) | 启动准备、`prepare` 流水线、`DownloadItem`、`download_all`、`download_one`、`download_streaming`、`try_download_stream`、候选 URL 生成 |
-| [lib.rs](../../src-tauri/src/lib.rs) | `DOWNLOAD_ATTEMPTS`、`friendly_download_error`、`stream_response_body`、`download_bytes_retry`、`resource_client`、`download_resource_with`、`try_download_resource`、`download_curseforge_resource`、`write_atomic` |
+| [lib.rs](../../src-tauri/src/lib.rs) | `DOWNLOAD_ATTEMPTS`、`friendly_download_error`、`stream_response_body`、`download_bytes_retry`、`resource_client`、`download_resource_with`、`try_download_resource`、`download_curseforge_resource`、`write_atomic`、`hide_console` |
 | [packs.rs](../../src-tauri/src/packs.rs) | `.mrpack` / CurseForge 打包导入、`download_pack_file`、`allowed_pack_host` 白名单、`safe_relative` 安全检查 |
 | [Cargo.toml](../../src-tauri/Cargo.toml) | 声明 `reqwest` 的 `stream` 特性、`sha1`/`sha2`、`hex`、`futures`、`zip` 等依赖 |
 
@@ -122,7 +122,7 @@ graph TB
 | sha1 | Option<String> | 期望的 SHA-1 十六进制串，`None` 表示跳过校验 |
 | size | u64 | 期望字节数，`0` 表示未知大小 |
 
-该结构在 `build_asset_items`、`prepare`、`cf_file_info` 等处被构造，随后被统一交给 `download_all` → `download_one` → `download_streaming` → `try_download_stream` 处理。
+该结构在 `build_asset_items`、`prepare` 等处被构造，随后被统一交给 `download_all` → `download_one` → `download_streaming` → `try_download_stream` 处理。注意其 `size` 字段为 `u64`（而非 `Option<u64>`），下游 `try_download_stream` 以 `item.size > 0` 判断是否做长度校验。
 
 **本节来源**
 
@@ -145,7 +145,7 @@ flowchart TD
     CHECK -->|否| SET["计算 concurrency<br/>Native=16/6, Compat=8/2"]
     SET --> MAP["futures::stream::iter<br/>map each DownloadItem"]
     MAP --> BUF["buffer_unordered(concurrency)"]
-    BUF --> TASK["下载一个 item"]
+    BUF --> TASK[\"下载一个 item\"]
     TASK --> DONE["done.fetch_add(1)<br/>count % 25 == 0 则 report"]
     DONE --> FINISH{"是否所有 task 完成"}
     FINISH -->|否| TASK

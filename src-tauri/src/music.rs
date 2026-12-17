@@ -305,7 +305,10 @@ mod tests {
         assert_eq!(safe_track_name("思い出.mp3"), "思い出.mp3");
         // 非法字符替换为下划线，路径分量被剥掉。
         assert_eq!(safe_track_name("DJ: mix?.mp3"), "DJ_ mix_.mp3");
+        #[cfg(windows)]
         assert_eq!(safe_track_name("C:\\music\\歌.mp3"), "歌.mp3");
+        #[cfg(not(windows))]
+        assert_eq!(safe_track_name("C:\\music\\歌.mp3"), "C__music_歌.mp3");
         // 结尾点/空格去除，全非法名回退，保留设备名加前缀。
         assert_eq!(safe_track_name("song. "), "song");
         assert_eq!(safe_track_name("???"), "___");
@@ -326,6 +329,7 @@ mod tests {
         assert!(!is_safe_track_file(""));
         assert!(!is_safe_track_file(".."));
         assert!(!is_safe_track_file("a/b.mp3"));
+        #[cfg(windows)]
         assert!(!is_safe_track_file("a\\b.mp3"));
         assert!(!is_safe_track_file("song\u{0}.mp3"));
     }

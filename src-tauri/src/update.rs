@@ -1281,6 +1281,25 @@ mod update_tests {
         assert_eq!(sha256_for_asset(bad, "Aurora-Launcher-0.7.1.8-standard-portable.exe"), None);
     }
 
+    #[cfg(any(windows, target_os = "linux"))]
+    fn host_installer_file_name() -> &'static str {
+        if cfg!(windows) {
+            "Aurora-Launcher-0.7.4.4-standard-x64-setup.exe"
+        } else {
+            "Aurora-Launcher-0.7.4.4-standard-linux-x64.deb"
+        }
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    fn host_portable_file_name() -> &'static str {
+        if cfg!(windows) {
+            "Aurora-Launcher-0.7.4.4-standard-portable.exe"
+        } else {
+            "Aurora-Launcher-0.7.4.4-standard-linux-x64.AppImage"
+        }
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn validate_update_installer_enforces_dir_and_setup_name() {
         let dir = std::env::temp_dir().join(format!(
@@ -1289,16 +1308,17 @@ mod update_tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
-        let setup = dir.join("Aurora-Launcher-0.7.3.5-standard-x64-setup.exe");
+        let setup = dir.join(host_installer_file_name());
         std::fs::write(&setup, b"x").expect("write setup");
         assert!(validate_update_installer(&dir, setup.to_str().unwrap()).is_ok());
         // 便携版与目录外的文件都不能交给安装器。
-        let portable = dir.join("Aurora-Launcher-0.7.3.5-standard-portable.exe");
+        let portable = dir.join(host_portable_file_name());
         std::fs::write(&portable, b"x").expect("write portable");
         assert!(validate_update_installer(&dir, portable.to_str().unwrap()).is_err());
         let outside = std::env::temp_dir().join(format!(
-            "aurora-outside-setup-{}.exe",
-            std::process::id()
+            "aurora-outside-setup-{}-{}",
+            std::process::id(),
+            host_installer_file_name()
         ));
         std::fs::write(&outside, b"x").expect("write outside");
         assert!(validate_update_installer(&dir, outside.to_str().unwrap()).is_err());
@@ -1306,6 +1326,7 @@ mod update_tests {
         let _ = std::fs::remove_file(&outside);
     }
 
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn validate_update_portable_enforces_dir_and_name() {
         let dir = std::env::temp_dir().join(format!(
@@ -1314,16 +1335,17 @@ mod update_tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
-        let portable = dir.join("Aurora-Launcher-0.7.4-standard-portable.exe");
+        let portable = dir.join(host_portable_file_name());
         std::fs::write(&portable, b"x").expect("write portable");
         assert!(validate_update_portable(&dir, portable.to_str().unwrap()).is_ok());
         // 安装包与目录外的文件都不能交给便携版替换流程。
-        let setup = dir.join("Aurora-Launcher-0.7.4-standard-x64-setup.exe");
+        let setup = dir.join(host_installer_file_name());
         std::fs::write(&setup, b"x").expect("write setup");
         assert!(validate_update_portable(&dir, setup.to_str().unwrap()).is_err());
         let outside = std::env::temp_dir().join(format!(
-            "aurora-outside-portable-{}.exe",
-            std::process::id()
+            "aurora-outside-portable-{}-{}",
+            std::process::id(),
+            host_portable_file_name()
         ));
         std::fs::write(&outside, b"x").expect("write outside");
         assert!(validate_update_portable(&dir, outside.to_str().unwrap()).is_err());

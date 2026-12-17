@@ -4772,7 +4772,10 @@ mod tests {
     fn safe_filename_rejects_traversal() {
         assert_eq!(safe_filename(".."), None);
         assert_eq!(safe_filename("a/../../b.jar"), Some("b.jar".into()));
+        #[cfg(windows)]
         assert_eq!(safe_filename("evil\\..\\x.jar"), Some("x.jar".into()));
+        #[cfg(not(windows))]
+        assert_eq!(safe_filename("evil\\..\\x.jar"), None);
         assert_eq!(
             safe_filename("ok-mod 1.2.jar"),
             Some("ok-mod 1.2.jar".into())

@@ -212,7 +212,7 @@ struct VersionManifest {
     versions: Vec<VersionEntry>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 struct ResourceFile {
     filename: String,
     url: String,
@@ -240,6 +240,12 @@ struct ResourceVersion {
     files: Vec<ResourceFile>,
     #[serde(default)]
     dependencies: Vec<VersionDependency>,
+    #[serde(default)]
+    version_type: Option<String>,
+    #[serde(default)]
+    date_published: Option<String>,
+    #[serde(default)]
+    project_id: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -254,6 +260,10 @@ struct CurseForgeFile {
     game_versions: Vec<String>,
     mod_loader: Option<String>,
     sha1: Option<String>,
+    #[serde(default)]
+    file_fingerprint: Option<u64>,
+    #[serde(default)]
+    file_date: Option<String>,
 }
 
 /// 引导目录固定在默认位置（AppData），其中的 settings.json 存放
@@ -1379,33 +1389,59 @@ async fn curseforge_files(
     game_version: Option<String>,
     mod_loader_type: Option<u32>,
 ) -> Result<Vec<CurseForgeFile>, String> {
-    // 候选：自定义代理 > 自建免 Key 代理（服务端注入 key）> 官方（需 Key）
+    let client = http_client(&app)?;
+    let cf_key = curseforge_key(&app).ok();
+    fetch_curseforge_files(
+        &client,
+        cf_key.as_deref(),
+        mod_id,
+        game_version.as_deref(),
+        mod_loader_type,
+    )
+    .await
+}
+
+/// CurseForge 文件列表：自定义代理 > 自建免 Key 代理（服务端注入 key）> 官方（需 Key）。
+/// 自定义代理的契约是 `GET {proxy}/files/{modId}`；自建代理转发到官方
+/// `/v1/mods/{modId}/files`（`{CF_PROXY_BASE}` 不带 `/v1`，需显式拼接）。
+async fn fetch_curseforge_files(
+    client: &reqwest::Client,
+    cf_key: Option<&str>,
+    mod_id: u64,
+    game_version: Option<&str>,
+    mod_loader_type: Option<u32>,
+) -> Result<Vec<CurseForgeFile>, String> {
     let proxy = curseforge_proxy();
-    let mut endpoints: Vec<String> = Vec::new();
+    let mut endpoints: Vec<(String, bool)> = Vec::new();
     if let Some(base) = proxy.as_ref() {
-        endpoints.push(format!("{base}/files/{mod_id}"));
+        endpoints.push((format!("{base}/files/{mod_id}"), false));
     }
-    endpoints.push(format!("{CF_PROXY_BASE}/files/{mod_id}"));
-    endpoints.push(format!("https://api.curseforge.com/v1/mods/{mod_id}/files"));
+    endpoints.push((format!("{CF_PROXY_BASE}/v1/mods/{mod_id}/files"), false));
+    endpoints.push((
+        format!("https://api.curseforge.com/v1/mods/{mod_id}/files"),
+        true,
+    ));
     let mut last_error = String::new();
-    for endpoint in &endpoints {
-        let needs_key = endpoint.starts_with("https://api.curseforge.com");
-        let mut request = http_client(&app)?.get(endpoint).query(&[
+    for (endpoint, needs_key) in &endpoints {
+        let mut request = client.get(endpoint).query(&[
             ("gameId", "432"),
             ("pageSize", "50"),
             ("sortField", "3"),
             ("sortOrder", "desc"),
         ]);
-        if needs_key {
-            match curseforge_key(&app) {
-                Ok(key) => request = request.header("x-api-key", key),
-                Err(error) => {
-                    last_error = error;
+        if *needs_key {
+            match cf_key {
+                Some(key) => request = request.header("x-api-key", key),
+                None => {
+                    if last_error.is_empty() {
+                        last_error =
+                            "未配置 CurseForge API Key。请在设置中添加你有权使用的 Key。".into();
+                    }
                     continue;
                 }
             }
         }
-        if let Some(version) = game_version.as_deref() {
+        if let Some(version) = game_version {
             request = request.query(&[("gameVersion", version)]);
         }
         if let Some(loader) = mod_loader_type {
@@ -1441,6 +1477,82 @@ async fn curseforge_files(
             return Ok(files);
         }
         last_error = "CurseForge 文件列表为空".into();
+    }
+    Err(last_error)
+}
+
+/// 取单个 CurseForge 文件（升级时在服务端重新获取，不信任前端传入的 URL）。
+async fn fetch_curseforge_file(
+    client: &reqwest::Client,
+    cf_key: Option<&str>,
+    mod_id: u64,
+    file_id: u64,
+) -> Result<CurseForgeFile, String> {
+    // 自定义代理契约只覆盖文件列表：先取列表再按 id 查找。
+    if curseforge_proxy().is_some() {
+        if let Ok(files) = fetch_curseforge_files(client, cf_key, mod_id, None, None).await {
+            if let Some(file) = files.into_iter().find(|f| f.id == file_id) {
+                return Ok(file);
+            }
+        }
+    }
+    let endpoints: Vec<(String, bool)> = vec![
+        (
+            format!("{CF_PROXY_BASE}/v1/mods/{mod_id}/files/{file_id}"),
+            false,
+        ),
+        (
+            format!("https://api.curseforge.com/v1/mods/{mod_id}/files/{file_id}"),
+            true,
+        ),
+    ];
+    let mut last_error = String::new();
+    for (endpoint, needs_key) in &endpoints {
+        let mut request = client.get(endpoint);
+        if *needs_key {
+            match cf_key {
+                Some(key) => request = request.header("x-api-key", key),
+                None => {
+                    if last_error.is_empty() {
+                        last_error =
+                            "未配置 CurseForge API Key。请在设置中添加你有权使用的 Key。".into();
+                    }
+                    continue;
+                }
+            }
+        }
+        let resp = match request
+            .header("User-Agent", launcher_user_agent())
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => {
+                last_error = format!("CurseForge 文件接口返回 HTTP {}", r.status().as_u16());
+                continue;
+            }
+            Err(e) => {
+                last_error = format!("CurseForge 文件请求失败：{e}");
+                continue;
+            }
+        };
+        let value: serde_json::Value = match resp.json().await {
+            Ok(v) => v,
+            Err(e) => {
+                last_error = format!("无法解析 CurseForge 文件响应：{e}");
+                continue;
+            }
+        };
+        let wrapped = serde_json::json!({
+            "data": [value.get("data").cloned().unwrap_or(serde_json::Value::Null)]
+        });
+        let mut files = parse_curseforge_files(&wrapped, mod_id);
+        if let Some(file) = files.pop() {
+            if file.id != 0 {
+                return Ok(file);
+            }
+        }
+        last_error = "CurseForge 未返回文件信息".into();
     }
     Err(last_error)
 }
@@ -1508,6 +1620,11 @@ fn parse_curseforge_files(
                     .and_then(|v| v.as_str())
                     .map(str::to_string),
                 sha1,
+                file_fingerprint: file.get("fileFingerprint").and_then(|v| v.as_u64()),
+                file_date: file
+                    .get("fileDate")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
             }
         })
         .collect()
@@ -1961,12 +2078,16 @@ where
     Ok(())
 }
 
-async fn download_curseforge_resource(
-    app: &tauri::AppHandle,
-    file: &CurseForgeFile,
+/// CurseForge 文件下载核心：校验直链来源与 SHA-1 后流式下载（进度回调可注入）。
+async fn download_curseforge_resource_with<P>(
     client: &reqwest::Client,
+    file: &CurseForgeFile,
     target: &Path,
-) -> Result<(), String> {
+    on_progress: &mut P,
+) -> Result<(), String>
+where
+    P: FnMut(u64, u64) + Send,
+{
     let download_url = file
         .download_url
         .as_deref()
@@ -1979,16 +2100,27 @@ async fn download_curseforge_resource(
         Some(expected) if !expected.is_empty() => ResourceHash::Sha1(expected.to_string()),
         _ => ResourceHash::None,
     };
-    download_resource(
-        app,
+    download_resource_with(
         client,
         &[download_url.to_string()],
         target,
         file.file_length,
         &hash,
         &file.file_name,
+        on_progress,
     )
     .await
+}
+
+async fn download_curseforge_resource(
+    app: &tauri::AppHandle,
+    file: &CurseForgeFile,
+    client: &reqwest::Client,
+    target: &Path,
+) -> Result<(), String> {
+    let label = file.file_name.clone();
+    let mut sink = |downloaded: u64, total: u64| emit_resource_progress(app, &label, downloaded, total);
+    download_curseforge_resource_with(client, file, target, &mut sink).await
 }
 
 pub(crate) fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -2103,12 +2235,16 @@ async fn modrinth_source_order(client: &reqwest::Client, url: &str) -> Vec<Strin
     ordered_modrinth_urls(url, &mirror_url, mirror_first)
 }
 
-async fn download_modrinth_resource(
-    app: &tauri::AppHandle,
-    file: &ResourceFile,
+/// Modrinth 文件下载核心：校验来源域名与哈希后流式下载（进度回调可注入）。
+async fn download_modrinth_resource_with<P>(
     client: &reqwest::Client,
+    file: &ResourceFile,
     target: &Path,
-) -> Result<(), String> {
+    on_progress: &mut P,
+) -> Result<(), String>
+where
+    P: FnMut(u64, u64) + Send,
+{
     let parsed = reqwest::Url::parse(&file.url).map_err(|_| "下载地址无效".to_string())?;
     if !is_allowed_modrinth_download_url(&parsed) {
         return Err("下载地址不是受支持的 Modrinth HTTPS 来源".into());
@@ -2121,7 +2257,18 @@ async fn download_modrinth_resource(
         ResourceHash::None
     };
     let urls = modrinth_source_order(client, &file.url).await;
-    download_resource(app, client, &urls, target, file.size, &hash, &file.filename).await
+    download_resource_with(client, &urls, target, file.size, &hash, &file.filename, on_progress).await
+}
+
+async fn download_modrinth_resource(
+    app: &tauri::AppHandle,
+    file: &ResourceFile,
+    client: &reqwest::Client,
+    target: &Path,
+) -> Result<(), String> {
+    let label = file.filename.clone();
+    let mut sink = |downloaded: u64, total: u64| emit_resource_progress(app, &label, downloaded, total);
+    download_modrinth_resource_with(client, file, target, &mut sink).await
 }
 
 #[tauri::command]
@@ -2247,21 +2394,106 @@ async fn compute_precise_hits(
     moddb::precise_modrinth_hits(client, &names, facets).await
 }
 
-#[tauri::command]
-async fn modrinth_versions(
-    app: tauri::AppHandle,
-    project_id: String,
-    game_version: Option<String>,
-    loader: Option<String>,
+fn parse_modrinth_version_value(v: &serde_json::Value) -> ResourceVersion {
+    ResourceVersion {
+        id: v
+            .get("id")
+            .and_then(|x| x.as_str())
+            .unwrap_or_default()
+            .into(),
+        name: v
+            .get("name")
+            .and_then(|x| x.as_str())
+            .unwrap_or_default()
+            .into(),
+        version_number: v
+            .get("version_number")
+            .and_then(|x| x.as_str())
+            .unwrap_or_default()
+            .into(),
+        game_versions: v
+            .get("game_versions")
+            .and_then(|x| x.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_str().map(str::to_string))
+            .collect(),
+        loaders: v
+            .get("loaders")
+            .and_then(|x| x.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_str().map(str::to_string))
+            .collect(),
+        dependencies: v
+            .get("dependencies")
+            .and_then(|x| x.as_array())
+            .into_iter()
+            .flatten()
+            .map(|d| VersionDependency {
+                project_id: d
+                    .get("project_id")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or_default()
+                    .into(),
+                dependency_type: d
+                    .get("dependency_type")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or_default()
+                    .into(),
+            })
+            .filter(|d| !d.project_id.is_empty())
+            .collect(),
+        files: v
+            .get("files")
+            .and_then(|x| x.as_array())
+            .into_iter()
+            .flatten()
+            .map(|f| ResourceFile {
+                filename: f
+                    .get("filename")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or_default()
+                    .into(),
+                url: f
+                    .get("url")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or_default()
+                    .into(),
+                primary: f.get("primary").and_then(|x| x.as_bool()).unwrap_or(false),
+                size: f.get("size").and_then(|x| x.as_u64()).unwrap_or_default(),
+                hashes: f.get("hashes").cloned().unwrap_or(serde_json::Value::Null),
+            })
+            .collect(),
+        version_type: v
+            .get("version_type")
+            .and_then(|x| x.as_str())
+            .map(str::to_string),
+        date_published: v
+            .get("date_published")
+            .and_then(|x| x.as_str())
+            .map(str::to_string),
+        project_id: v
+            .get("project_id")
+            .and_then(|x| x.as_str())
+            .map(str::to_string),
+    }
+}
+
+async fn fetch_modrinth_versions(
+    client: &reqwest::Client,
+    project_id: &str,
+    game_version: Option<&str>,
+    loader: Option<&str>,
 ) -> Result<Vec<ResourceVersion>, String> {
-    let path = format!("/project/{}/version", urlencoding::encode(&project_id));
+    let path = format!("/project/{}/version", urlencoding::encode(project_id));
     let mut last_error = String::new();
     for base in [MODRINTH_MIRROR_URL, "https://api.modrinth.com/v2"] {
-        let mut request = http_client(&app)?.get(format!("{base}{path}"));
-        if let Some(v) = game_version.as_deref() {
+        let mut request = client.get(format!("{base}{path}"));
+        if let Some(v) = game_version {
             request = request.query(&[("game_versions", format!("[\"{v}\"]"))]);
         }
-        if let Some(l) = loader.as_deref() {
+        if let Some(l) = loader {
             request = request.query(&[("loaders", format!("[\"{l}\"]"))]);
         }
         let attempt = request
@@ -2285,82 +2517,119 @@ async fn modrinth_versions(
                 continue;
             }
         };
-        return Ok(values
-            .iter()
-            .map(|v| ResourceVersion {
-                id: v
-                    .get("id")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or_default()
-                    .into(),
-                name: v
-                    .get("name")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or_default()
-                    .into(),
-                version_number: v
-                    .get("version_number")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or_default()
-                    .into(),
-                game_versions: v
-                    .get("game_versions")
-                    .and_then(|x| x.as_array())
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|x| x.as_str().map(str::to_string))
-                    .collect(),
-                loaders: v
-                    .get("loaders")
-                    .and_then(|x| x.as_array())
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|x| x.as_str().map(str::to_string))
-                    .collect(),
-                dependencies: v
-                    .get("dependencies")
-                    .and_then(|x| x.as_array())
-                    .into_iter()
-                    .flatten()
-                    .map(|d| VersionDependency {
-                        project_id: d
-                            .get("project_id")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or_default()
-                            .into(),
-                        dependency_type: d
-                            .get("dependency_type")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or_default()
-                            .into(),
-                    })
-                    .filter(|d| !d.project_id.is_empty())
-                    .collect(),
-                files: v
-                    .get("files")
-                    .and_then(|x| x.as_array())
-                    .into_iter()
-                    .flatten()
-                    .map(|f| ResourceFile {
-                        filename: f
-                            .get("filename")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or_default()
-                            .into(),
-                        url: f
-                            .get("url")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or_default()
-                            .into(),
-                        primary: f.get("primary").and_then(|x| x.as_bool()).unwrap_or(false),
-                        size: f.get("size").and_then(|x| x.as_u64()).unwrap_or_default(),
-                        hashes: f.get("hashes").cloned().unwrap_or(serde_json::Value::Null),
-                    })
-                    .collect(),
-            })
-            .collect());
+        return Ok(values.iter().map(parse_modrinth_version_value).collect());
     }
     Err(format!("获取文件列表失败：{last_error}"))
+}
+
+#[tauri::command]
+async fn modrinth_versions(
+    app: tauri::AppHandle,
+    project_id: String,
+    game_version: Option<String>,
+    loader: Option<String>,
+) -> Result<Vec<ResourceVersion>, String> {
+    let client = http_client(&app)?;
+    fetch_modrinth_versions(&client, &project_id, game_version.as_deref(), loader.as_deref()).await
+}
+
+/// 取单个 Modrinth 版本对象（升级时在服务端重新获取文件 URL 与哈希）。
+async fn fetch_modrinth_version(
+    client: &reqwest::Client,
+    version_id: &str,
+) -> Result<ResourceVersion, String> {
+    let path = format!("/version/{}", urlencoding::encode(version_id));
+    let mut last_error = String::new();
+    for base in [MODRINTH_MIRROR_URL, "https://api.modrinth.com/v2"] {
+        let attempt = client
+            .get(format!("{base}{path}"))
+            .header("User-Agent", launcher_user_agent())
+            .send()
+            .await;
+        match attempt {
+            Ok(resp) if resp.status().is_success() => match resp.json::<serde_json::Value>().await {
+                Ok(value) => {
+                    let version = parse_modrinth_version_value(&value);
+                    if !version.id.is_empty() {
+                        return Ok(version);
+                    }
+                    last_error = "版本对象为空".into();
+                }
+                Err(e) => last_error = e.to_string(),
+            },
+            Ok(resp) => last_error = format!("HTTP {}", resp.status().as_u16()),
+            Err(e) => last_error = e.to_string(),
+        }
+    }
+    Err(format!("获取版本信息失败：{last_error}"))
+}
+
+/// Modrinth 官方哈希反查：`POST /version_files`，sha512 → 版本对象。
+/// 镜像优先，官方兜底。
+async fn modrinth_lookup_by_hashes(
+    client: &reqwest::Client,
+    hashes: &[String],
+) -> Result<HashMap<String, serde_json::Value>, String> {
+    if hashes.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let body = serde_json::json!({ "hashes": hashes, "algorithm": "sha512" });
+    let mut last_error = String::new();
+    for base in [MODRINTH_MIRROR_URL, "https://api.modrinth.com/v2"] {
+        let attempt = client
+            .post(format!("{base}/version_files"))
+            .header("User-Agent", launcher_user_agent())
+            .json(&body)
+            .send()
+            .await;
+        match attempt {
+            Ok(resp) if resp.status().is_success() => {
+                match resp.json::<HashMap<String, serde_json::Value>>().await {
+                    Ok(map) => return Ok(map),
+                    Err(e) => last_error = e.to_string(),
+                }
+            }
+            Ok(resp) => last_error = format!("HTTP {}", resp.status().as_u16()),
+            Err(e) => last_error = e.to_string(),
+        }
+    }
+    Err(format!("Modrinth 哈希查询失败：{last_error}"))
+}
+
+/// 批量取 Modrinth 项目标题：`GET /projects?ids=[...]`（镜像优先）。
+async fn fetch_modrinth_projects(
+    client: &reqwest::Client,
+    ids: &[String],
+) -> Result<Vec<DependencyInfo>, String> {
+    let ids: Vec<String> = ids
+        .iter()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty() && id.len() <= 64)
+        .collect();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids_json = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".into());
+    let mut last_error = String::new();
+    for base in [MODRINTH_MIRROR_URL, "https://api.modrinth.com/v2"] {
+        let attempt = client
+            .get(format!("{base}/projects"))
+            .query(&[("ids", ids_json.clone())])
+            .header("User-Agent", launcher_user_agent())
+            .send()
+            .await;
+        match attempt {
+            Ok(resp) if resp.status().is_success() => {
+                match resp.json::<serde_json::Value>().await {
+                    Ok(value) => return Ok(parse_dependency_summaries(&value)),
+                    Err(e) => last_error = e.to_string(),
+                }
+            }
+            Ok(resp) => last_error = format!("HTTP {}", resp.status().as_u16()),
+            Err(e) => last_error = e.to_string(),
+        }
+    }
+    Err(format!("获取项目信息失败：{last_error}"))
 }
 
 /// 前置依赖的项目摘要（供安装对话框展示与自动安装）。
@@ -2443,6 +2712,1194 @@ async fn modrinth_dependency_summaries(
         }
     }
     Err(format!("获取前置依赖失败：{last_error}"))
+}
+
+// ===================== 模组升级（按实例检查更新、备份后替换） =====================
+
+/// 升级时缺失的必需前置（Modrinth）。
+#[derive(Debug, Serialize, Clone)]
+struct ModUpgradeDep {
+    project_id: String,
+    title: String,
+}
+
+/// 一条可升级模组：同一模组的重复副本合并进 `names`。
+#[derive(Debug, Serialize, Clone)]
+struct ModUpdateEntry {
+    names: Vec<String>,
+    enabled: bool,
+    source: String,
+    project_id: String,
+    title: String,
+    current_version: String,
+    latest_version: String,
+    latest_version_id: String,
+    filename: String,
+    size: u64,
+    downloadable: bool,
+    dependencies: Vec<ModUpgradeDep>,
+}
+
+#[derive(Debug, Serialize, Clone)]
+struct ModUpdateReport {
+    updates: Vec<ModUpdateEntry>,
+    up_to_date: usize,
+    not_found: Vec<String>,
+    errors: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Clone)]
+struct ModUpgradeResult {
+    installed: Vec<String>,
+    backup_dir: Option<String>,
+    warnings: Vec<String>,
+}
+
+struct InstalledModFile {
+    name: String,
+    enabled: bool,
+    path: PathBuf,
+}
+
+/// 枚举实例 mods/ 顶层的 `.jar` 与 `.jar.disabled`（子目录跳过）。
+fn list_installed_mod_files(mods_dir: &Path) -> Vec<InstalledModFile> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(mods_dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        let lower = name.to_lowercase();
+        if lower.ends_with(".jar") {
+            out.push(InstalledModFile {
+                name,
+                enabled: true,
+                path,
+            });
+        } else if lower.ends_with(".jar.disabled") {
+            out.push(InstalledModFile {
+                name,
+                enabled: false,
+                path,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out
+}
+
+/// MurmurHash2（32 位，Appleby 参考实现）。
+#[cfg(test)]
+fn murmur2_32(data: &[u8], seed: u32) -> u32 {
+    const M: u32 = 0x5bd1_e995;
+    const R: u32 = 24;
+    let mut h: u32 = seed ^ (data.len() as u32);
+    let mut i = 0usize;
+    let n = data.len();
+    while n - i >= 4 {
+        let mut k = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
+        k = k.wrapping_mul(M);
+        k ^= k >> R;
+        k = k.wrapping_mul(M);
+        h = h.wrapping_mul(M);
+        h ^= k;
+        i += 4;
+    }
+    let tail = n - i;
+    if tail >= 3 {
+        h ^= (data[i + 2] as u32) << 16;
+    }
+    if tail >= 2 {
+        h ^= (data[i + 1] as u32) << 8;
+    }
+    if tail >= 1 {
+        h ^= data[i] as u32;
+        h = h.wrapping_mul(M);
+    }
+    h ^= h >> 13;
+    h = h.wrapping_mul(M);
+    h ^= h >> 15;
+    h
+}
+
+/// CurseForge 文件指纹：剔除 tab/LF/CR/空格（0x09/0x0A/0x0D/0x20）后
+/// 做 MurmurHash2(seed=1)。注意**不做**反斜杠转换（实测 4 个官方文件哈希一致）。
+#[cfg(test)]
+fn curseforge_fingerprint_bytes(data: &[u8]) -> u32 {
+    let stripped: Vec<u8> = data
+        .iter()
+        .copied()
+        .filter(|b| !matches!(b, 9 | 10 | 13 | 32))
+        .collect();
+    murmur2_32(&stripped, 1)
+}
+
+/// 流式版本：两遍读取（先统计剔除空白后的长度，再分段哈希），避免把大 jar 读进内存。
+fn curseforge_fingerprint_file(path: &Path) -> Option<u32> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = fs::File::open(path).ok()?;
+    let mut buf = [0u8; 65536];
+    let mut len: u32 = 0;
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        let kept = buf[..n]
+            .iter()
+            .filter(|b| !matches!(**b, 9 | 10 | 13 | 32))
+            .count() as u32;
+        len = len.wrapping_add(kept);
+    }
+    file.seek(SeekFrom::Start(0)).ok()?;
+    const M: u32 = 0x5bd1_e995;
+    let mut h: u32 = 1u32 ^ len;
+    let mut tail = [0u8; 4];
+    let mut tail_len = 0usize;
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        for &b in &buf[..n] {
+            if matches!(b, 9 | 10 | 13 | 32) {
+                continue;
+            }
+            tail[tail_len] = b;
+            tail_len += 1;
+            if tail_len == 4 {
+                let mut k = u32::from_le_bytes(tail);
+                k = k.wrapping_mul(M);
+                k ^= k >> 24;
+                k = k.wrapping_mul(M);
+                h = h.wrapping_mul(M);
+                h ^= k;
+                tail_len = 0;
+            }
+        }
+    }
+    if tail_len >= 3 {
+        h ^= (tail[2] as u32) << 16;
+    }
+    if tail_len >= 2 {
+        h ^= (tail[1] as u32) << 8;
+    }
+    if tail_len >= 1 {
+        h ^= tail[0] as u32;
+        h = h.wrapping_mul(M);
+    }
+    h ^= h >> 13;
+    h = h.wrapping_mul(M);
+    h ^= h >> 15;
+    Some(h)
+}
+
+fn primary_jar_file(version: &ResourceVersion) -> Option<&ResourceFile> {
+    let file = version
+        .files
+        .iter()
+        .find(|f| f.primary)
+        .or_else(|| version.files.first())?;
+    if !file.filename.to_lowercase().ends_with(".jar") || file.url.is_empty() {
+        return None;
+    }
+    Some(file)
+}
+
+/// 选 Modrinth 目标版本：仅保留适配当前 MC 版本/加载器且带主 JAR 的版本；
+/// 当前装的是正式版时只在正式版里挑，否则在全部版本里挑；取发布日期最新者。
+/// 目标与当前相同或发布日期不更新 → None（不降级、不重复提示）。
+fn pick_modrinth_target<'a>(
+    versions: &'a [ResourceVersion],
+    mc_version: &str,
+    loader: Option<&str>,
+    current_type: &str,
+    current_date: &str,
+    current_id: &str,
+) -> Option<&'a ResourceVersion> {
+    let releases_only = current_type == "release";
+    let mut best: Option<&ResourceVersion> = None;
+    for version in versions {
+        if !version.game_versions.iter().any(|g| g == mc_version) {
+            continue;
+        }
+        if let Some(l) = loader {
+            if !version.loaders.iter().any(|x| x == l) {
+                continue;
+            }
+        }
+        if primary_jar_file(version).is_none() {
+            continue;
+        }
+        if releases_only && version.version_type.as_deref() != Some("release") {
+            continue;
+        }
+        let date = version.date_published.as_deref().unwrap_or("");
+        if date.is_empty() {
+            continue;
+        }
+        let better = match best {
+            None => true,
+            Some(b) => date > b.date_published.as_deref().unwrap_or(""),
+        };
+        if better {
+            best = Some(version);
+        }
+    }
+    let target = best?;
+    if target.id == current_id {
+        return None;
+    }
+    if !current_date.is_empty() && target.date_published.as_deref().unwrap_or("") <= current_date {
+        return None;
+    }
+    Some(target)
+}
+
+/// 补装前置时选最新可用版本：优先正式版，没有正式版再退回全部版本。
+fn pick_latest_modrinth_release<'a>(
+    versions: &'a [ResourceVersion],
+    mc_version: &str,
+    loader: Option<&str>,
+) -> Option<&'a ResourceVersion> {
+    let compatible: Vec<&ResourceVersion> = versions
+        .iter()
+        .filter(|v| v.game_versions.iter().any(|g| g == mc_version))
+        .filter(|v| match loader {
+            Some(l) => v.loaders.iter().any(|x| x == l),
+            None => true,
+        })
+        .filter(|v| primary_jar_file(v).is_some())
+        .collect();
+    if compatible.is_empty() {
+        return None;
+    }
+    let releases: Vec<&ResourceVersion> = compatible
+        .iter()
+        .copied()
+        .filter(|v| v.version_type.as_deref() == Some("release"))
+        .collect();
+    let pool = if releases.is_empty() {
+        compatible
+    } else {
+        releases
+    };
+    pool.into_iter().max_by(|a, b| {
+        a.date_published
+            .as_deref()
+            .unwrap_or("")
+            .cmp(b.date_published.as_deref().unwrap_or(""))
+    })
+}
+
+fn cf_file_loader_matches(file: &CurseForgeFile, loader_name: &str) -> bool {
+    file.game_versions
+        .iter()
+        .any(|g| g.eq_ignore_ascii_case(loader_name))
+        || file
+            .mod_loader
+            .as_deref()
+            .map(|m| m.eq_ignore_ascii_case(loader_name))
+            .unwrap_or(false)
+}
+
+/// 选 CurseForge 目标文件：规则同 Modrinth（当前正式版只在正式版里挑）。
+fn pick_curseforge_target<'a>(
+    files: &'a [CurseForgeFile],
+    mc_version: &str,
+    loader_name: Option<&str>,
+    current_release_type: &str,
+    current_date: &str,
+    current_id: u64,
+) -> Option<&'a CurseForgeFile> {
+    let mut candidates: Vec<&CurseForgeFile> = files
+        .iter()
+        .filter(|f| f.id != 0 && f.file_name.to_lowercase().ends_with(".jar"))
+        .filter(|f| f.file_date.as_deref().map(|d| !d.is_empty()).unwrap_or(false))
+        .filter(|f| f.game_versions.iter().any(|g| g == mc_version))
+        .filter(|f| match loader_name {
+            Some(name) => cf_file_loader_matches(f, name),
+            None => true,
+        })
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    if current_release_type == "release" {
+        let releases: Vec<&CurseForgeFile> = candidates
+            .iter()
+            .copied()
+            .filter(|f| f.release_type == "release")
+            .collect();
+        if !releases.is_empty() {
+            candidates = releases;
+        }
+    }
+    let target = candidates.into_iter().max_by(|a, b| {
+        let da = a.file_date.as_deref().unwrap_or("");
+        let db = b.file_date.as_deref().unwrap_or("");
+        da.cmp(db).then(a.id.cmp(&b.id))
+    })?;
+    if target.id == current_id {
+        return None;
+    }
+    if !current_date.is_empty() && target.file_date.as_deref().unwrap_or("") <= current_date {
+        return None;
+    }
+    Some(target)
+}
+
+#[derive(Debug, Clone)]
+struct CurseForgeMatch {
+    mod_id: u64,
+    file_id: u64,
+    release_type: String,
+    file_date: String,
+}
+
+/// CurseForge 官方指纹反查：自建代理优先（免 Key），官方端点（需 Key）兜底。
+async fn curseforge_fingerprint_lookup(
+    client: &reqwest::Client,
+    cf_key: Option<&str>,
+    fingerprints: &[u64],
+) -> Result<HashMap<u64, CurseForgeMatch>, String> {
+    let body = serde_json::json!({ "fingerprints": fingerprints });
+    let endpoints: Vec<(String, bool)> = vec![
+        (format!("{CF_PROXY_BASE}/v1/fingerprints/432"), false),
+        (
+            "https://api.curseforge.com/v1/fingerprints/432".to_string(),
+            true,
+        ),
+    ];
+    let mut last_error = String::new();
+    for (endpoint, needs_key) in &endpoints {
+        let mut request = client
+            .post(endpoint)
+            .header("User-Agent", launcher_user_agent())
+            .json(&body);
+        if *needs_key {
+            match cf_key {
+                Some(key) => request = request.header("x-api-key", key),
+                None => {
+                    if last_error.is_empty() {
+                        last_error =
+                            "未配置 CurseForge API Key。请在设置中添加你有权使用的 Key。".into();
+                    }
+                    continue;
+                }
+            }
+        }
+        match request.send().await {
+            Ok(resp) if resp.status().is_success() => {
+                match resp.json::<serde_json::Value>().await {
+                    Ok(value) => {
+                        let mut out = HashMap::new();
+                        let items = value
+                            .get("data")
+                            .and_then(|d| d.get("exactMatches"))
+                            .and_then(|v| v.as_array());
+                        for item in items.into_iter().flatten() {
+                            let mod_id = item.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let Some(file) = item.get("file") else { continue };
+                            let fp = file
+                                .get("fileFingerprint")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0);
+                            let file_id = file.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                            if mod_id == 0 || file_id == 0 || fp == 0 {
+                                continue;
+                            }
+                            out.insert(
+                                fp,
+                                CurseForgeMatch {
+                                    mod_id,
+                                    file_id,
+                                    release_type: match file
+                                        .get("releaseType")
+                                        .and_then(|v| v.as_u64())
+                                        .unwrap_or(0)
+                                    {
+                                        1 => "release",
+                                        2 => "beta",
+                                        3 => "alpha",
+                                        _ => "unknown",
+                                    }
+                                    .into(),
+                                    file_date: file
+                                        .get("fileDate")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or_default()
+                                        .to_string(),
+                                },
+                            );
+                        }
+                        return Ok(out);
+                    }
+                    Err(e) => last_error = e.to_string(),
+                }
+            }
+            Ok(resp) => last_error = format!("HTTP {}", resp.status().as_u16()),
+            Err(e) => last_error = e.to_string(),
+        }
+    }
+    Err(format!("CurseForge 指纹查询失败：{last_error}"))
+}
+
+/// 批量取 CurseForge 项目名（POST /v1/mods），失败返回空表（标题回退为文件名）。
+async fn fetch_curseforge_mod_names(
+    client: &reqwest::Client,
+    cf_key: Option<&str>,
+    ids: &[u64],
+) -> HashMap<u64, String> {
+    let mut out = HashMap::new();
+    if ids.is_empty() {
+        return out;
+    }
+    let body = serde_json::json!({ "modIds": ids });
+    let endpoints: Vec<(String, bool)> = vec![
+        (format!("{CF_PROXY_BASE}/v1/mods"), false),
+        ("https://api.curseforge.com/v1/mods".to_string(), true),
+    ];
+    for (endpoint, needs_key) in &endpoints {
+        let mut request = client
+            .post(endpoint)
+            .header("User-Agent", launcher_user_agent())
+            .json(&body);
+        if *needs_key {
+            let Some(key) = cf_key else { continue };
+            request = request.header("x-api-key", key);
+        }
+        let Ok(resp) = request.send().await else { continue };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(value) = resp.json::<serde_json::Value>().await else {
+            continue;
+        };
+        if let Some(items) = value.get("data").and_then(|v| v.as_array()) {
+            for item in items {
+                if let (Some(id), Some(name)) = (
+                    item.get("id").and_then(|v| v.as_u64()),
+                    item.get("name").and_then(|v| v.as_str()),
+                ) {
+                    out.insert(id, name.to_string());
+                }
+            }
+        }
+        if !out.is_empty() {
+            break;
+        }
+    }
+    out
+}
+
+fn launch_status_is_running(state: &tauri::State<'_, LaunchState>, instance_id: &str) -> bool {
+    state
+        .status
+        .lock()
+        .ok()
+        .and_then(|map| map.get(instance_id).cloned())
+        .map(|value| value == "running")
+        .unwrap_or(false)
+}
+
+/// 校验 `name` 是 mods 目录顶层的安全文件名并返回规范化路径（拒绝 ../ 与目录外链接）。
+fn safe_mod_path(mods_dir: &Path, name: &str) -> Option<PathBuf> {
+    if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." {
+        return None;
+    }
+    let dir = fs::canonicalize(mods_dir).ok()?;
+    let target = dir.join(name);
+    let canonical = fs::canonicalize(&target).ok()?;
+    if !canonical.starts_with(&dir) {
+        return None;
+    }
+    Some(canonical)
+}
+
+/// 备份待替换的旧文件与同名目标文件到 `mods/backup/mod-upgrade-<stamp>/`。
+fn backup_upgrade_files(
+    mods_dir: &Path,
+    old_names: &[String],
+    new_name: &str,
+) -> Result<PathBuf, String> {
+    let stamp = chrono_like_stamp();
+    let mut backup_dir = mods_dir.join("backup").join(format!("mod-upgrade-{stamp}"));
+    let mut seq = 1;
+    while backup_dir.exists() {
+        seq += 1;
+        backup_dir = mods_dir
+            .join("backup")
+            .join(format!("mod-upgrade-{stamp}-{seq}"));
+    }
+    fs::create_dir_all(&backup_dir).map_err(|e| format!("创建备份目录失败：{e}"))?;
+    let mut copied = false;
+    let mut fail = None;
+    for name in old_names {
+        let src = mods_dir.join(name);
+        if src.is_file() {
+            if let Err(e) = fs::copy(&src, backup_dir.join(name)) {
+                fail = Some(format!("备份 {name} 失败：{e}"));
+                break;
+            }
+            copied = true;
+        }
+    }
+    if fail.is_none() && !old_names.iter().any(|n| n == new_name) {
+        let target = mods_dir.join(new_name);
+        if target.is_file() {
+            if let Err(e) = fs::copy(&target, backup_dir.join(new_name)) {
+                fail = Some(format!("备份 {new_name} 失败：{e}"));
+            } else {
+                copied = true;
+            }
+        }
+    }
+    if let Some(message) = fail {
+        let _ = fs::remove_dir_all(&backup_dir);
+        return Err(message);
+    }
+    if !copied {
+        let _ = fs::remove_dir_all(&backup_dir);
+        return Err("没有可备份的旧文件".into());
+    }
+    Ok(backup_dir)
+}
+
+/// 升级成功后移除旧版本文件（保留新目标本身），返回未能删除的文件说明。
+fn remove_old_mod_files(mods_dir: &Path, old_names: &[String], keep_name: &str) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for name in old_names {
+        if name == keep_name {
+            continue;
+        }
+        let path = mods_dir.join(name);
+        if path.is_file() {
+            if let Err(e) = fs::remove_file(&path) {
+                warnings.push(format!("旧文件 {name} 删除失败：{e}"));
+            }
+        }
+    }
+    warnings
+}
+
+/// 网络抖动时重试一次（间隔 700ms）：避免单次瞬时失败漏掉某个模组的更新。
+async fn retry_once<T, F, Fut>(mut call: F) -> Result<T, String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    match call().await {
+        Ok(value) => Ok(value),
+        Err(_) => {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            call().await
+        }
+    }
+}
+
+/// 文件名启发式（与市场页依赖跳过逻辑一致）：规范化后是否包含项目 slug 或长标题。
+fn mod_name_matches_project(file_name: &str, slug: &str, title: &str) -> bool {
+    let norm = |value: &str| -> String {
+        value
+            .to_lowercase()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect()
+    };
+    let name = norm(file_name);
+    let slug_norm = norm(slug);
+    let title_norm = norm(title);
+    (!slug_norm.is_empty() && slug_norm.len() >= 4 && name.contains(&slug_norm))
+        || (title_norm.len() >= 6 && name.contains(&title_norm))
+}
+
+/// 检查 mods/ 更新：Modrinth（SHA-512 反查）与 CurseForge（指纹反查）双源。
+/// 不依赖 Tauri AppHandle，便于命令行/测试直接调用。
+async fn mod_update_check_core(
+    client: &reqwest::Client,
+    cf_key: Option<&str>,
+    mods_dir: &Path,
+    mc_version: &str,
+    loader_id: &str,
+) -> ModUpdateReport {
+    let files = list_installed_mod_files(mods_dir);
+    let mut report = ModUpdateReport {
+        updates: Vec::new(),
+        up_to_date: 0,
+        not_found: Vec::new(),
+        errors: Vec::new(),
+    };
+    if files.is_empty() {
+        return report;
+    }
+    let loader = modrinth_loader_name(loader_id).map(str::to_string);
+
+    // ---------- Modrinth ----------
+    let mut mr_matched: HashMap<String, ModrinthMatch> = HashMap::new();
+    let mut mr_failed = false;
+    let mut hash_by_name: HashMap<String, String> = HashMap::new();
+    let mut hashes: Vec<String> = Vec::new();
+    for f in &files {
+        if let Some(h) = hex_digest_file(&f.path, true) {
+            hashes.push(h.clone());
+            hash_by_name.insert(f.name.clone(), h);
+        }
+    }
+    match retry_once(|| modrinth_lookup_by_hashes(client, &hashes)).await {
+        Ok(map) => {
+            for f in &files {
+                let Some(h) = hash_by_name.get(&f.name) else { continue };
+                let Some(value) = map.get(h) else { continue };
+                let project_id = value
+                    .get("project_id")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let version_id = value
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                if project_id.is_empty() || version_id.is_empty() {
+                    continue;
+                }
+                mr_matched.insert(
+                    f.name.clone(),
+                    ModrinthMatch {
+                        project_id,
+                        version_id,
+                        version_number: value
+                            .get("version_number")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or_default()
+                            .to_string(),
+                        version_type: value
+                            .get("version_type")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("release")
+                            .to_string(),
+                        date_published: value
+                            .get("date_published")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or_default()
+                            .to_string(),
+                    },
+                );
+            }
+        }
+        Err(e) => {
+            mr_failed = true;
+            report.errors.push(format!("Modrinth：{e}"));
+        }
+    }
+
+    if !mr_matched.is_empty() {
+        // 按项目分组（重复副本合并）。
+        let mut by_project: HashMap<String, Vec<&InstalledModFile>> = HashMap::new();
+        for f in &files {
+            if let Some(m) = mr_matched.get(&f.name) {
+                by_project.entry(m.project_id.clone()).or_default().push(f);
+            }
+        }
+        let installed_projects: std::collections::HashSet<String> =
+            by_project.keys().cloned().collect();
+        let project_ids: Vec<String> = by_project.keys().cloned().collect();
+        let project_infos: HashMap<String, DependencyInfo> = fetch_modrinth_projects(client, &project_ids)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| (p.project_id.clone(), p))
+            .collect();
+
+        let ordered: Vec<(String, Vec<&InstalledModFile>)> = by_project.into_iter().collect();
+        let mut results = Vec::new();
+        for (project_id, _group_files) in &ordered {
+            results.push(
+                retry_once(|| async {
+                    fetch_modrinth_versions(client, project_id, Some(mc_version), loader.as_deref())
+                        .await
+                })
+                .await,
+            );
+        }
+        let mut pending: Vec<ModUpdateEntry> = Vec::new();
+        for ((project_id, group_files), fetched) in ordered.into_iter().zip(results.into_iter()) {
+            let current = &mr_matched[&group_files[0].name];
+            let versions = match fetched {
+                Ok(v) => v,
+                Err(e) => {
+                    report.errors.push(format!("Modrinth {project_id}：{e}"));
+                    continue;
+                }
+            };
+            let Some(target) = pick_modrinth_target(
+                &versions,
+                mc_version,
+                loader.as_deref(),
+                &current.version_type,
+                &current.date_published,
+                &current.version_id,
+            ) else {
+                continue;
+            };
+            let Some(file) = primary_jar_file(target) else {
+                continue;
+            };
+            let mut deps: Vec<ModUpgradeDep> = Vec::new();
+            for d in &target.dependencies {
+                if d.dependency_type == "required"
+                    && !d.project_id.is_empty()
+                    && d.project_id != project_id.as_str()
+                    && !installed_projects.contains(&d.project_id)
+                {
+                    deps.push(ModUpgradeDep {
+                        project_id: d.project_id.clone(),
+                        title: String::new(),
+                    });
+                }
+            }
+            let entry = ModUpdateEntry {
+                names: group_files.iter().map(|f| f.name.clone()).collect(),
+                enabled: group_files.iter().any(|f| f.enabled),
+                source: "modrinth".into(),
+                project_id: project_id.clone(),
+                title: project_infos
+                    .get(&project_id)
+                    .map(|p| p.title.clone())
+                    .unwrap_or_else(|| file.filename.clone()),
+                current_version: current.version_number.clone(),
+                latest_version: target.version_number.clone(),
+                latest_version_id: target.id.clone(),
+                filename: file.filename.clone(),
+                size: file.size,
+                downloadable: true,
+                dependencies: deps,
+            };
+            pending.push(entry);
+        }
+        // 补前置信息：取标题，并用文件名启发式剔除本地已安装的前置（哈希未命中时）。
+        let mut all_dep_ids: Vec<String> = pending
+            .iter()
+            .flat_map(|entry| entry.dependencies.iter().map(|d| d.project_id.clone()))
+            .collect();
+        all_dep_ids.sort();
+        all_dep_ids.dedup();
+        if !all_dep_ids.is_empty() {
+            let dep_infos: HashMap<String, DependencyInfo> = fetch_modrinth_projects(client, &all_dep_ids)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| (p.project_id.clone(), p))
+                .collect();
+            for entry in &mut pending {
+                entry.dependencies.retain(|dep| match dep_infos.get(&dep.project_id) {
+                    Some(info) => !files
+                        .iter()
+                        .any(|f| mod_name_matches_project(&f.name, &info.slug, &info.title)),
+                    None => true,
+                });
+                for dep in &mut entry.dependencies {
+                    if let Some(info) = dep_infos.get(&dep.project_id) {
+                        dep.title = info.title.clone();
+                    }
+                }
+            }
+        }
+        report.updates.extend(pending);
+    }
+
+    // ---------- CurseForge ----------
+    let mut cf_matched: HashMap<String, CurseForgeMatch> = HashMap::new();
+    let mut cf_failed = false;
+    let mut fp_by_name: HashMap<String, u64> = HashMap::new();
+    let mut fingerprints: Vec<u64> = Vec::new();
+    for f in &files {
+        if let Some(fp) = curseforge_fingerprint_file(&f.path) {
+            let fp = fp as u64;
+            fingerprints.push(fp);
+            fp_by_name.insert(f.name.clone(), fp);
+        }
+    }
+    let cf_loader_type = cf_loader_id(loader_id);
+    let cf_loader_label = cf_loader_type
+        .and_then(|id| cf_loader_name(id as u64))
+        .map(str::to_string);
+    if !fingerprints.is_empty() {
+        match retry_once(|| curseforge_fingerprint_lookup(client, cf_key, &fingerprints)).await {
+            Ok(map) => {
+                for f in &files {
+                    let Some(fp) = fp_by_name.get(&f.name) else { continue };
+                    if let Some(m) = map.get(fp) {
+                        cf_matched.insert(f.name.clone(), m.clone());
+                    }
+                }
+            }
+            Err(e) => {
+                cf_failed = true;
+                report.errors.push(format!("CurseForge：{e}"));
+            }
+        }
+    }
+    if !cf_matched.is_empty() {
+        // 同一文件 Modrinth 已命中则优先 Modrinth 的结论。
+        let mut by_mod: HashMap<u64, Vec<&InstalledModFile>> = HashMap::new();
+        for f in &files {
+            if mr_matched.contains_key(&f.name) {
+                continue;
+            }
+            if let Some(m) = cf_matched.get(&f.name) {
+                by_mod.entry(m.mod_id).or_default().push(f);
+            }
+        }
+        if !by_mod.is_empty() {
+            let mod_ids: Vec<u64> = by_mod.keys().cloned().collect();
+            let names = fetch_curseforge_mod_names(client, cf_key, &mod_ids).await;
+            let ordered: Vec<(u64, Vec<&InstalledModFile>)> = by_mod.into_iter().collect();
+            let mut results = Vec::new();
+            for mod_id in &mod_ids {
+                results.push(
+                    retry_once(|| async {
+                        fetch_curseforge_files(
+                            client,
+                            cf_key,
+                            *mod_id,
+                            Some(mc_version),
+                            cf_loader_type,
+                        )
+                        .await
+                    })
+                    .await,
+                );
+            }
+            for ((mod_id, group_files), fetched) in ordered.into_iter().zip(results.into_iter()) {
+                let current = &cf_matched[&group_files[0].name];
+                let files_list = match fetched {
+                    Ok(v) => v,
+                    Err(e) => {
+                        report.errors.push(format!("CurseForge {mod_id}：{e}"));
+                        continue;
+                    }
+                };
+                let Some(target) = pick_curseforge_target(
+                    &files_list,
+                    mc_version,
+                    cf_loader_label.as_deref(),
+                    &current.release_type,
+                    &current.file_date,
+                    current.file_id,
+                ) else {
+                    continue;
+                };
+                let downloadable = target
+                    .download_url
+                    .as_deref()
+                    .and_then(|url| reqwest::Url::parse(url).ok())
+                    .map(|url| is_allowed_curseforge_download_url(&url))
+                    .unwrap_or(false);
+                let title = names
+                    .get(&mod_id)
+                    .cloned()
+                    .unwrap_or_else(|| target.display_name.clone());
+                report.updates.push(ModUpdateEntry {
+                    names: group_files.iter().map(|f| f.name.clone()).collect(),
+                    enabled: group_files.iter().any(|f| f.enabled),
+                    source: "curseforge".into(),
+                    project_id: mod_id.to_string(),
+                    title,
+                    current_version: target.display_name.clone(),
+                    latest_version: target.display_name.clone(),
+                    latest_version_id: target.id.to_string(),
+                    filename: target.file_name.clone(),
+                    size: target.file_length,
+                    downloadable,
+                    dependencies: Vec::new(),
+                });
+            }
+        }
+    }
+
+    // ---------- 汇总 ----------
+    let updated_names: std::collections::HashSet<String> = report
+        .updates
+        .iter()
+        .flat_map(|e| e.names.iter().cloned())
+        .collect();
+    let mut matched_names: std::collections::HashSet<String> = mr_matched.keys().cloned().collect();
+    matched_names.extend(cf_matched.keys().cloned());
+    report.up_to_date = matched_names
+        .iter()
+        .filter(|n| !updated_names.contains(*n))
+        .count();
+    if !mr_failed || !cf_failed {
+        report.not_found = files
+            .iter()
+            .map(|f| f.name.clone())
+            .filter(|n| !matched_names.contains(n))
+            .collect();
+    }
+    report
+}
+
+/// 检查实例 mods/ 的更新：Modrinth 与 CurseForge 双源。
+#[tauri::command]
+async fn instance_mod_update_check(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, LaunchState>,
+    instance_id: String,
+) -> Result<ModUpdateReport, String> {
+    if launch_status_is_running(&state, &instance_id) {
+        return Err("实例正在运行，请先关闭游戏再检查更新".into());
+    }
+    let instance = read_instances(&app)?
+        .into_iter()
+        .find(|item| item.id == instance_id)
+        .ok_or_else(|| "实例不存在".to_string())?;
+    let client = http_client(&app)?;
+    let cf_key = curseforge_key(&app).ok();
+    let mods_dir = PathBuf::from(&instance.directory).join("mods");
+    Ok(mod_update_check_core(
+        &client,
+        cf_key.as_deref(),
+        &mods_dir,
+        &instance.minecraft_version,
+        &instance.loader,
+    )
+    .await)
+}
+
+/// 下载并透传进度（给核心函数用，无需 AppHandle）。
+async fn download_modrinth_with_emit<P>(
+    client: &reqwest::Client,
+    file: &ResourceFile,
+    target: &Path,
+    emit: &mut P,
+) -> Result<(), String>
+where
+    P: FnMut(&str, u64, u64) + Send,
+{
+    let label = file.filename.clone();
+    let mut sink = |downloaded: u64, total: u64| emit(&label, downloaded, total);
+    download_modrinth_resource_with(client, file, target, &mut sink).await
+}
+
+async fn download_curseforge_with_emit<P>(
+    client: &reqwest::Client,
+    file: &CurseForgeFile,
+    target: &Path,
+    emit: &mut P,
+) -> Result<(), String>
+where
+    P: FnMut(&str, u64, u64) + Send,
+{
+    let label = file.file_name.clone();
+    let mut sink = |downloaded: u64, total: u64| emit(&label, downloaded, total);
+    download_curseforge_resource_with(client, file, target, &mut sink).await
+}
+
+/// 升级核心：服务端重新取目标版本 → 备份旧文件 → 下载替换（保留禁用状态）。
+/// 不依赖 Tauri AppHandle，便于在临时目录做端到端测试。
+async fn mod_upgrade_core<P>(
+    client: &reqwest::Client,
+    cf_key: Option<&str>,
+    mods_dir: &Path,
+    mc_version: &str,
+    loader_id: &str,
+    names: Vec<String>,
+    source: String,
+    project_id: String,
+    version_id: String,
+    dependency_ids: Vec<String>,
+    emit: &mut P,
+) -> Result<ModUpgradeResult, String>
+where
+    P: FnMut(&str, u64, u64) + Send,
+{
+    fs::create_dir_all(mods_dir).map_err(|e| format!("无法创建 mods 目录：{e}"))?;
+    let mut old_names: Vec<String> = Vec::new();
+    for name in &names {
+        let Some(path) = safe_mod_path(mods_dir, name) else {
+            return Err(format!("文件名无效：{name}"));
+        };
+        if path.is_file() {
+            old_names.push(name.clone());
+        }
+    }
+    if old_names.is_empty() {
+        return Err("要升级的模组文件不存在（可能已被移动或删除）".into());
+    }
+    let disable = old_names
+        .iter()
+        .all(|n| n.to_lowercase().ends_with(".disabled"));
+    let mut installed: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let backup_dir: PathBuf;
+
+    match source.as_str() {
+        "modrinth" => {
+            let version = fetch_modrinth_version(client, &version_id).await?;
+            let file = primary_jar_file(&version)
+                .ok_or_else(|| "目标版本没有可用的 JAR 文件".to_string())?
+                .clone();
+            let filename = safe_filename(&file.filename).ok_or_else(|| "文件名无效".to_string())?;
+            if !filename.to_lowercase().ends_with(".jar") {
+                return Err("目标文件不是 JAR".into());
+            }
+            let new_name = if disable {
+                format!("{filename}.disabled")
+            } else {
+                filename.clone()
+            };
+            backup_dir = backup_upgrade_files(mods_dir, &old_names, &new_name)?;
+            let target = mods_dir.join(&new_name);
+            download_modrinth_with_emit(client, &file, &target, emit).await?;
+            warnings.extend(remove_old_mod_files(mods_dir, &old_names, &new_name));
+            installed.push(new_name);
+
+            // 自动补齐缺失的必需前置（仅 Modrinth 来源）。
+            let loader = modrinth_loader_name(loader_id).map(str::to_string);
+            for dep_id in &dependency_ids {
+                let fetched = match fetch_modrinth_versions(
+                    client,
+                    dep_id,
+                    Some(mc_version),
+                    loader.as_deref(),
+                )
+                .await
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        warnings.push(format!("前置 {dep_id} 获取失败：{e}"));
+                        continue;
+                    }
+                };
+                let Some(dep_version) =
+                    pick_latest_modrinth_release(&fetched, mc_version, loader.as_deref())
+                else {
+                    warnings.push(format!("前置 {dep_id} 没有适配当前版本的可用文件"));
+                    continue;
+                };
+                let Some(dep_file) = primary_jar_file(dep_version) else {
+                    continue;
+                };
+                let Some(dep_filename) = safe_filename(&dep_file.filename) else {
+                    continue;
+                };
+                if !dep_filename.to_lowercase().ends_with(".jar") {
+                    continue;
+                }
+                let exists = mods_dir.join(&dep_filename).exists()
+                    || mods_dir
+                        .join(format!("{dep_filename}.disabled"))
+                        .exists()
+                    || old_names
+                        .iter()
+                        .any(|n| n.trim_end_matches(".disabled") == dep_filename);
+                if exists {
+                    continue;
+                }
+                let dep_target = mods_dir.join(&dep_filename);
+                match download_modrinth_with_emit(client, dep_file, &dep_target, emit).await {
+                    Ok(()) => installed.push(dep_filename),
+                    Err(e) => warnings.push(format!("前置 {} 安装失败：{e}", dep_file.filename)),
+                }
+            }
+        }
+        "curseforge" => {
+            let mod_id: u64 = project_id
+                .parse()
+                .map_err(|_| "CurseForge 项目 ID 无效".to_string())?;
+            let file_id: u64 = version_id
+                .parse()
+                .map_err(|_| "CurseForge 文件 ID 无效".to_string())?;
+            let file = fetch_curseforge_file(client, cf_key, mod_id, file_id).await?;
+            let filename = safe_filename(&file.file_name).ok_or_else(|| "文件名无效".to_string())?;
+            if !filename.to_lowercase().ends_with(".jar") {
+                return Err("目标文件不是 JAR".into());
+            }
+            let url = file
+                .download_url
+                .as_deref()
+                .ok_or_else(|| "该文件没有可用的官方直链".to_string())?;
+            let parsed = reqwest::Url::parse(url).map_err(|_| "下载地址无效".to_string())?;
+            if !is_allowed_curseforge_download_url(&parsed) {
+                return Err("下载地址不是受支持的 CurseForge HTTPS 来源".into());
+            }
+            let new_name = if disable {
+                format!("{filename}.disabled")
+            } else {
+                filename.clone()
+            };
+            backup_dir = backup_upgrade_files(mods_dir, &old_names, &new_name)?;
+            let target = mods_dir.join(&new_name);
+            download_curseforge_with_emit(client, &file, &target, emit).await?;
+            warnings.extend(remove_old_mod_files(mods_dir, &old_names, &new_name));
+            installed.push(new_name);
+        }
+        _ => return Err("未知的模组来源".into()),
+    }
+
+    Ok(ModUpgradeResult {
+        installed,
+        backup_dir: Some(backup_dir.display().to_string()),
+        warnings,
+    })
+}
+
+/// 升级一个模组：服务端重新取目标版本 → 备份旧文件 → 下载替换（保留禁用状态）。
+#[tauri::command]
+async fn instance_mod_upgrade(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, LaunchState>,
+    instance_id: String,
+    names: Vec<String>,
+    source: String,
+    project_id: String,
+    version_id: String,
+    dependency_ids: Vec<String>,
+) -> Result<ModUpgradeResult, String> {
+    ensure_download_allowed()?;
+    if launch_status_is_running(&state, &instance_id) {
+        return Err("实例正在运行，请先关闭游戏再升级模组".into());
+    }
+    let instance = read_instances(&app)?
+        .into_iter()
+        .find(|item| item.id == instance_id)
+        .ok_or_else(|| "实例不存在".to_string())?;
+    let mods_dir = PathBuf::from(&instance.directory).join("mods");
+    let client = resource_client(&app)?;
+    let cf_key = curseforge_key(&app).ok();
+    let mut emit = |label: &str, downloaded: u64, total: u64| {
+        emit_resource_progress(&app, label, downloaded, total);
+    };
+    mod_upgrade_core(
+        &client,
+        cf_key.as_deref(),
+        &mods_dir,
+        &instance.minecraft_version,
+        &instance.loader,
+        names,
+        source,
+        project_id,
+        version_id,
+        dependency_ids,
+        &mut emit,
+    )
+    .await
+}
+
+struct ModrinthMatch {
+    project_id: String,
+    version_id: String,
+    version_number: String,
+    version_type: String,
+    date_published: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -5045,6 +6502,398 @@ mod forge_install_check_tests {
     }
 }
 
+#[cfg(test)]
+mod mod_upgrade_tests {
+    use super::*;
+
+    fn mk_version(id: &str, version_type: &str, date: &str) -> ResourceVersion {
+        ResourceVersion {
+            id: id.into(),
+            name: id.into(),
+            version_number: id.into(),
+            game_versions: vec!["1.20.1".into()],
+            loaders: vec!["forge".into()],
+            files: vec![ResourceFile {
+                filename: format!("mod-{id}.jar"),
+                url: format!("https://cdn.modrinth.com/data/p/versions/{id}/mod-{id}.jar"),
+                primary: true,
+                size: 100,
+                hashes: serde_json::json!({ "sha512": "abc" }),
+            }],
+            dependencies: vec![],
+            version_type: Some(version_type.into()),
+            date_published: Some(date.into()),
+            project_id: Some("proj".into()),
+        }
+    }
+
+    #[test]
+    fn murmur2_matches_reference_vectors() {
+        assert_eq!(murmur2_32(b"", 0), 0);
+        assert_eq!(murmur2_32(b"", 1), 0x5bd1_5e36);
+        assert_eq!(murmur2_32(b"a", 1), 0x2550_b18c);
+        assert_eq!(murmur2_32(b"ab", 1), 0x64e1_50ee);
+        assert_eq!(murmur2_32(b"abc", 1), 0x60a4_fcc1);
+        assert_eq!(murmur2_32(b"abcd", 1), 0xc93f_7a16);
+        assert_eq!(murmur2_32(b"abcde", 1), 0xcec8_5d7e);
+        assert_eq!(murmur2_32(b"Hello, world!", 1), 0x63a2_7f49);
+    }
+
+    #[test]
+    fn curseforge_fingerprint_strips_whitespace_only() {
+        // 空白字节被剔除，反斜杠不做转换。
+        assert_eq!(
+            curseforge_fingerprint_bytes(b"a b\tc\r\nd"),
+            murmur2_32(b"abcd", 1)
+        );
+        assert_eq!(curseforge_fingerprint_bytes(b"a\\b"), murmur2_32(b"a\\b", 1));
+        assert_ne!(curseforge_fingerprint_bytes(b"a\\b"), murmur2_32(b"a/b", 1));
+    }
+
+    #[test]
+    fn curseforge_fingerprint_file_matches_bytes() {
+        let root = std::env::temp_dir().join(format!("aurora-fp-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("sample.jar");
+        let data: Vec<u8> = (0u32..=255).map(|b| b as u8).cycle().take(5000).collect();
+        fs::write(&path, &data).unwrap();
+        assert_eq!(
+            curseforge_fingerprint_file(&path),
+            Some(curseforge_fingerprint_bytes(&data))
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn modrinth_target_prefers_newer_release_and_never_downgrades() {
+        let versions = vec![
+            mk_version("old-release", "release", "2025-01-01T00:00:00Z"),
+            mk_version("new-release", "release", "2026-01-01T00:00:00Z"),
+            mk_version("newer-beta", "beta", "2026-06-01T00:00:00Z"),
+        ];
+        // 当前是正式版 → 只挑正式版（即便 beta 更新）。
+        let target = pick_modrinth_target(
+            &versions,
+            "1.20.1",
+            Some("forge"),
+            "release",
+            "2025-01-01T00:00:00Z",
+            "old-release",
+        )
+        .unwrap();
+        assert_eq!(target.id, "new-release");
+        // 已是最新 → None。
+        assert!(pick_modrinth_target(
+            &versions,
+            "1.20.1",
+            Some("forge"),
+            "release",
+            "2026-01-01T00:00:00Z",
+            "new-release"
+        )
+        .is_none());
+        // 当前是 beta → 可在全部版本里取最新，但不会降级到更旧的正式版。
+        let target = pick_modrinth_target(
+            &versions,
+            "1.20.1",
+            Some("forge"),
+            "beta",
+            "2026-05-01T00:00:00Z",
+            "older-beta",
+        )
+        .unwrap();
+        assert_eq!(target.id, "newer-beta");
+        assert!(pick_modrinth_target(
+            &versions,
+            "1.20.1",
+            Some("forge"),
+            "beta",
+            "2026-07-01T00:00:00Z",
+            "current"
+        )
+        .is_none());
+        // 加载器不匹配 → None。
+        assert!(pick_modrinth_target(
+            &versions,
+            "1.20.1",
+            Some("fabric"),
+            "release",
+            "2025-01-01T00:00:00Z",
+            "old-release"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn curseforge_target_filters_loader_and_release() {
+        let mk = |id: u64, rt: &str, date: &str, loaders: &[&str]| CurseForgeFile {
+            id,
+            mod_id: 1,
+            display_name: format!("file {id}"),
+            file_name: format!("mod-{id}.jar"),
+            file_length: 10,
+            download_url: Some(format!("https://edge.forgecdn.net/files/{id}/mod-{id}.jar")),
+            release_type: rt.into(),
+            game_versions: loaders.iter().map(|s| s.to_string()).collect(),
+            mod_loader: None,
+            sha1: None,
+            file_fingerprint: None,
+            file_date: Some(date.into()),
+        };
+        let files = vec![
+            mk(1, "release", "2025-01-01T00:00:00Z", &["1.20.1", "Forge"]),
+            mk(2, "release", "2026-01-01T00:00:00Z", &["1.20.1", "Forge"]),
+            mk(3, "beta", "2026-06-01T00:00:00Z", &["1.20.1", "Forge"]),
+            mk(4, "release", "2026-09-01T00:00:00Z", &["1.20.1", "Fabric"]),
+        ];
+        let target = pick_curseforge_target(
+            &files,
+            "1.20.1",
+            Some("Forge"),
+            "release",
+            "2025-01-01T00:00:00Z",
+            1,
+        )
+        .unwrap();
+        assert_eq!(target.id, 2);
+        assert!(pick_curseforge_target(
+            &files,
+            "1.20.1",
+            Some("Forge"),
+            "release",
+            "2026-01-01T00:00:00Z",
+            2
+        )
+        .is_none());
+        let target =
+            pick_curseforge_target(&files, "1.20.1", Some("Forge"), "beta", "2026-05-01T00:00:00Z", 9)
+                .unwrap();
+        assert_eq!(target.id, 3);
+    }
+
+    #[test]
+    fn backup_replaces_old_files_and_keeps_other_files() {
+        let root = std::env::temp_dir().join(format!("aurora-upgrade-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mods = root.join("mods");
+        fs::create_dir_all(&mods).unwrap();
+        fs::write(mods.join("mod-1.0.jar"), b"old-jar").unwrap();
+        fs::write(mods.join("keep.jar"), b"keep").unwrap();
+
+        let backup = backup_upgrade_files(&mods, &["mod-1.0.jar".into()], "mod-1.0.jar").unwrap();
+        assert!(backup.join("mod-1.0.jar").is_file());
+        assert_eq!(fs::read(backup.join("mod-1.0.jar")).unwrap(), b"old-jar");
+
+        fs::write(mods.join("mod-2.0.jar"), b"new-jar").unwrap();
+        let warnings = remove_old_mod_files(&mods, &["mod-1.0.jar".into()], "mod-2.0.jar");
+        assert!(warnings.is_empty());
+        assert!(!mods.join("mod-1.0.jar").exists());
+        assert!(mods.join("mod-2.0.jar").is_file());
+        assert!(mods.join("keep.jar").is_file());
+
+        // 禁用状态：旧 .disabled 文件也在备份范围内，删除时不受保留目标影响。
+        fs::write(mods.join("mod-1.0.jar.disabled"), b"old-disabled").unwrap();
+        let backup2 =
+            backup_upgrade_files(&mods, &["mod-1.0.jar.disabled".into()], "mod-2.0.jar.disabled")
+                .unwrap();
+        assert!(backup2.join("mod-1.0.jar.disabled").is_file());
+        let warnings =
+            remove_old_mod_files(&mods, &["mod-1.0.jar.disabled".into()], "mod-2.0.jar.disabled");
+        assert!(warnings.is_empty());
+        assert!(!mods.join("mod-1.0.jar.disabled").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn safe_mod_path_rejects_traversal() {
+        let root = std::env::temp_dir().join(format!("aurora-safe-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("mods")).unwrap();
+        fs::write(root.join("mods").join("ok.jar"), b"x").unwrap();
+        fs::write(root.join("outside.jar"), b"x").unwrap();
+        let mods = root.join("mods");
+        assert!(safe_mod_path(&mods, "ok.jar").is_some());
+        assert!(safe_mod_path(&mods, "../outside.jar").is_none());
+        assert!(safe_mod_path(&mods, "..\\outside.jar").is_none());
+        assert!(safe_mod_path(&mods, "sub/ok.jar").is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dependency_pick_prefers_release() {
+        let versions = vec![
+            mk_version("dep-old", "release", "2024-01-01T00:00:00Z"),
+            mk_version("dep-new", "release", "2025-01-01T00:00:00Z"),
+            mk_version("dep-beta", "beta", "2026-01-01T00:00:00Z"),
+        ];
+        let picked = pick_latest_modrinth_release(&versions, "1.20.1", Some("forge")).unwrap();
+        assert_eq!(picked.id, "dep-new");
+    }
+
+    #[test]
+    fn mod_name_heuristic_detects_installed_dependency() {
+        assert!(mod_name_matches_project(
+            "TerraBlender-forge-1.20.1-3.0.1.10.jar",
+            "terrablender",
+            "TerraBlender"
+        ));
+        assert!(mod_name_matches_project(
+            "[实体模型特性] entity_model_features-3.3.12-1.20.1-forge.jar",
+            "entity-model-features",
+            "Entity Model Features"
+        ));
+        assert!(!mod_name_matches_project(
+            "cloth-config-11.1.136-forge.jar",
+            "terrablender",
+            "TerraBlender"
+        ));
+        // 过短的 slug/title 不做匹配，避免误判。
+        assert!(!mod_name_matches_project("abc.jar", "ab", "AB"));
+    }
+
+    /// 真实接口冒烟（需联网，默认忽略）：
+    /// cargo test -- --ignored live_mod_update_check_smoke --nocapture
+    #[tokio::test]
+    #[ignore]
+    async fn live_mod_update_check_smoke() {
+        let client = reqwest::Client::builder()
+            .user_agent("AuroraLauncher/test")
+            .timeout(std::time::Duration::from_secs(45))
+            .build()
+            .unwrap();
+        let mods_dir = PathBuf::from(r"F:\app\------1793976731\mods");
+        if !mods_dir.is_dir() {
+            eprintln!("skip: 实例 mods 目录不存在");
+            return;
+        }
+        let report = mod_update_check_core(&client, None, &mods_dir, "1.20.1", "forge").await;
+        println!(
+            "updates={} up_to_date={} not_found={:?} errors={:?}",
+            report.updates.len(),
+            report.up_to_date,
+            report.not_found,
+            report.errors
+        );
+        for u in &report.updates {
+            println!(
+                "  UPDATE [{}] {} : {} -> {} | {} -> {} | downloadable={} deps={}",
+                u.source,
+                u.title,
+                u.current_version,
+                u.latest_version,
+                u.names.join(","),
+                u.filename,
+                u.downloadable,
+                u.dependencies
+                    .iter()
+                    .map(|d| format!("{}({})", d.title, d.project_id))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+        }
+        assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+        assert!(report.up_to_date > 0, "应至少有已是最新的模组");
+    }
+
+    /// 真实升级冒烟（需联网，默认忽略）：在临时目录复制旧 jar 后执行完整升级。
+    /// cargo test -- --ignored live_mod_upgrade_smoke_in_temp_dir --nocapture
+    #[tokio::test]
+    #[ignore]
+    async fn live_mod_upgrade_smoke_in_temp_dir() {
+        let client = reqwest::Client::builder()
+            .user_agent("AuroraLauncher/test")
+            .timeout(std::time::Duration::from_secs(120))
+            .build()
+            .unwrap();
+        let source_mods = PathBuf::from(r"F:\app\------1793976731\mods");
+        let root = std::env::temp_dir().join(format!("aurora-live-upgrade-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mods = root.join("mods");
+        fs::create_dir_all(&mods).unwrap();
+        let mut seeded = 0;
+        for name in [
+            "wthit-1.20.1-forge-8.21.1.jar",
+            "moonlight-1.20-2.16.37-forge.jar",
+        ] {
+            let src = source_mods.join(name);
+            if src.is_file() {
+                fs::copy(&src, mods.join(name)).unwrap();
+                seeded += 1;
+            }
+        }
+        if seeded < 2 {
+            eprintln!("skip: 源实例缺少测试用旧 jar");
+            return;
+        }
+
+        let report = mod_update_check_core(&client, None, &mods, "1.20.1", "forge").await;
+        println!(
+            "temp check updates={} up_to_date={} not_found={:?} errors={:?}",
+            report.updates.len(),
+            report.up_to_date,
+            report.not_found,
+            report.errors
+        );
+        assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+        assert!(!report.updates.is_empty(), "应发现可升级模组");
+
+        let mut emit = |_label: &str, _downloaded: u64, _total: u64| {};
+        let mut upgraded_modrinth = 0;
+        let mut upgraded_curseforge = 0;
+        for entry in &report.updates {
+            if !entry.downloadable {
+                continue;
+            }
+            println!(
+                "upgrading [{}] {} : {:?} -> {}",
+                entry.source, entry.title, entry.names, entry.filename
+            );
+            let result = mod_upgrade_core(
+                &client,
+                None,
+                &mods,
+                "1.20.1",
+                "forge",
+                entry.names.clone(),
+                entry.source.clone(),
+                entry.project_id.clone(),
+                entry.latest_version_id.clone(),
+                entry.dependencies.iter().map(|d| d.project_id.clone()).collect(),
+                &mut emit,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("升级 {} 失败：{e}", entry.title));
+            println!(
+                "  installed={:?} backup={:?} warnings={:?}",
+                result.installed, result.backup_dir, result.warnings
+            );
+            assert!(!result.installed.is_empty());
+            for name in &entry.names {
+                assert!(!mods.join(name).exists(), "旧文件应已移除：{name}");
+            }
+            assert!(
+                mods.join(&result.installed[0]).is_file(),
+                "新文件应存在：{}",
+                result.installed[0]
+            );
+            assert!(PathBuf::from(result.backup_dir.unwrap()).is_dir());
+            if entry.source == "modrinth" {
+                upgraded_modrinth += 1;
+            } else if entry.source == "curseforge" {
+                upgraded_curseforge += 1;
+            }
+        }
+        println!(
+            "upgraded modrinth={} curseforge={}",
+            upgraded_modrinth, upgraded_curseforge
+        );
+        assert!(upgraded_modrinth >= 1, "应至少完成一个 Modrinth 升级");
+        assert!(upgraded_curseforge >= 1, "应至少完成一个 CurseForge 升级");
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
 fn load_local_env() {
     let Ok(text) = fs::read_to_string(".env") else {
         return;
@@ -5150,6 +6999,8 @@ pub fn run() {
             install_modrinth_file,
             download_modrinth_file,
             modrinth_versions,
+            instance_mod_update_check,
+            instance_mod_upgrade,
             get_launch_status,
             get_instance_log,
             launch_instance,

@@ -323,18 +323,18 @@ mod tests {
         // Fabric 1.21.1 → 1.21.1 包。
         let fabric = pick_companion_package("fabric", "1.21.1").expect("fabric 1.21.1 应命中");
         assert_eq!(fabric.loader, "fabric");
-        assert_eq!(fabric.filename, "aurora-companion-1.0.0.jar");
-        assert!(fabric.url.contains("v0.7.4.5"));
+        assert_eq!(fabric.filename, "aurora-companion-1.0.1.jar");
+        assert!(fabric.url.contains("v0.7.4.6"));
         // Fabric 1.21.4 → 1.21.4 专用包（不能被 1.21 通用前缀抢走）。
         let fabric14 = pick_companion_package("fabric", "1.21.4").expect("fabric 1.21.4 应命中");
         assert_eq!(fabric14.loader, "fabric");
-        assert_eq!(fabric14.filename, "xiaoqi-companion-1.0.0.jar");
-        assert!(fabric14.url.contains("v0.7.4.5"));
+        assert_eq!(fabric14.filename, "xiaoqi-companion-1.0.1.jar");
+        assert!(fabric14.url.contains("v0.7.4.6"));
         // Forge 1.20.1 → Forge 包（用户「我的新世界」实例场景）。
         let forge = pick_companion_package("forge", "1.20.1").expect("forge 1.20.1 应命中");
         assert_eq!(forge.loader, "forge");
-        assert_eq!(forge.filename, "aurora-companion-forge-1.20.1-1.0.0.jar");
-        assert!(forge.url.contains("v0.7.4.5"));
+        assert_eq!(forge.filename, "aurora-companion-forge-1.20.1-1.0.1.jar");
+        assert!(forge.url.contains("v0.7.4.6"));
         // Forge 1.20.1 子版本也命中。
         assert!(pick_companion_package("forge", "1.20.1-47.4.28").is_some());
         // 不支持组合返回 None。
@@ -767,25 +767,25 @@ const COMPANION_PACKAGES: [CompanionPackage; 3] = [
     CompanionPackage {
         loader: "fabric",
         version_prefix: "1.21.4",
-        url: "https://github.com/xcqm12/aurora-launcher/releases/download/v0.7.4.5/xiaoqi-companion-1.0.0.jar",
-        sha256: "8698bfee352a85dff570c20c6aec5e8a7e8e86fae1cdb7fddf8f8a948f385278",
-        filename: "xiaoqi-companion-1.0.0.jar",
+        url: "https://github.com/xcqm12/aurora-launcher/releases/download/v0.7.4.6/xiaoqi-companion-1.0.1.jar",
+        sha256: "d50880726fc609139f8489cbfd00f55c60e6c8d0e76d12fce1230c3db0e435cc",
+        filename: "xiaoqi-companion-1.0.1.jar",
         note: "Fabric 1.21.4",
     },
     CompanionPackage {
         loader: "fabric",
         version_prefix: "1.21",
-        url: "https://github.com/xcqm12/aurora-launcher/releases/download/v0.7.4.5/aurora-companion-1.0.0.jar",
-        sha256: "0e38a02dfedec520fccb0b858bf9fa52720d0a55d78e8b093d1704a16c217535",
-        filename: "aurora-companion-1.0.0.jar",
+        url: "https://github.com/xcqm12/aurora-launcher/releases/download/v0.7.4.6/aurora-companion-1.0.1.jar",
+        sha256: "c611a50e060881d15bf7f6d043cdef4871ea351d47ce821aa83be795e0c11733",
+        filename: "aurora-companion-1.0.1.jar",
         note: "Fabric 1.21.1",
     },
     CompanionPackage {
         loader: "forge",
         version_prefix: "1.20.1",
-        url: "https://github.com/xcqm12/aurora-launcher/releases/download/v0.7.4.5/aurora-companion-forge-1.20.1-1.0.0.jar",
-        sha256: "c4f344f3d55566de316a0db999a0a6c8969321025c42d00d59556d68d8b0170f",
-        filename: "aurora-companion-forge-1.20.1-1.0.0.jar",
+        url: "https://github.com/xcqm12/aurora-launcher/releases/download/v0.7.4.6/aurora-companion-forge-1.20.1-1.0.1.jar",
+        sha256: "529ab0be4b22c751d8fd2bef049ea3c94a7b63347bd4424fbcce712609dd0026",
+        filename: "aurora-companion-forge-1.20.1-1.0.1.jar",
         note: "Forge 1.20.1",
     },
 ];

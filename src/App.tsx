@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
+  ArrowUpCircle,
   Boxes,
   Brush,
   Check,
@@ -67,6 +68,7 @@ import {
   Instance,
   LoaderCatalog,
   ModMeta,
+  ModUpdateEntry,
   DependencyInfo,
   ResourceFile,
   ResourceVersion,
@@ -2243,8 +2245,25 @@ function ContentPanel({
   const [metas, setMetas] = useState<Record<string, ModMeta>>({});
   const [filter, setFilter] = useState("");
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [sort, setSort] = useState<"name" | "enabled">("name");
+  const [sort, setSort] = useState<"name" | "enabled" | "update">("name");
   const [busy, setBusy] = useState<string | null>(null);
+  const [updates, setUpdates] = useState<ModUpdateEntry[]>([]);
+  const [updateCheckBusy, setUpdateCheckBusy] = useState(false);
+  const [upgrading, setUpgrading] = useState<string | null>(null);
+  const [upgradeProgress, setUpgradeProgress] = useState<Record<string, ResourceProgressPayload>>({});
+
+  useEffect(() => {
+    if (kind !== "mod") return;
+    const unlisten = listen<ResourceProgressPayload>("resource-progress", (event) => {
+      setUpgradeProgress((previous) => ({
+        ...previous,
+        [event.payload.filename]: event.payload,
+      }));
+    });
+    return () => {
+      void unlisten.then((fn) => fn());
+    };
+  }, [kind]);
 
   const reload = async () => {
     setSelected(new Set());
@@ -2264,6 +2283,8 @@ function ContentPanel({
   };
 
   useEffect(() => {
+    setUpdates([]);
+    setUpgradeProgress({});
     void reload();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [instanceId, kind]);
@@ -2382,7 +2403,12 @@ function ContentPanel({
     })
     .slice()
     .sort((a, b) => {
-      if (kind === "mod" && sort === "enabled") {
+      if (kind === "mod" && sort === "update") {
+        // 有更新在前；同状态内按显示名排序。
+        const rank = (item: ContentItem) => (updateByFile[item.name] ? 0 : 1);
+        const diff = rank(a) - rank(b);
+        if (diff !== 0) return diff;
+      } else if (kind === "mod" && sort === "enabled") {
         // 启用在前；同状态内按显示名排序。
         const rank = (item: ContentItem) => (item.enabled === false ? 1 : 0);
         const diff = rank(a) - rank(b);
@@ -2419,6 +2445,99 @@ function ContentPanel({
       onNotice(`${enable ? "启用" : "禁用"}了 ${changed} 个模组`);
     });
 
+  const updateByFile: Record<string, ModUpdateEntry> = {};
+  for (const entry of updates) {
+    for (const name of entry.names) updateByFile[name] = entry;
+  }
+  const upgradesAvailable = updates.filter((entry) => entry.downloadable);
+
+  const checkUpdates = async () => {
+    setUpdateCheckBusy(true);
+    try {
+      const report = await api.modUpdateCheck(instanceId);
+      setUpdates(report.updates);
+      const parts: string[] = [];
+      if (report.updates.length) parts.push(`${report.updates.length} 个模组可升级`);
+      parts.push(`${report.up_to_date} 个已是最新`);
+      if (report.not_found.length) parts.push(`${report.not_found.length} 个未收录`);
+      if (report.errors.length) parts.push(`部分来源失败：${report.errors[0]}`);
+      onNotice(parts.join(" · "));
+    } catch (error) {
+      onNotice(String(error));
+    } finally {
+      setUpdateCheckBusy(false);
+    }
+  };
+
+  const upgradeOne = async (entry: ModUpdateEntry, silent = false): Promise<boolean> => {
+    setUpgrading(entry.project_id);
+    try {
+      const result = await api.modUpgrade({
+        instanceId,
+        names: entry.names,
+        source: entry.source,
+        projectId: entry.project_id,
+        versionId: entry.latest_version_id,
+        dependencyIds: entry.dependencies.map((dep) => dep.project_id),
+      });
+      setUpdates((previous) =>
+        previous.filter((item) => !(item.project_id === entry.project_id && item.source === entry.source)),
+      );
+      await reload();
+      onChanged();
+      if (!silent) {
+        const backup = result.backup_dir ? `；旧版已备份到 ${result.backup_dir}` : "";
+        const warnings = result.warnings.length ? `；${result.warnings.join("；")}` : "";
+        onNotice(`已升级 ${entry.title} → ${result.installed[0] ?? entry.filename}${backup}${warnings}`);
+      }
+      return true;
+    } catch (error) {
+      onNotice(`升级 ${entry.title} 失败：${error}`);
+      return false;
+    } finally {
+      setUpgrading(null);
+    }
+  };
+
+  const upgradeRow = (entry: ModUpdateEntry) => {
+    if (!entry.downloadable) {
+      onNotice("该模组没有可用的官方下载直链，请到来源站点手动下载");
+      return;
+    }
+    if (upgrading) return;
+    if (
+      !window.confirm(
+        `升级「${entry.title}」：${entry.current_version} → ${entry.latest_version}？\n旧文件会备份到 mods/backup/ 后替换。`,
+      )
+    ) {
+      return;
+    }
+    void upgradeOne(entry);
+  };
+
+  const upgradeAll = async () => {
+    if (!upgradesAvailable.length || upgrading) return;
+    const lines = upgradesAvailable.map((entry) => `· ${entry.title}：${entry.current_version} → ${entry.latest_version}`);
+    if (
+      !window.confirm(
+        `将升级以下 ${upgradesAvailable.length} 个模组（旧文件自动备份到 mods/backup/）：\n${lines.join("\n")}\n\n继续？`,
+      )
+    ) {
+      return;
+    }
+    let ok = 0;
+    const failures: string[] = [];
+    for (const entry of upgradesAvailable) {
+      const success = await upgradeOne(entry, true);
+      if (success) ok += 1;
+      else failures.push(entry.title);
+    }
+    onNotice(
+      `已升级 ${ok}/${upgradesAvailable.length} 个模组` +
+        (failures.length ? `；失败：${failures.slice(0, 3).join("、")}` : ""),
+    );
+  };
+
   return (
     <div className={`content-panel manager-scroll ${dragging ? "drag-target" : ""}`}>
       {dragging && (
@@ -2442,12 +2561,33 @@ function ContentPanel({
             <select
               className="content-sort"
               value={sort}
-              onChange={(event) => setSort(event.target.value as "name" | "enabled")}
+              onChange={(event) => setSort(event.target.value as "name" | "enabled" | "update")}
               title="排序方式"
             >
               <option value="name">按名称</option>
               <option value="enabled">启用优先</option>
+              <option value="update">有更新优先</option>
             </select>
+          )}
+          {kind === "mod" && (
+            <button
+              className="ghost-button"
+              onClick={() => void checkUpdates()}
+              disabled={updateCheckBusy || Boolean(upgrading)}
+              title="按 Modrinth 与 CurseForge 数据检查已安装模组的更新"
+            >
+              {updateCheckBusy ? <LoaderCircle className="spin" size={15} /> : <ArrowUpCircle size={15} />} 升级模组
+            </button>
+          )}
+          {kind === "mod" && upgradesAvailable.length > 0 && (
+            <button
+              className="ghost-button"
+              onClick={() => void upgradeAll()}
+              disabled={Boolean(upgrading) || updateCheckBusy}
+            >
+              {upgrading ? <LoaderCircle className="spin" size={15} /> : <ArrowUpCircle size={15} />} 全部升级 (
+              {upgradesAvailable.length})
+            </button>
           )}
           {(kind === "shader" || kind === "resourcepack" || kind === "schematic") && (
             <button className="ghost-button" onClick={() => void upload()} disabled={busy === "upload"}>
@@ -2499,6 +2639,7 @@ function ContentPanel({
             const disabledMod = kind === "mod" && item.enabled === false;
             const meta = metas[item.name];
             const title = meta?.title || item.name;
+            const updateEntry = kind === "mod" ? updateByFile[item.name] : undefined;
             const details = [meta?.version, meta?.loader, item.is_dir ? "文件夹" : formatSize(item.size)]
               .filter(Boolean)
               .join(" · ");
@@ -2527,9 +2668,56 @@ function ContentPanel({
                       </>
                     )}
                     {details} · {formatUnix(item.modified)}
+                    {updateEntry && (
+                      <>
+                        {" · "}
+                        <em
+                          className={`update-pill ${updateEntry.downloadable ? "" : "manual"}`}
+                          title={`${updateEntry.source === "modrinth" ? "Modrinth" : "CurseForge"}：${updateEntry.current_version} → ${updateEntry.latest_version}`}
+                        >
+                          可升级 → {updateEntry.latest_version}
+                        </em>
+                      </>
+                    )}
                   </span>
+                  {updateEntry && upgrading === updateEntry.project_id && (() => {
+                    const payload = upgradeProgress[updateEntry.filename];
+                    const percent =
+                      payload && payload.total > 0
+                        ? Math.min(100, Math.round((payload.downloaded / payload.total) * 100))
+                        : null;
+                    return (
+                      <div className="download-progress">
+                        <div className="progress-track">
+                          <div className="progress-fill" style={{ width: `${percent ?? 0}%` }} />
+                        </div>
+                        <small>升级中{percent !== null ? ` · ${percent}%` : "…"}</small>
+                      </div>
+                    );
+                  })()}
                 </div>
                 <div className="content-actions">
+                  {kind === "mod" && updateEntry && (
+                    updateEntry.downloadable ? (
+                      <button
+                        className="ghost-button small"
+                        onClick={() => upgradeRow(updateEntry)}
+                        disabled={Boolean(upgrading) || busy === item.name}
+                        title={`${updateEntry.source === "modrinth" ? "Modrinth" : "CurseForge"}：${updateEntry.current_version} → ${updateEntry.latest_version}`}
+                      >
+                        {upgrading === updateEntry.project_id ? (
+                          <LoaderCircle className="spin" size={14} />
+                        ) : (
+                          <ArrowUpCircle size={14} />
+                        )}
+                        升级
+                      </button>
+                    ) : (
+                      <span className="update-pill manual" title="来源站点没有提供该版本的官方直链">
+                        需手动下载
+                      </span>
+                    )
+                  )}
                   {kind === "mod" && item.enabled !== null && item.enabled !== undefined && (
                     <button
                       className="ghost-button small"

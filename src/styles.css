@@ -1931,6 +1931,24 @@ button:disabled {
   color: #c6a8f0;
 }
 
+.update-pill {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #1c3a33;
+  color: #9bf5d4;
+  font-size: 9.5px;
+  font-style: normal;
+  letter-spacing: 0.02em;
+  vertical-align: middle;
+  white-space: nowrap;
+}
+
+.update-pill.manual {
+  background: var(--panel-2);
+  color: var(--muted);
+}
+
 .content-file {
   color: var(--muted-2);
   font-family: var(--mono);

@@ -270,6 +270,36 @@ export type ContentSummary = {
   server_count: number;
 };
 
+export type ModUpgradeDep = { project_id: string; title: string };
+
+export type ModUpdateEntry = {
+  names: string[];
+  enabled: boolean;
+  source: string;
+  project_id: string;
+  title: string;
+  current_version: string;
+  latest_version: string;
+  latest_version_id: string;
+  filename: string;
+  size: number;
+  downloadable: boolean;
+  dependencies: ModUpgradeDep[];
+};
+
+export type ModUpdateReport = {
+  updates: ModUpdateEntry[];
+  up_to_date: number;
+  not_found: string[];
+  errors: string[];
+};
+
+export type ModUpgradeResult = {
+  installed: string[];
+  backup_dir?: string | null;
+  warnings: string[];
+};
+
 export type ServerEntry = {
   name: string;
   ip: string;
@@ -489,6 +519,16 @@ export const api = {
     invoke<number>("instance_mod_toggle_many", { instanceId, names, enable }),
   modMetadata: (instanceId: string) =>
     invoke<Record<string, ModMeta>>("instance_mod_metadata", { instanceId }),
+  modUpdateCheck: (instanceId: string) =>
+    invoke<ModUpdateReport>("instance_mod_update_check", { instanceId }),
+  modUpgrade: (payload: {
+    instanceId: string;
+    names: string[];
+    source: string;
+    projectId: string;
+    versionId: string;
+    dependencyIds: string[];
+  }) => invoke<ModUpgradeResult>("instance_mod_upgrade", payload),
   exportWorld: (instanceId: string, name: string, path: string) =>
     invoke<string>("instance_save_export", { instanceId, name, path }),
   pickSaveExport: (defaultName: string) =>

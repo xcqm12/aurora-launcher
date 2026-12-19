@@ -17,7 +17,7 @@
 
 ## 工程与清单
 
-- `gradle.properties`：`minecraft_version=1.20.1`、`forge_version=47.4.28`、`geckolib_version=4.8.4`、`mod_version=1.0.0`。
+- `gradle.properties`：`minecraft_version=1.20.1`、`forge_version=47.4.28`、`geckolib_version=4.8.4`、`mod_version=1.0.1`。
 - `build.gradle`：ForgeGradle `6.0.54`、官方 Mojang mappings、GeckoLib cloudsmith maven 与：
 
 ```groovy
@@ -41,7 +41,7 @@ implementation fg.deobf("software.bernie.geckolib:geckolib-forge-1.20.1:${geckol
 
 - 跟随锚点为玩家身后 2.2 格 + 右侧 0.9 格；`lookTicks > 0` 时看向玩家；`running` 跟随玩家疾跑状态。
 - 动作同 Fabric 版：`collect / fight / craft / auto / follow / stop / come / look`。
-- 模型资源位于 `assets/aurora_companion/`（geo、animations、textures/entity）。
+- 模型资源位于 `assets/aurora_companion/`（`geo/silver_bell.geo.json`、`mesh/silver_bell_mesh.json`、animations、textures/entity）。
 
 ## 构建与发布
 
@@ -50,4 +50,4 @@ cd mod/companion-forge
 ./gradlew build --offline   # JDK 17（~/.gradle/jdks/jdk-17）
 ```
 
-产物 `build/libs/aurora-companion-forge-1.20.1-1.0.0.jar`（SHA-256 `c4f344f3d55566de316a0db999a0a6c8969321025c42d00d59556d68d8b0170f`）。随 Release v0.7.4.5 发布，并由 `COMPANION_PACKAGES` 的 Forge `1.20.1` 条目分发到 `<实例>/mods/`。
+产物 `build/libs/aurora-companion-forge-1.20.1-1.0.1.jar`（SHA-256 `529ab0be4b22c751d8fd2bef049ea3c94a7b63347bd4424fbcce712609dd0026`）。随 Release v0.7.4.6 发布，并由 `COMPANION_PACKAGES` 的 Forge `1.20.1` 条目分发到 `<实例>/mods/`。

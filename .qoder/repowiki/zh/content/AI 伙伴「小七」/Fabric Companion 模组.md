@@ -90,7 +90,7 @@ mod/companion
   - `textures/entity/silver_bell.png`
   - `animations/silver_bell.animation.json`
 - `XiaoqiGeoRenderer extends GeoEntityRenderer<XiaoqiEntity>`：构造时传入 `XiaoqiGeoModel`，`shadowRadius = 0.5F`，并 `addRenderLayer(new XiaoqiMeshLayer(this))`。
-- `XiaoqiMeshLayer extends GeoRenderLayer<XiaoqiEntity>`：首次使用时从资源管理器读取 `geo/silver_bell_mesh.json` 并缓存；在 `renderForBone` 中按 `GeoBone.getName()` 取四边形数组，按贴图索引选择 `silver_bell.png` / `silver_bell_mesh.png`，使用 1.21 的 `VertexConsumer.addVertex(pose, x, y, z).setColor(...).setUv(...).setOverlay(...).setLight(...).setNormal(pose, nx, ny, nz)` 绘制。
+- `XiaoqiMeshLayer extends GeoRenderLayer<XiaoqiEntity>`：首次使用时从资源管理器读取 `mesh/silver_bell_mesh.json` 并缓存（不能放 `geo/`，GeckoLib 会把该目录全部 JSON 当骨骼模型解析）；在 `renderForBone` 中按 `GeoBone.getName()` 取四边形数组，按贴图索引选择 `silver_bell.png` / `silver_bell_mesh.png`，使用 1.21 的 `VertexConsumer.addVertex(pose, x, y, z).setColor(...).setUv(...).setOverlay(...).setLight(...).setNormal(pose, nx, ny, nz)` 绘制。
 
 ## 实体行为与动画
 
@@ -128,4 +128,4 @@ cd mod/companion
 JAVA_HOME='C:\Program Files\Java\jdk-25' ./gradlew build
 ```
 
-- 产物 `build/libs/aurora-companion-1.0.0.jar`（约 1.0 MiB，内置 GeckoLib 653 KB），随 GitHub Release v0.7.4.5 发布为 `aurora-companion-1.0.0.jar`，启动器 `COMPANION_PACKAGES` 按 SHA-256 `0e38a02d…c217535` 校验安装到 `<实例>/mods`。
+- 产物 `build/libs/aurora-companion-1.0.1.jar`（约 1.0 MiB，内置 GeckoLib 653 KB），随 GitHub Release v0.7.4.6 发布为 `aurora-companion-1.0.1.jar`，启动器 `COMPANION_PACKAGES` 按 SHA-256 `c611a50e…c11733` 校验安装到 `<实例>/mods`。

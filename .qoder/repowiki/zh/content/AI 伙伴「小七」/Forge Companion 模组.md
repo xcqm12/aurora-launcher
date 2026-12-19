@@ -80,7 +80,7 @@ mod/companion-forge
 
 - `XiaoqiGeoModel`：资源 `aurora_companion:geo/silver_bell.geo.json`、`textures/entity/silver_bell.png`、`animations/silver_bell.animation.json`，渲染类型 `RenderType.entityCutoutNoCull`。
 - `XiaoqiGeoRenderer`：继承 GeckoLib `GeoEntityRenderer<XiaoqiEntity>`，`shadowRadius = 0.5F`，挂载 `XiaoqiMeshLayer`。
-- `XiaoqiMeshLayer`：在 `renderForBone` 中按骨骼绘制 `geo/silver_bell_mesh.json` 的四边形，双贴图切换；1.20.1 的 `VertexConsumer` 使用 `.vertex(pose, x, y, z).color(255,255,255,255).uv(u,v).overlayCoords(packedOverlay).uv2(packedLight).normal(normal, nx, ny, nz).endVertex()`。
+- `XiaoqiMeshLayer`：在 `renderForBone` 中按骨骼绘制 `mesh/silver_bell_mesh.json` 的四边形，双贴图切换；1.20.1 的 `VertexConsumer` 使用 `.vertex(pose, x, y, z).color(255,255,255,255).uv(u,v).overlayCoords(packedOverlay).uv2(packedLight).normal(normal, nx, ny, nz).endVertex()`。网格数据放在 `mesh/` 而非 `geo/`，否则 GeckoLib 会把 `geo/*.json` 当骨骼模型解析并导致客户端崩溃。
 - 注意 Forge 版 GeckoLib 4.8.4 的类包为 `software.bernie.geckolib.core.*`（动画控制器、`PlayState`、`AnimatableInstanceCache` 等），与 Fabric 版的 `software.bernie.geckolib.animation.*` 不同。
 
 ## 自动执行 CompanionBot
@@ -101,4 +101,4 @@ cd mod/companion-forge
 ./gradlew build --offline
 ```
 
-- 产物 `build/libs/aurora-companion-forge-1.20.1-1.0.0.jar`（SHA-256 `c4f344f3…b0170f`）。随 Release v0.7.4.5 上传，启动器按 `COMPANION_PACKAGES` 下载并安装到 `<实例>/mods/`。此前已安装到活跃实例 `F:\app\------1793976731\mods\`（旧版备份于 `mods\bak\`）。
+- 产物 `build/libs/aurora-companion-forge-1.20.1-1.0.1.jar`（SHA-256 `529ab0be…d0026`）。随 Release v0.7.4.6 上传，启动器按 `COMPANION_PACKAGES` 下载并安装到 `<实例>/mods/`。已安装到活跃实例 `F:\app\------1793976731\mods\`（旧版备份于 `mods\backup\companion-fix-20261219-183405\`）。

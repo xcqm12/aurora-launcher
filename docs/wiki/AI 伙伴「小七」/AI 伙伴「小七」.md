@@ -146,7 +146,7 @@ Rust 侧 `plan_action(message)` 按固定优先级做关键词路由（先匹配
 | 资源 | 路径 | 说明 |
 | --- | --- | --- |
 | 主模型 | `geo/silver_bell.geo.json` | Bedrock 几何（256×256 贴图，30+ 骨骼） |
-| 网格层 | `geo/silver_bell_mesh.json` | Blockbench mesh 导出：按骨骼分组的四边形、归一化 UV、绕序叉积法线 |
+| 网格层 | `mesh/silver_bell_mesh.json` | Blockbench mesh 导出：按骨骼分组的四边形、归一化 UV、绕序叉积法线（不能放 `geo/`：GeckoLib 会把 `geo/*.json` 全部当骨骼模型解析） |
 | 动画 | `animations/silver_bell.animation.json` | 待机 `idle_whale`、`walk`、`run`、`mine`、`hammer`、`water` 等 |
 | 主贴图 | `textures/entity/silver_bell.png` | 主体纹理 |
 | 网格贴图 | `textures/entity/silver_bell_mesh.png` | 脸颊、眼片、裙侧垂链、迷你蓝鲸等 mesh 元素 |
@@ -184,13 +184,13 @@ Animation 控制器（`XiaoqiEntity`）：
 3. 下载后校验 JAR 头 `PK`、体积上限与 SHA-256；校验失败直接中止。
 4. 写入 `<实例目录>/mods/<filename>`（注意不是 `<实例目录>/game/mods`——启动器 `game_directory` 实际是实例根目录）。
 
-当前发布包指向 v0.7.4.5 Release：
+当前发布包指向 v0.7.4.6 Release：
 
 | 匹配 | 文件名 | 说明 |
 | --- | --- | --- |
-| Fabric 1.21.4 | `xiaoqi-companion-1.0.0.jar` | mod id `mcne` |
-| Fabric 1.21.x | `aurora-companion-1.0.0.jar` | mod id `aurora-companion` |
-| Forge 1.20.1 | `aurora-companion-forge-1.20.1-1.0.0.jar` | mod id `aurora_companion` |
+| Fabric 1.21.4 | `xiaoqi-companion-1.0.1.jar` | mod id `mcne` |
+| Fabric 1.21.x | `aurora-companion-1.0.1.jar` | mod id `aurora-companion` |
+| Forge 1.20.1 | `aurora-companion-forge-1.20.1-1.0.1.jar` | mod id `aurora_companion` |
 
 ## 配置与安全边界
 

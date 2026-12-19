@@ -26,7 +26,7 @@
 
 ## 简介
 
-`mod/companion-exp`（mod id `mcne`，产物名 `xiaoqi-companion-1.0.0.jar`）是 AI 伙伴在 Fabric 1.21.4 上的实验版。早期版本使用玩家 Slim 皮肤模型与简单跟随；当前版本已同步银铃（GLM 狐娘）GeckoLib 模型、动画与完整 `CompanionBot` 自动执行逻辑，并由启动器 `COMPANION_PACKAGES` 的 `Fabric 1.21.4` 专用条目自动安装。
+`mod/companion-exp`（mod id `mcne`，产物名 `xiaoqi-companion-1.0.1.jar`）是 AI 伙伴在 Fabric 1.21.4 上的实验版。早期版本使用玩家 Slim 皮肤模型与简单跟随；当前版本已同步银铃（GLM 狐娘）GeckoLib 模型、动画与完整 `CompanionBot` 自动执行逻辑，并由启动器 `COMPANION_PACKAGES` 的 `Fabric 1.21.4` 专用条目自动安装。
 
 ## 项目结构
 
@@ -39,7 +39,7 @@ mod/companion-exp
     │   └── XiaoqiEntity.java            # GeoEntity 实体
     ├── main/resources
     │   ├── fabric.mod.json              # main + client 入口、geckolib 依赖
-    │   └── assets/mcne/{geo,animations,textures/entity}
+    │   └── assets/mcne/{geo,mesh,animations,textures/entity}
     └── client/java/me/aurora/companionexp
         ├── XiaoqiClient.java
         ├── CompanionBot.java
@@ -79,7 +79,7 @@ mod/companion-exp
 
 ## 银铃模型渲染与 1.21.4 适配
 
-资源位于 `assets/mcne/`：`geo/silver_bell.geo.json`、`geo/silver_bell_mesh.json`、`animations/silver_bell.animation.json`、`textures/entity/silver_bell.png`、`textures/entity/silver_bell_mesh.png`。
+资源位于 `assets/mcne/`：`geo/silver_bell.geo.json`、`mesh/silver_bell_mesh.json`、`animations/silver_bell.animation.json`、`textures/entity/silver_bell.png`、`textures/entity/silver_bell_mesh.png`。
 
 与 1.21.1 版 GeckoLib 4.8.4 的 API 差异：
 
@@ -93,7 +93,7 @@ mod/companion-exp
 | `Direction.getNearest` | 支持 `(double, double, double)` | 仅 `(int, int, int, Direction)` 与 `(Vec3i, Direction)`，需放大后取整 |
 | 实体创建 | `EntityType.create(Level)` | `EntityType.create(Level, EntitySpawnReason)` |
 
-`XiaoqiMeshLayer` 与 1.21.1 版相同地读取 `geo/silver_bell_mesh.json`，按骨骼名绘制四边形并使用双贴图；1.21.4 多出的 `renderColor` 参数当前被忽略，统一使用不透明白色顶点色。
+`XiaoqiMeshLayer` 与 1.21.1 版相同地读取 `mesh/silver_bell_mesh.json`（不能放 `geo/`，GeckoLib 会把 `geo/*.json` 全部当骨骼模型解析），按骨骼名绘制四边形并使用双贴图；1.21.4 多出的 `renderColor` 参数当前被忽略，统一使用不透明白色顶点色。
 
 ## CompanionBot 的 1.21.4 合成路径
 
@@ -125,5 +125,5 @@ cd mod/companion-exp
 JAVA_HOME='C:\Program Files\Java\jdk-25' ./gradlew build
 ```
 
-- 产物 `build/libs/xiaoqi-companion-1.0.0.jar`；jar 内 `META-INF/jars/geckolib-fabric-1.21.4-4.8.4.jar` 作为 JiJ 随包分发。
-- Release v0.7.4.5 已上传该文件并以 SHA-256 `8698bfee…f385278` 记录在 `COMPANION_PACKAGES` 的 `Fabric 1.21.4` 条目中；由于 1.21.4 同时以 `1.21` 开头，安装匹配时必须先命中该专用条目。
+- 产物 `build/libs/xiaoqi-companion-1.0.1.jar`；jar 内 `META-INF/jars/geckolib-fabric-1.21.4-4.8.4.jar` 作为 JiJ 随包分发。
+- Release v0.7.4.6 已上传该文件并以 SHA-256 `d5088072…0e435cc` 记录在 `COMPANION_PACKAGES` 的 `Fabric 1.21.4` 条目中；由于 1.21.4 同时以 `1.21` 开头，安装匹配时必须先命中该专用条目。

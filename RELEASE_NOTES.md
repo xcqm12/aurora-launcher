@@ -1,3 +1,11 @@
+# Aurora Launcher v0.7.4.5
+
+- **AI 伙伴「小七」形象升级**——跟随实体换成银铃（GLM 狐娘）GeckoLib 3D 骨骼模型与双贴图网格层，带待机 / 走路 / 跑步 / 挖矿 / 敲打 / 浇水 / 攻击动画；Forge 1.20.1、Fabric 1.21.1、Fabric 1.21.4 三个模组版本同步，并已内嵌 GeckoLib 无需另装。
+- **AI 伙伴真实自动执行**——`#ai` 指令现在能指挥小七在游戏里收集材料（砍树 / 挖矿 / 挖石头 / 捡掉落）、打怪（寻敌、近身按攻击冷却挥砍）、合成（2×2 配方，Fabric 1.21.4 走配方书 `RecipeDisplayId`），也可开启自主游玩模式：自动打怪、砍树挖石、用木板合成木棍与工作台。所有动作都通过玩家自己的客户端输入与数据包执行，不改服务端规则。
+- **新增智谱 GLM 接入**——AI 设置页新增「智谱 GLM · 狐娘」与「DeepSeek」预设按钮，支持 `https://open.bigmodel.cn/api/paas/v4`（默认模型 `glm-5.4`，未填模型时自动回退）及其他 OpenAI 兼容接口；`/chat` 响应新增 `action / target / count` 动作协议供模组执行。
+- **修复 AI 伙伴模组安装目录**——安装按钮此前写入 `<实例>/game/mods`，而启动器实际游戏目录是实例根目录，导致 Forge / Fabric 不加载该模组；现写入 `<实例>/mods`，并按实例加载器与版本自动匹配模组包（Fabric 1.21.4 使用专用包，不再误装 1.21.1 版本）。
+- **分发站与文档同步**——README 与分发站首页更新 AI 伙伴、智谱 GLM 与服务商说明；三个模组包随本 Release 一并发布，安装按钮直接下载新版。
+
 # Aurora Launcher v0.7.4.4
 
 - **在线更新适配 Linux 及其他变体**——检查更新时按「平台 + 架构 + 发行变体」筛选 Release 资产，不再只认 Windows exe：Windows 仍列出 setup / portable，Linux 列出 AppImage / deb / rpm，macOS 的 dmg 仅下载并提示手动安装；arm64 等跨架构资产不会误投给 x64 客户端。

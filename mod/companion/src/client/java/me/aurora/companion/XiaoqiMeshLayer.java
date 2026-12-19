@@ -24,13 +24,13 @@ import software.bernie.geckolib.renderer.layer.GeoRenderLayer;
 /**
  * 把 bbmodel 里的网格元素（Blockbench 5.0 的 mesh：脸颊、眼片、裙侧垂链、
  * 迷你蓝鲸……）画出来。GeckoLib 4.8.4 能反序列化 poly_mesh 但渲染路径不读它，
- * 网格数据由模型转换脚本导出成 geo/silver_bell_mesh.json：按骨骼分组的四边形，
+ * 网格数据由模型转换脚本导出成 mesh/silver_bell_mesh.json：按骨骼分组的四边形，
  * 坐标是「格」单位，UV 已归一化，法线取顶点绕序的叉积。
  */
 public class XiaoqiMeshLayer extends GeoRenderLayer<XiaoqiEntity> {
 
     private static final ResourceLocation MESH_DATA =
-            ResourceLocation.fromNamespaceAndPath(AuroraCompanionMod.MOD_ID, "geo/silver_bell_mesh.json");
+            ResourceLocation.fromNamespaceAndPath(AuroraCompanionMod.MOD_ID, "mesh/silver_bell_mesh.json");
     private static final ResourceLocation[] TEXTURES = {
             ResourceLocation.fromNamespaceAndPath(AuroraCompanionMod.MOD_ID, "textures/entity/silver_bell.png"),
             ResourceLocation.fromNamespaceAndPath(AuroraCompanionMod.MOD_ID, "textures/entity/silver_bell_mesh.png"),

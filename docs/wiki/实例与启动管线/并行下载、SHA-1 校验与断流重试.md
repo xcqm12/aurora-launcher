@@ -3,8 +3,8 @@
 
 **本文档引用的文件**
 
-- [launch.rs](../../src-tauri/src/launch.rs)
 - [lib.rs](../../src-tauri/src/lib.rs)
+- [launch.rs](../../src-tauri/src/launch.rs)
 - [packs.rs](../../src-tauri/src/packs.rs)
 - [Cargo.toml](../../src-tauri/Cargo.toml)
 
@@ -46,8 +46,8 @@ Aurora Minecraft Launcher（`aurora-launcher`）在启动流程中需要下载�
 
 | 文件 | 职责 |
 | --- | --- |
-| [launch.rs](../../src-tauri/src/launch.rs) | 启动准备、`prepare` 流水线、`DownloadItem`、`download_all`、`download_one`、`download_streaming`、`try_download_stream`、候选 URL 生成 |
 | [lib.rs](../../src-tauri/src/lib.rs) | `DOWNLOAD_ATTEMPTS`、`friendly_download_error`、`stream_response_body`、`download_bytes_retry`、`resource_client`、`download_resource_with`、`try_download_resource`、`download_curseforge_resource`、`write_atomic`、`hide_console` |
+| [launch.rs](../../src-tauri/src/launch.rs) | 启动准备、`prepare` 流水线、`DownloadItem`、`download_all`、`download_one`、`download_streaming`、`try_download_stream`、候选 URL 生成 |
 | [packs.rs](../../src-tauri/src/packs.rs) | `.mrpack` / CurseForge 打包导入、`download_pack_file`、`allowed_pack_host` 白名单、`safe_relative` 安全检查 |
 | [Cargo.toml](../../src-tauri/Cargo.toml) | 声明 `reqwest` 的 `stream` 特性、`sha1`/`sha2`、`hex`、`futures`、`zip` 等依赖 |
 
@@ -98,14 +98,14 @@ graph TB
 
 **图表来源**
 
-- [launch.rs:640-882](../../src-tauri/src/launch.rs#L640-L882)
+- [launch.rs:661-798](../../src-tauri/src/launch.rs#L661-L798)
 - [lib.rs:1560-2000](../../src-tauri/src/lib.rs#L1560-L2000)
 - [packs.rs:82-160](../../src-tauri/src/packs.rs#L82-L160)
 
 **本节来源**
 
-- [launch.rs:600-900](../../src-tauri/src/launch.rs#L600-L900)
 - [lib.rs:1530-2000](../../src-tauri/src/lib.rs#L1530-L2000)
+- [launch.rs:640-900](../../src-tauri/src/launch.rs#L640-L900)
 - [packs.rs:70-200](../../src-tauri/src/packs.rs#L70-L200)
 - [Cargo.toml:22-36](../../src-tauri/Cargo.toml#L22-L36)
 
@@ -156,11 +156,11 @@ flowchart TD
 
 **图表来源**
 
-- [launch.rs:799-882](../../src-tauri/src/launch.rs#L799-L882)
+- [launch.rs:830-882](../../src-tauri/src/launch.rs#L830-L882)
 
 **本节来源**
 
-- [launch.rs:799-882](../../src-tauri/src/launch.rs#L799-L882)
+- [launch.rs:830-882](../../src-tauri/src/launch.rs#L830-L882)
 
 ### 重试上限 DOWNLOAD_ATTEMPTS
 
@@ -174,8 +174,8 @@ flowchart TD
 
 **本节来源**
 
-- [lib.rs:1563](../../src-tauri/src/lib.rs#L1563)
-- [launch.rs:668-680](../../src-tauri/src/launch.rs#L668-L680)
+- [lib.rs:1597](../../src-tauri/src/lib.rs#L1597)
+- [launch.rs:661-680](../../src-tauri/src/launch.rs#L661-L680)
 
 ### 原子写入约定
 
@@ -186,7 +186,7 @@ flowchart TD
 **本节来源**
 
 - [lib.rs:1996-2000](../../src-tauri/src/lib.rs#L1996-L2000)
-- [launch.rs:684-689](../../src-tauri/src/launch.rs#L684-L689)
+- [launch.rs:700-730](../../src-tauri/src/launch.rs#L700-L730)
 
 ## 架构总览
 
@@ -227,7 +227,7 @@ sequenceDiagram
 
 **图表来源**
 
-- [launch.rs:657-882](../../src-tauri/src/launch.rs#L657-L882)
+- [launch.rs:661-882](../../src-tauri/src/launch.rs#L661-L882)
 
 ## 关键组件详解
 
@@ -271,12 +271,12 @@ flowchart TD
 
 **图表来源**
 
-- [launch.rs:657-730](../../src-tauri/src/launch.rs#L657-L730)
+- [launch.rs:680-730](../../src-tauri/src/launch.rs#L680-L730)
 
 **本节来源**
 
-- [launch.rs:657-730](../../src-tauri/src/launch.rs#L657-L730)
-- [launch.rs:731-798](../../src-tauri/src/launch.rs#L731-L798)
+- [launch.rs:680-730](../../src-tauri/src/launch.rs#L680-L730)
+- [launch.rs:661-730](../../src-tauri/src/launch.rs#L661-L730)
 
 ### 组件 B：五类条目的清单收集与时序
 
@@ -422,7 +422,7 @@ flowchart TD
 
 **本节来源**
 
-- [lib.rs:1565-1615](../../src-tauri/src/lib.rs#L1565-L1615)
+- [lib.rs:1599-1615](../../src-tauri/src/lib.rs#L1599-L1615)
 - [lib.rs:1640-1920](../../src-tauri/src/lib.rs#L1640-L1920)
 
 ### 组件 E：CurseForge 受保护下载
@@ -497,7 +497,7 @@ flowchart TD
 
 **本节来源**
 
-- [lib.rs:892-900](../../src-tauri/src/lib.rs#L892-L900)
+- [lib.rs:926-940](../../src-tauri/src/lib.rs#L926-L940)
 
 ### 旧实现与新实现的差异对比
 
@@ -519,12 +519,12 @@ flowchart TD
 
 **本节来源**
 
-- [lib.rs:1565-1615](../../src-tauri/src/lib.rs#L1565-L1615)
+- [lib.rs:1599-1615](../../src-tauri/src/lib.rs#L1599-L1615)
 - [lib.rs:1640-1920](../../src-tauri/src/lib.rs#L1640-L1920)
 
 ### 组件 H：断点续传的现状说明
 
-当前 `try_download_stream`（启动管线）仍然每次均从头重新发起请求，并用 `File::create(&part_path)` 每次从零开始写入临时文件，尚未利用 `seek` 做真正的断点续传。也就是说：
+当前 `try_download_stream`（启动管线）仍然每次均从头重新发起请求，并用 `File::create` 每次从零开始写入临时文件，尚未利用 `seek` 做真正的断点续传。也就是说：
 
 - `File::create` 会每次清空 `.aurora.part`，不保留上次进度；
 - 没有使用 `std::io::Seek` / `seek(SeekFrom::Start(...))` 做断点续传；
@@ -533,7 +533,7 @@ flowchart TD
 
 **本节来源**
 
-- [launch.rs:657-730](../../src-tauri/src/launch.rs#L657-L730)
+- [launch.rs:680-730](../../src-tauri/src/launch.rs#L680-L730)
 - [lib.rs:1800-1920](../../src-tauri/src/lib.rs#L1800-L1920)
 
 ## 依赖关系分析
@@ -652,9 +652,9 @@ classDiagram
 
 **本节来源**
 
-- [lib.rs:1568-1600](../../src-tauri/src/lib.rs#L1568-L1600)
+- [lib.rs:1599-1605](../../src-tauri/src/lib.rs#L1599-L1605)
 - [lib.rs:1725-1780](../../src-tauri/src/lib.rs#L1725-L1780)
-- [launch.rs:799-882](../../src-tauri/src/launch.rs#L799-L882)
+- [launch.rs:830-882](../../src-tauri/src/launch.rs#L830-L882)
 
 ### 校验不符（SHA-1 / SHA-512）
 
@@ -758,7 +758,7 @@ flowchart TD
 
 **图表来源**
 
-- [launch.rs:657-882](../../src-tauri/src/launch.rs#L657-L882)
+- [launch.rs:661-882](../../src-tauri/src/launch.rs#L661-L882)
 
 ## 结论
 
@@ -779,11 +779,11 @@ Aurora Launcher 的下载子系统围绕 `DownloadItem` 这一个最小单元构
 
 | 名称 | 位置 | 值/行为 |
 | --- | --- | --- |
-| `DOWNLOAD_ATTEMPTS` | [lib.rs:1563](../../src-tauri/src/lib.rs#L1563) | `3` |
+| `DOWNLOAD_ATTEMPTS` | [lib.rs:1597](../../src-tauri/src/lib.rs#L1597) | `3` |
 | `DownloadFail::Terminal` / `Retryable` | [launch.rs:640-645](../../src-tauri/src/launch.rs#L640-L645) | 区分确定性失败与可重试错误 |
 | `ResourceHash::None` / `Sha1` / `Sha512` | [lib.rs:1600-1615](../../src-tauri/src/lib.rs#L1600-L1615) | 资源管线哈希模式 |
 | `ResourceFail::Terminal` / `Retryable` | [lib.rs:1617-1629](../../src-tauri/src/lib.rs#L1617-L1629) | 资源管线失败分类 |
-| `concurrency = 16`（Native） | [launch.rs:815-830](../../src-tauri/src/launch.rs#L815-L830) | 原生管线默认并发度 |
+| `concurrency = 16`（Native） | [launch.rs:830-845](../../src-tauri/src/launch.rs#L830-L845) | 原生管线默认并发度 |
 | `MODRINTH_MIRROR_URL_CDN` | [lib.rs:1766](../../src-tauri/src/lib.rs#L1766) | 自建反代 base |
 | `resource_client` | [lib.rs:1565-1585](../../src-tauri/src/lib.rs#L1565-L1585) | 连接超时 15 s + 读空闲 30 s |
 | `download_resource_with` | [lib.rs:1640-1724](../../src-tauri/src/lib.rs#L1640-L1724) | 上限 2 GiB + 已存在复用 + 候选轮询 |

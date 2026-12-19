@@ -109,7 +109,7 @@ graph TB
 
 | 模块 | 职责边界 | 在 lib.rs 中的典型引用形式 |
 | --- | --- | --- |
-| `ai` | AI 伴侣服务（DeepSeek 对话）的状态管理、JVM 参数注入、配置视图 | `ai::AiSettingsView`、`ai::get_settings_view`、`ai::save_settings`、`ai::test_chat`、`ai::install_companion`、`ai::ensure_server` |
+| `ai` | AI 伙伴服务（DeepSeek / 智谱 GLM 对话、动作解析、三端 Companion 模组安装）的状态管理、JVM 参数注入、配置视图 | `ai::AiSettingsView`、`ai::get_settings_view`、`ai::save_settings`、`ai::test_chat`、`ai::install_companion`、`ai::ensure_server` |
 | `auth` | 账户生命周期（离线账户、活跃账户切换、删除）、Minecraft Online 设备码登录 | `auth::AccountView`、`auth::DeviceCode`、`auth::PollResult`、`auth::ClientIdCheck`、`auth::launch_account` |
 | `cache` | 带过期时间的内存缓存（`cache_lookup` / `cache_store`） | 内部复用，供下载与版本查询使用 |
 | `changelog` | 应用更新日志内容返回 | `changelog::app_changelog` |

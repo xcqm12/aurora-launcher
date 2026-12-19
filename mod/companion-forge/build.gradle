@@ -5,7 +5,8 @@ buildscript {
         mavenCentral()
     }
     dependencies {
-        classpath group: 'net.minecraftforge.gradle', name: 'ForgeGradle', version: '[6.0,6.2)'
+        // 固定版本（6.0.54）：[6.0,6.2) 动态范围在离线/缓存构建时无法解析
+        classpath group: 'net.minecraftforge.gradle', name: 'ForgeGradle', version: '6.0.54'
     }
 }
 apply plugin: 'net.minecraftforge.gradle'
@@ -39,6 +40,8 @@ sourceSets.main.resources { srcDir 'src/generated/resources' }
 
 dependencies {
     minecraft "net.minecraftforge:forge:${minecraft_version}-${forge_version}"
+    // 银铃（GLM 狐娘）模型渲染用 GeckoLib；与 apocalypse_zombies 同版本，实例里已装。
+    implementation fg.deobf("software.bernie.geckolib:geckolib-forge-1.20.1:${geckolib_version}")
 }
 
 jar {
@@ -57,6 +60,7 @@ jar {
 
 repositories {
     maven { url = 'https://maven.minecraftforge.net' }
+    maven { url = 'https://dl.cloudsmith.io/public/geckolib3/geckolib/maven/' }
     mavenCentral()
     // BMCLAPI 兜底（对海外节点可能 403，放在官方源之后）
     maven { url = 'https://bmclapi2.bangbang93.com/maven' }

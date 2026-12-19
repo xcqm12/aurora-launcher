@@ -9,10 +9,10 @@ version="${file.jarVersion}"
 displayName="Aurora Companion 小七"
 authors="Aurora"
 description='''
-Aurora 启动器的游戏内 AI 伙伴「小七」。
+Aurora 启动器的游戏内 AI 伙伴「小七」（银铃 · GLM 狐娘模型）。
 
-安装后伙伴会随玩家进入世界、观察操作过程、陪你聊天（聊天框输入 #ai <问题>）；
-「自我意识」是角色扮演设定——小七不会真的替你操作游戏，只聊天、陪伴和提建议。
+安装后伙伴会随玩家进入世界、观察操作过程、陪你聊天（聊天框输入 #ai <问题>），
+还可以帮玩家收集材料、打怪、合成，或进入自主游玩模式。
 需要由 Aurora 启动器启动游戏并开启 AI 伙伴（默认开启）。
 '''
 
@@ -28,4 +28,11 @@ Aurora 启动器的游戏内 AI 伙伴「小七」。
     mandatory=true
     versionRange="[1.20.1,1.21)"
     ordering="NONE"
+    side="CLIENT"
+
+[[dependencies.aurora_companion]]
+    modId="geckolib"
+    mandatory=true
+    versionRange="[4.8.4,)"
+    ordering="AFTER"
     side="CLIENT"

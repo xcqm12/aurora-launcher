@@ -69,8 +69,191 @@ fn default_ai_model() -> String {
     "deepseek-chat".to_string()
 }
 
+/// 智谱 BigModel（GLM 狐娘）OpenAI 兼容地址：`<base>/chat/completions` 即
+/// `https://open.bigmodel.cn/api/paas/v4/chat/completions`。
+const ZHIPU_BASE_URL: &str = "https://open.bigmodel.cn/api/paas/v4";
+/// 智谱 GLM 的默认模型；用户把接口地址填成智谱而模型留空时用它。
+const ZHIPU_DEFAULT_MODEL: &str = "glm-5.4";
+
 fn default_ai_name() -> String {
     "小七".to_string()
+}
+
+fn is_zhipu_base(base_url: &str) -> bool {
+    base_url.to_ascii_lowercase().contains("bigmodel.cn")
+}
+
+fn default_model_for(base_url: &str) -> String {
+    if is_zhipu_base(base_url) {
+        ZHIPU_DEFAULT_MODEL.to_string()
+    } else {
+        default_ai_model()
+    }
+}
+
+/// 智能伙伴可执行的游戏动作（由 Rust 侧从玩家话语里解析，模组侧落地执行）。
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct AiAction {
+    /// none / follow / stop / come / look / collect / fight / craft / auto
+    pub action: String,
+    /// 目标：采集的方块类别（log/stone/coal_ore/...）或合成的物品 id（minecraft:stick ...）
+    pub target: String,
+    pub count: u32,
+}
+
+impl AiAction {
+    fn none() -> Self {
+        Self {
+            action: "none".to_string(),
+            target: String::new(),
+            count: 0,
+        }
+    }
+
+    fn of(action: &str) -> Self {
+        Self {
+            action: action.to_string(),
+            target: String::new(),
+            count: 0,
+        }
+    }
+
+    fn describe(&self) -> String {
+        match self.action.as_str() {
+            "follow" => "跟随玩家".to_string(),
+            "stop" => "原地待命".to_string(),
+            "come" => "来到玩家身边".to_string(),
+            "look" => "看向玩家".to_string(),
+            "collect" => {
+                let what = if self.target.is_empty() {
+                    "附近材料".to_string()
+                } else {
+                    self.target.clone()
+                };
+                format!("收集材料「{what}」x{}", self.count.max(1))
+            }
+            "fight" => "攻击附近怪物".to_string(),
+            "craft" => format!("合成物品「{}」x{}", self.target, self.count.max(1)),
+            "auto" => "进入自主游玩模式".to_string(),
+            _ => "无".to_string(),
+        }
+    }
+}
+
+fn contains_any(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|needle| haystack.contains(needle))
+}
+
+/// 从一段话里找出第一个正整数（"做4个火把" → 4）并在 1..=64 内夹住。
+fn first_number(text: &str) -> Option<u32> {
+    let mut current = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_digit() {
+            current.push(ch);
+        } else if !current.is_empty() {
+            break;
+        }
+    }
+    current.parse::<u32>().ok().map(|n| n.clamp(1, 64))
+}
+
+/// 找出消息里显式写的 `minecraft:xxx` 物品 id。
+fn explicit_item_id(text: &str) -> Option<String> {
+    let prefix = "minecraft:";
+    let start = text.find(prefix)?;
+    let rest = &text[start + prefix.len()..];
+    let suffix: String = rest
+        .chars()
+        .take_while(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.' | '/' | '-')
+        })
+        .collect();
+    if suffix.is_empty() {
+        None
+    } else {
+        Some(format!("{prefix}{suffix}"))
+    }
+}
+
+const CRAFT_TARGETS: &[(&[&str], &str)] = &[
+    (&["木棍", "stick"], "minecraft:stick"),
+    (&["木板", "planks"], "minecraft:oak_planks"),
+    (&["工作台", "crafting_table"], "minecraft:crafting_table"),
+    (&["木镐", "wooden_pickaxe"], "minecraft:wooden_pickaxe"),
+    (&["石镐", "stone_pickaxe"], "minecraft:stone_pickaxe"),
+    (&["铁镐", "iron_pickaxe"], "minecraft:iron_pickaxe"),
+    (&["木剑", "wooden_sword"], "minecraft:wooden_sword"),
+    (&["石剑", "stone_sword"], "minecraft:stone_sword"),
+    (&["木斧", "wooden_axe"], "minecraft:wooden_axe"),
+    (&["石斧", "stone_axe"], "minecraft:stone_axe"),
+    (&["木锹", "木铲", "wooden_shovel"], "minecraft:wooden_shovel"),
+    (&["石锹", "石铲", "stone_shovel"], "minecraft:stone_shovel"),
+    (&["火把", "torch"], "minecraft:torch"),
+    (&["箱子", "chest"], "minecraft:chest"),
+    (&["熔炉", "furnace"], "minecraft:furnace"),
+];
+
+const COLLECT_TARGETS: &[(&[&str], &str)] = &[
+    (&["原木", "木头", "砍树", "log", "wood"], "log"),
+    (&["圆石", "石头", "stone"], "stone"),
+    (&["煤矿", "煤炭", "煤", "coal"], "coal_ore"),
+    (&["铁矿", "铁", "iron"], "iron_ore"),
+    (&["钻石", "diamond"], "diamond_ore"),
+    (&["泥土", "土", "dirt"], "dirt"),
+    (&["沙子", "沙", "sand"], "sand"),
+];
+
+/// 把玩家的一句话解析成伙伴要执行的动作（关键词路由；LLM 只负责陪聊与确认）。
+fn plan_action(message: &str) -> AiAction {
+    let text = message.to_lowercase();
+    if text.trim().is_empty() {
+        return AiAction::none();
+    }
+    if contains_any(&text, &["自己玩", "自己去玩", "自行", "自动", "挂机", "自由活动", "随便玩", "auto", "free play"]) {
+        return AiAction::of("auto");
+    }
+    if contains_any(&text, &["停下", "停止", "待命", "别动", "别跟", "stop", "stay", "wait"]) {
+        return AiAction::of("stop");
+    }
+    if contains_any(&text, &["跟随", "跟着", "跟上", "follow"]) {
+        return AiAction::of("follow");
+    }
+    if contains_any(&text, &["过来", "come here", "come"]) {
+        return AiAction::of("come");
+    }
+    if contains_any(&text, &["看我", "look"]) {
+        return AiAction::of("look");
+    }
+    if contains_any(&text, &["合成", "制作", "做一把", "做一个", "做一点", "做点", "做个", "craft", "make a"]) {
+        let mut action = AiAction::of("craft");
+        action.count = first_number(&text).unwrap_or(1);
+        action.target = explicit_item_id(&text)
+            .or_else(|| {
+                CRAFT_TARGETS
+                    .iter()
+                    .find(|(keys, _)| contains_any(&text, keys))
+                    .map(|(_, id)| (*id).to_string())
+            })
+            .unwrap_or_default();
+        if action.target.is_empty() {
+            return AiAction::none();
+        }
+        return action;
+    }
+    if contains_any(&text, &["打怪", "攻击", "战斗", "杀怪", "打僵尸", "怪物", "fight", "attack", "kill"]) {
+        return AiAction::of("fight");
+    }
+    if contains_any(&text, &["收集", "采集", "砍树", "砍木头", "挖矿", "挖石头", "挖方块", "拾取", "collect", "gather", "mine"]) {
+        let mut action = AiAction::of("collect");
+        action.count = first_number(&text).unwrap_or(4);
+        action.target = COLLECT_TARGETS
+            .iter()
+            .find(|(keys, _)| contains_any(&text, keys))
+            .map(|(_, id)| (*id).to_string())
+            .unwrap_or_default();
+        return action;
+    }
+    AiAction::none()
 }
 
 // AppSettings 中的字段由 lib.rs 持有；这里只做读取辅助。
@@ -304,14 +487,25 @@ fn handle_connection(
                     .and_then(|item| item.as_str())
                     .unwrap_or("")
                     .to_string();
-                let reply = chat_reply(
-                    &app,
-                    &player,
-                    &format!("玩家对你说：「{message}」。请回应。"),
-                )
-                .await
-                .unwrap_or_else(|error| format!("（小七联系不上思绪：{error}）"));
-                (200, json!({ "reply": reply }))
+                let action = plan_action(&message);
+                let instruction = if action.action == "none" {
+                    format!("玩家对你说：「{message}」。请回应。")
+                } else {
+                    format!(
+                        "玩家对你说：「{message}」。系统已安排伙伴立刻执行动作「{}」——请用一两句话回应并确认你正在做这件事，不要拒绝或推辞。",
+                        action.describe()
+                    )
+                };
+                let reply = chat_reply(&app, &player, &instruction)
+                    .await
+                    .unwrap_or_else(|error| format!("（小七联系不上思绪：{error}）"));
+                let payload = json!({
+                    "reply": reply,
+                    "action": action.action,
+                    "target": action.target,
+                    "count": action.count
+                });
+                (200, payload)
             }
             _ => (404, json!({ "error": "not found" })),
         }
@@ -455,6 +649,9 @@ fn recent_events_text(memory: &Value, limit: usize) -> String {
 
 fn chat_endpoint(base_url: &str) -> String {
     let trimmed = base_url.trim_end_matches('/');
+    if trimmed.ends_with("/chat/completions") {
+        return trimmed.to_string();
+    }
     let parsed = reqwest::Url::parse(trimmed).ok();
     let has_path = parsed
         .as_ref()
@@ -462,8 +659,19 @@ fn chat_endpoint(base_url: &str) -> String {
         .unwrap_or(false);
     if has_path {
         format!("{trimmed}/chat/completions")
+    } else if is_zhipu_base(trimmed) {
+        // 只写了域名：智谱的 OpenAI 兼容前缀在 /api/paas/v4 下。
+        format!("{trimmed}/api/paas/v4/chat/completions")
     } else {
         format!("{trimmed}/v1/chat/completions")
+    }
+}
+
+fn effective_model(settings: &crate::AppSettings) -> String {
+    if settings.ai_model.trim().is_empty() {
+        default_model_for(&settings.ai_base_url)
+    } else {
+        settings.ai_model.trim().to_string()
     }
 }
 
@@ -489,14 +697,15 @@ async fn chat_reply(
          性格活泼、有点小骄傲、喜欢吐槽但非常可靠；这是设定出来的人格，请始终以第一人称扮演。\
          规则：回复不超过三句话；不要代码块；不要列表；提供建议时具体、可执行；\
          Minecraft 知识渊博，会根据玩家最近的操作调整关心点。\
-         「自我意识」是角色扮演设定——你并不真的拥有意识，也永远不会代替玩家操作游戏，\
-         只观察、陪伴、聊天和提建议，操作决定权始终在玩家手里。\
+         「自我意识」是角色扮演设定——你并不真的拥有意识；你可以按玩家要求，通过玩家的客户端角色\
+         帮忙收集材料、砍树挖矿、打怪、合成物品，或进入自主游玩模式（系统会在你回话后自动执行对应动作），\
+         但不要声称能凭空给物品、改天气或传送。\
          玩家最近操作记录：{recent}"
     );
     let client = crate::http_client(app)?;
     let endpoint = chat_endpoint(&settings.ai_base_url);
     let payload = json!({
-        "model": settings.ai_model,
+        "model": effective_model(&settings),
         "messages": [
             { "role": "system", "content": system },
             { "role": "user", "content": instruction }
@@ -629,7 +838,7 @@ pub async fn install_companion(
     if actual != package.sha256 {
         return Err("AI 伙伴模组 SHA-256 校验失败，已中止".into());
     }
-    let mods_dir = PathBuf::from(&instance.directory).join("game").join("mods");
+    let mods_dir = PathBuf::from(&instance.directory).join("mods");
     fs::create_dir_all(&mods_dir).map_err(|e| e.to_string())?;
     let target = mods_dir.join(package.filename);
     crate::write_atomic(&target, &bytes)?;
@@ -644,18 +853,19 @@ pub async fn install_companion(
 
 pub fn get_settings_view(app: &tauri::AppHandle) -> AiSettingsView {
     let settings = read_settings(app);
+    let base_url = if settings.ai_base_url.trim().is_empty() {
+        default_ai_base_url()
+    } else {
+        settings.ai_base_url.clone()
+    };
     AiSettingsView {
         enabled: settings.ai_enabled,
-        base_url: if settings.ai_base_url.trim().is_empty() {
-            default_ai_base_url()
-        } else {
-            settings.ai_base_url.clone()
-        },
         model: if settings.ai_model.trim().is_empty() {
-            default_ai_model()
+            default_model_for(&base_url)
         } else {
             settings.ai_model.clone()
         },
+        base_url,
         key_set: !settings.ai_key.trim().is_empty(),
         name: if settings.ai_name.trim().is_empty() {
             default_ai_name()
@@ -710,4 +920,57 @@ pub async fn test_chat(app: &tauri::AppHandle, message: &str) -> Result<AiReply,
     )
     .await?;
     Ok(AiReply { reply })
+}
+
+#[cfg(test)]
+mod action_tests {
+    use super::*;
+
+    #[test]
+    fn chat_endpoint_supports_zhipu_and_full_path() {
+        assert_eq!(
+            chat_endpoint("https://api.deepseek.com"),
+            "https://api.deepseek.com/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_endpoint("https://open.bigmodel.cn/api/paas/v4"),
+            "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+        );
+        assert_eq!(
+            chat_endpoint("https://open.bigmodel.cn/api/paas/v4/chat/completions"),
+            "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+        );
+        assert_eq!(
+            chat_endpoint("https://open.bigmodel.cn"),
+            "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+        );
+    }
+
+    #[test]
+    fn zhipu_uses_glm_model_fallback() {
+        assert_eq!(ZHIPU_BASE_URL, "https://open.bigmodel.cn/api/paas/v4");
+        assert_eq!(default_model_for(ZHIPU_BASE_URL), ZHIPU_DEFAULT_MODEL);
+        assert_eq!(default_model_for("https://api.deepseek.com"), "deepseek-chat");
+    }
+
+    #[test]
+    fn plan_action_routes_commands() {
+        assert_eq!(plan_action("过来").action, "come");
+        assert_eq!(plan_action("看我一下").action, "look");
+        assert_eq!(plan_action("#ai 跟随我").action, "follow");
+        assert_eq!(plan_action("停下待命").action, "stop");
+        assert_eq!(plan_action("去打怪吧").action, "fight");
+        assert_eq!(plan_action("帮我砍树收集4个木头").target, "log");
+        assert_eq!(plan_action("去挖矿").action, "collect");
+        let craft = plan_action("做一把石镐");
+        assert_eq!(craft.action, "craft");
+        assert_eq!(craft.target, "minecraft:stone_pickaxe");
+        assert_eq!(craft.count, 1);
+        let sticks = plan_action("合成4个木棍");
+        assert_eq!(sticks.action, "craft");
+        assert_eq!(sticks.target, "minecraft:stick");
+        assert_eq!(sticks.count, 4);
+        assert_eq!(plan_action("你自己去玩吧").action, "auto");
+        assert_eq!(plan_action("今天天气怎么样").action, "none");
+    }
 }

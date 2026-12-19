@@ -9,6 +9,7 @@ import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.fabric.api.client.rendering.v1.EntityRendererRegistry;
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
+import net.minecraft.world.entity.EntitySpawnReason;
 import net.minecraft.world.phys.Vec3;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -21,32 +22,33 @@ import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 
 /**
- * 小七客户端逻辑（实验项目）：
- * 1. 进世界自动生成幽灵假玩家（客户端专属，服务端不可见，任意服务器可用）
+ * 小七客户端逻辑（1.21.4）：
+ * 1. 进世界自动生成幽灵实体（客户端专属，服务端不可见），外观是银铃（GLM 狐娘）GeckoLib 模型
  * 2. 跟随玩家（平滑锚点趋近），支持 #ai 指令切换跟随/待命/过来/看我
  * 3. 聊天走启动器本地 AI 桥（127.0.0.1:<port>，Bearer token），
- *    由 Rust 侧决定走 LLM 还是规则兜底
+ *    响应里的 action/target/count 交给 {@link CompanionBot} 真实执行（收集/打怪/合成/自主游玩）
  */
 public class XiaoqiClient implements ClientModInitializer {
     private static final Gson GSON = new Gson();
     private static final Logger LOGGER = LoggerFactory.getLogger("xiaoqi-companion");
     private static final String PREFIX = "#ai";
+    private static final int COMPANION_ENTITY_ID = 95270001;
 
-    private final HttpClient http = HttpClient.newBuilder()
+    private static final HttpClient HTTP = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(5))
             .build();
 
-    private String port = "";
-    private String token = "";
-    private String playerName = "Player";
-    private boolean bridge = false;
-    private boolean inWorld = false;
-    private boolean awaitingReply = false;
-    private int tickCounter = 0;
-    private XiaoqiEntity companion;
-    private Vec3 anchor = Vec3.ZERO;
+    private static String port = "";
+    private static String token = "";
+    private static String playerName = "Player";
+    private static boolean bridge = false;
+    private static boolean inWorld = false;
+    private static boolean awaitingReply = false;
+    private static int tickCounter = 0;
+    private static XiaoqiEntity companion;
+    private static Vec3 anchor = Vec3.ZERO;
     /** look 指令的剩余 tick（>0 时持续看向玩家）。 */
-    private int lookTicks = 0;
+    private static int lookTicks = 0;
 
     @Override
     public void onInitializeClient() {
@@ -64,23 +66,28 @@ public class XiaoqiClient implements ClientModInitializer {
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
             inWorld = true;
             tickCounter = 0;
+            awaitingReply = false;
             companion = null; // 下次 tick 重新生成
             if (bridge) {
                 JsonObject body = new JsonObject();
                 body.addProperty("player", playerName);
+                body.addProperty("singleplayer", client.isSingleplayer());
                 post("/hello", body).thenAccept(reply -> {
                     String greeting = stringField(reply, "greeting");
                     if (!greeting.isEmpty()) {
-                        say(greeting);
+                        runOnClient(() -> say(greeting));
                     }
                 });
             } else {
-                say("§7(小七已就位——启动器未开启 AI 桥，可用 #ai 跟随 / #ai 停下 指挥)");
+                say("§7(小七已就位——启动器未开启 AI 桥，可用 #ai 跟随 / 停下 指挥)");
             }
         });
 
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
             inWorld = false;
+            awaitingReply = false;
+            lookTicks = 0;
+            CompanionBot.reset();
             removeCompanion();
         });
 
@@ -101,7 +108,7 @@ public class XiaoqiClient implements ClientModInitializer {
         LOGGER.info("Xiaoqi companion ready: bridge={} player={}", bridge, playerName);
     }
 
-    /* ── 每 tick：维持实体 + 跟随锚点 ───────────────────── */
+    /* ── 每 tick：维持实体 + 跟随锚点 + 自动执行 ───────────── */
 
     private void onTick(Minecraft client) {
         if (!inWorld || client.player == null || client.level == null) {
@@ -115,9 +122,9 @@ public class XiaoqiClient implements ClientModInitializer {
 
         var player = client.player;
         if (companion.mode() == XiaoqiEntity.Mode.FOLLOW) {
-            // 锚点：玩家身后 2.0 格、右肩侧 0.9 格，脚底与玩家同高
+            // 锚点：玩家身后 2.2 格、右肩侧 0.9 格，脚底与玩家同高
             double yaw = Math.toRadians(player.getYRot());
-            Vec3 back = new Vec3(-Math.sin(yaw), 0, Math.cos(yaw)).scale(-2.0);
+            Vec3 back = new Vec3(-Math.sin(yaw), 0, Math.cos(yaw)).scale(-2.2);
             Vec3 right = new Vec3(Math.cos(yaw), 0, Math.sin(yaw)).scale(0.9);
             anchor = player.position().add(back).add(right);
         }
@@ -127,7 +134,13 @@ public class XiaoqiClient implements ClientModInitializer {
             companion.setLookingAtPlayer(true);
         } else {
             companion.setLookingAtPlayer(false);
+            if (companion.mode() == XiaoqiEntity.Mode.FOLLOW) {
+                companion.setYRot(player.getYRot());
+            }
         }
+        companion.setRunning(player.isSprinting());
+        companion.clientTick(lookTicks > 0 ? player.getEyePosition() : null);
+        CompanionBot.tick(client);
     }
 
     private void spawnCompanion(Minecraft client) {
@@ -136,12 +149,13 @@ public class XiaoqiClient implements ClientModInitializer {
         if (player == null || level == null) {
             return;
         }
-        XiaoqiEntity entity = XiaoqiMod.XIAOQI.create(level, net.minecraft.world.entity.EntitySpawnReason.COMMAND);
+        XiaoqiEntity entity = XiaoqiMod.XIAOQI.create(level, EntitySpawnReason.COMMAND);
         if (entity == null) {
             LOGGER.warn("小七生成失败：实体类型 create 返回 null");
             return;
         }
         anchor = player.position();
+        entity.setId(COMPANION_ENTITY_ID);
         entity.setAnchor(anchor);
         entity.setPos(player.getX(), player.getY(), player.getZ());
         entity.setYRot(player.getYRot());
@@ -159,32 +173,52 @@ public class XiaoqiClient implements ClientModInitializer {
         }
     }
 
+    static XiaoqiEntity follower() {
+        return companion;
+    }
+
+    static void setFollowerMode(XiaoqiEntity.Mode mode) {
+        if (companion != null) {
+            companion.setMode(mode);
+            companion.setAnchor(companion.position());
+        }
+    }
+
+    static void bringFollowerToPlayer() {
+        Minecraft client = Minecraft.getInstance();
+        if (companion != null && client.player != null) {
+            Vec3 pos = client.player.position();
+            companion.setPos(pos.x, pos.y, pos.z);
+            companion.setAnchor(pos);
+        }
+    }
+
+    static void lookAtPlayer(int ticks) {
+        lookTicks = Math.max(lookTicks, ticks);
+    }
+
     /* ── 聊天指令 ───────────────────────────────────────── */
 
     private void handleCommand(String text) {
         String lower = text.toLowerCase();
         // 本地规则（立即生效，无需 AI 桥）
         if (lower.contains("跟随") || lower.contains("跟着") || lower.contains("跟上") || lower.contains("follow")) {
-            setMode(XiaoqiEntity.Mode.FOLLOW);
+            setFollowerMode(XiaoqiEntity.Mode.FOLLOW);
             say("好，跟着你。");
             return;
         }
         if (lower.contains("停下") || lower.contains("待命") || lower.contains("stop") || lower.contains("stay")) {
-            setMode(XiaoqiEntity.Mode.STOP);
+            setFollowerMode(XiaoqiEntity.Mode.STOP);
             say("好，我在这儿等你。");
             return;
         }
         if (lower.contains("过来") || lower.contains("come")) {
-            var player = Minecraft.getInstance().player;
-            if (player != null && companion != null) {
-                anchor = player.position();
-                companion.setPos(player.getX(), player.getY(), player.getZ());
-            }
+            bringFollowerToPlayer();
             say("来啦。");
             return;
         }
         if (lower.contains("看我") || lower.contains("look")) {
-            lookTicks = 100;
+            lookAtPlayer(100);
             say("嗯，在看你。");
             return;
         }
@@ -194,12 +228,6 @@ public class XiaoqiClient implements ClientModInitializer {
             return;
         }
         ask(text);
-    }
-
-    private void setMode(XiaoqiEntity.Mode mode) {
-        if (companion != null) {
-            companion.setMode(mode);
-        }
     }
 
     private void ask(String question) {
@@ -215,34 +243,25 @@ public class XiaoqiClient implements ClientModInitializer {
         post("/chat", body).thenAccept(reply -> {
             String answer = stringField(reply, "reply");
             String action = stringField(reply, "action");
-            applyAction(action);
-            say(answer.isEmpty() ? "（小七走神了，再问一次试试）" : answer);
-            awaitingReply = false;
+            String target = stringField(reply, "target");
+            int count = intField(reply, "count");
+            runOnClient(() -> {
+                say(answer.isEmpty() ? "（小七走神了，再问一次试试）" : answer);
+                awaitingReply = false;
+                if (!action.isEmpty() && !"none".equalsIgnoreCase(action)) {
+                    CompanionBot.handleAction(action, target, count);
+                }
+            });
         }).exceptionally(error -> {
-            say("（联系不上 AI：检查启动器设置里的 AI 开关与 Key）");
-            awaitingReply = false;
+            runOnClient(() -> {
+                say("（联系不上 AI：检查启动器设置里的 AI 开关与 Key）");
+                awaitingReply = false;
+            });
             return null;
         });
     }
 
-    private void applyAction(String action) {
-        switch (action) {
-            case "follow" -> setMode(XiaoqiEntity.Mode.FOLLOW);
-            case "stop" -> setMode(XiaoqiEntity.Mode.STOP);
-            case "come" -> {
-                var player = Minecraft.getInstance().player;
-                if (player != null && companion != null) {
-                    anchor = player.position();
-                    companion.setPos(player.getX(), player.getY(), player.getZ());
-                }
-            }
-            case "look" -> lookTicks = 100;
-            default -> {
-            }
-        }
-    }
-
-    private CompletableFuture<JsonObject> post(String path, JsonObject body) {
+    private static CompletableFuture<JsonObject> post(String path, JsonObject body) {
         HttpRequest request;
         try {
             request = HttpRequest.newBuilder()
@@ -255,15 +274,25 @@ public class XiaoqiClient implements ClientModInitializer {
         } catch (Exception error) {
             return CompletableFuture.failedFuture(error);
         }
-        return http.sendAsync(request, HttpResponse.BodyHandlers.ofString())
-                .thenApply(response -> GSON.fromJson(response.body(), JsonObject.class))
+        return HTTP.sendAsync(request, HttpResponse.BodyHandlers.ofString())
+                .thenApply(response -> {
+                    JsonObject parsed = GSON.fromJson(response.body(), JsonObject.class);
+                    return parsed == null ? new JsonObject() : parsed;
+                })
                 .exceptionally(error -> {
                     LOGGER.warn("AI bridge request failed", error);
                     return new JsonObject();
                 });
     }
 
-    private void say(String message) {
+    private static void runOnClient(Runnable task) {
+        Minecraft client = Minecraft.getInstance();
+        if (client != null) {
+            client.execute(task);
+        }
+    }
+
+    static void say(String message) {
         Minecraft client = Minecraft.getInstance();
         if (client != null && client.gui != null) {
             client.gui.getChat().addMessage(Component.literal("§d[小七] §f" + message));
@@ -271,10 +300,24 @@ public class XiaoqiClient implements ClientModInitializer {
     }
 
     private static String stringField(JsonObject object, String field) {
-        if (object == null) {
+        if (object == null || !object.has(field) || object.get(field).isJsonNull()) {
             return "";
         }
-        return object.has(field) && !object.get(field).isJsonNull()
-                ? object.get(field).getAsString() : "";
+        try {
+            return object.get(field).getAsString();
+        } catch (RuntimeException e) {
+            return "";
+        }
+    }
+
+    private static int intField(JsonObject object, String field) {
+        if (object == null || !object.has(field) || object.get(field).isJsonNull()) {
+            return 0;
+        }
+        try {
+            return object.get(field).getAsInt();
+        } catch (RuntimeException e) {
+            return 0;
+        }
     }
 }

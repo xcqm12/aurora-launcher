@@ -3569,8 +3569,8 @@ function AiCard({
         <div>
           <h3>AI 伙伴（游戏内）</h3>
           <p>
-            安装 Companion 模组后，伙伴会随玩家进入世界、观察操作、陪你聊天；默认开启。
-            「自我意识」是角色扮演设定，伙伴不会替你操作游戏。
+            安装 Companion 模组后，伙伴（银铃 · GLM 狐娘模型）会随玩家进入世界、观察操作、陪你聊天；
+            在游戏里用 #ai 还能让她帮忙收集材料、打怪、合成，或说「你自己去玩」让她自主游玩。
           </p>
         </div>
       </div>
@@ -3593,12 +3593,37 @@ function AiCard({
           spellCheck={false}
         />
       </label>
+      <div className="field-label">
+        服务商预设（一键填入接口地址与模型）
+        <div className="inline-field">
+          <button
+            type="button"
+            className="ghost-button"
+            onClick={() => {
+              setBaseUrl("https://open.bigmodel.cn/api/paas/v4");
+              setModel("glm-5.4");
+            }}
+          >
+            智谱 GLM · 狐娘
+          </button>
+          <button
+            type="button"
+            className="ghost-button"
+            onClick={() => {
+              setBaseUrl("https://api.deepseek.com");
+              setModel("deepseek-chat");
+            }}
+          >
+            DeepSeek
+          </button>
+        </div>
+      </div>
       <label className="field-label">
-        接口地址（OpenAI 兼容；默认 DeepSeek）
+        接口地址（OpenAI 兼容；DeepSeek 填 https://api.deepseek.com，智谱填 https://open.bigmodel.cn/api/paas/v4）
         <input
           value={baseUrl}
           onChange={(event) => setBaseUrl(event.target.value)}
-          placeholder="https://api.deepseek.com"
+          placeholder="https://open.bigmodel.cn/api/paas/v4"
           spellCheck={false}
         />
       </label>
@@ -3607,7 +3632,7 @@ function AiCard({
         <input
           value={model}
           onChange={(event) => setModel(event.target.value)}
-          placeholder="deepseek-chat"
+          placeholder="glm-5.4 / deepseek-chat"
           spellCheck={false}
         />
       </label>
@@ -3642,7 +3667,10 @@ function AiCard({
       {reply && <p className="security-note">小七：{reply}</p>}
       <p className="security-note">
         Key 经 DPAPI 加密存放，只在启动器本地使用（模组 → 本地回环 → 启动器 → AI 接口），不写入日志，也不进模组配置。
-        游戏内用 <b>#ai 你的问题</b> 与伙伴对话；单机模式还会出现跟随的伙伴实体。
+        游戏内用 <b>#ai 你的问题</b> 与伙伴对话；单机模式还会出现跟随的银铃（狐娘）实体。
+        点「智谱 GLM · 狐娘」一键填入智谱接口地址与模型（glm-5.4），再填入智谱 API Key 即可使用智谱接口。
+        动作指令示例：<b>#ai 帮我砍树收集木头</b>、<b>#ai 去打怪</b>、<b>#ai 做一把石镐</b>、<b>#ai 你自己去玩</b>；
+        动作都由你的客户端角色执行（正常键鼠输入与客户端数据包），不会绕过服务器规则。
       </p>
     </section>
   );

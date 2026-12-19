@@ -5,8 +5,6 @@ import com.google.gson.JsonObject;
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
-import net.minecraft.world.entity.EntityType;
-import net.minecraft.world.entity.animal.allay.Allay;
 import net.minecraft.world.phys.Vec3;
 import net.minecraftforge.client.event.ClientChatEvent;
 import net.minecraftforge.client.event.ClientChatReceivedEvent;
@@ -29,15 +27,16 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 
 /**
- * Aurora Companion 客户端主体：随玩家进入世界（单机 Allay 跟随）、
- * 观察操作过程（生命/维度/聊天/系统消息缓冲上报）、陪你聊天（#ai 前缀）。
+ * Aurora Companion 客户端主体：随玩家进入世界（单机出现银铃模型跟随实体）、
+ * 观察操作过程（生命/维度/聊天/系统消息缓冲上报）、陪你聊天（#ai 前缀），
+ * 并执行启动器解析出的游戏动作（收集材料 / 打怪 / 合成 / 自主游玩，见 {@link CompanionBot}）。
  *
  * <p>与启动器本地回环 AI 代理通信：JVM 属性 aurora.ai.port/token/player
- * 由启动器注入；「自我意识」是人格设定，本模组从不发送任何游戏操作。</p>
+ * 由启动器注入；所有动作都走玩家自己的客户端输入与数据包。</p>
  */
 public final class ClientCompanion {
-    private static final Gson GSON = new Gson();
-    private static final Logger LOGGER = LoggerFactory.getLogger("aurora-companion");
+    static final Gson GSON = new Gson();
+    static final Logger LOGGER = LoggerFactory.getLogger("aurora-companion");
     private static final String PREFIX = "#ai";
     /** 客户端侧跟随实体的固定实体 id（单机演示用，避免与真实实体冲突）。 */
     private static final int COMPANION_ENTITY_ID = 95270001;
@@ -53,14 +52,19 @@ public final class ClientCompanion {
     private static int tickCounter = 0;
     private static int lastHealth = -1;
     private static String lastDimension = "";
+    private static int lookTicks = 0;
     private static final ArrayDeque<String> eventBuffer = new ArrayDeque<>();
-    private static Allay follower;
+    static XiaoqiEntity follower;
 
     private static final HttpClient HTTP = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(5))
             .build();
 
     private ClientCompanion() {
+    }
+
+    static XiaoqiEntity follower() {
+        return follower;
     }
 
     /** 仅客户端（{@code FMLEnvironment.dist.isClient()}）时调用一次。 */
@@ -111,7 +115,7 @@ public final class ClientCompanion {
                 post("/hello", body).thenAccept(reply -> {
                     String greeting = stringField(reply, "greeting");
                     if (!greeting.isEmpty()) {
-                        say(greeting);
+                        runOnClient(() -> say(greeting));
                     }
                 });
             }
@@ -119,6 +123,8 @@ public final class ClientCompanion {
             @SubscribeEvent
             public void onLoggingOut(ClientPlayerNetworkEvent.LoggingOut event) {
                 inWorld = false;
+                lookTicks = 0;
+                CompanionBot.reset();
                 removeFollower();
                 lastHealth = -1;
                 lastDimension = "";
@@ -166,39 +172,48 @@ public final class ClientCompanion {
             lastDimension = dimension;
         }
 
+        if (lookTicks > 0) {
+            lookTicks--;
+        }
         tickFollower(client);
+        CompanionBot.tick(client);
 
         if (tickCounter % OBSERVE_FLUSH_TICKS == 0 && !eventBuffer.isEmpty()) {
             flushObservations(client);
         }
     }
 
+    /* ── 跟随实体：银铃（GLM 狐娘）模型 ───────────────────────── */
+
     private static void tickFollower(Minecraft client) {
         if (client.player == null || client.level == null || !client.isSingleplayer()) {
             return;
         }
-        if (follower == null || follower.isRemoved()) {
-            follower = EntityType.ALLAY.create(client.level);
+        if (follower == null || follower.isRemoved() || follower.level() != client.level) {
+            follower = AuroraCompanionMod.XIAOQI.get().create(client.level);
             if (follower != null) {
+                follower.setId(COMPANION_ENTITY_ID);
                 follower.setPos(client.player.position());
-                follower.setNoAi(true);
-                follower.setSilent(true);
-                follower.setCustomName(Component.literal("小七"));
+                follower.setMode(XiaoqiEntity.Mode.FOLLOW);
+                follower.setCustomName(Component.literal("§d小七"));
                 follower.setCustomNameVisible(true);
-                // ClientLevel.addEntity(int,Entity) 在 1.20.1 是 private；
-                // putNonPlayerEntity 是它的公开等价（Fabric 1.21 addEntity 同义）。
                 client.level.putNonPlayerEntity(COMPANION_ENTITY_ID, follower);
             }
             return;
         }
-        Vec3 anchor = client.player.position().add(
-                Math.cos(tickCounter * 0.05) * 1.4, 1.6, Math.sin(tickCounter * 0.05) * 1.4
-        );
-        follower.setPos(anchor.x, anchor.y, anchor.z);
-        follower.getNavigation().stop();
-        Vec3 look = client.player.getEyePosition().subtract(follower.position());
-        follower.setYRot((float) (Math.atan2(look.z, look.x) * 180 / Math.PI) - 90);
-        follower.setXRot((float) (-Math.atan2(look.y, Math.sqrt(look.x * look.x + look.z * look.z)) * 180 / Math.PI));
+        if (follower.mode() == XiaoqiEntity.Mode.FOLLOW) {
+            double yaw = Math.toRadians(client.player.getYRot());
+            Vec3 back = new Vec3(-Math.sin(yaw), 0, Math.cos(yaw)).scale(-2.2);
+            Vec3 side = new Vec3(Math.cos(yaw), 0, Math.sin(yaw)).scale(0.9);
+            Vec3 anchor = client.player.position().add(back).add(side);
+            follower.setAnchor(anchor);
+            if (lookTicks <= 0) {
+                follower.setYRot(client.player.getYRot());
+            }
+        }
+        follower.setLookingAtPlayer(lookTicks > 0);
+        follower.setRunning(client.player.isSprinting());
+        follower.clientTick();
     }
 
     private static void removeFollower() {
@@ -206,6 +221,26 @@ public final class ClientCompanion {
             follower.discard();
             follower = null;
         }
+    }
+
+    static void setFollowerMode(XiaoqiEntity.Mode mode) {
+        if (follower != null) {
+            follower.setMode(mode);
+            follower.setAnchor(follower.position());
+        }
+    }
+
+    static void bringFollowerToPlayer() {
+        Minecraft client = Minecraft.getInstance();
+        if (follower != null && client.player != null) {
+            Vec3 pos = client.player.position();
+            follower.setPos(pos.x, pos.y, pos.z);
+            follower.setAnchor(pos);
+        }
+    }
+
+    static void lookAtPlayer(int ticks) {
+        lookTicks = Math.max(lookTicks, ticks);
     }
 
     private static String describePosition(Minecraft client) {
@@ -256,7 +291,7 @@ public final class ClientCompanion {
         post("/observe", body).thenAccept(reply -> {
             String remark = stringField(reply, "remark");
             if (remark != null && !remark.isEmpty()) {
-                say(remark);
+                runOnClient(() -> say(remark));
             }
         });
     }
@@ -273,11 +308,21 @@ public final class ClientCompanion {
         body.addProperty("message", question);
         post("/chat", body).thenAccept(reply -> {
             String answer = stringField(reply, "reply");
-            say(answer.isEmpty() ? "（小七走神了，再问一次试试）" : answer);
-            awaitingReply = false;
+            String action = stringField(reply, "action");
+            String target = stringField(reply, "target");
+            int count = intField(reply, "count");
+            runOnClient(() -> {
+                say(answer.isEmpty() ? "（小七走神了，再问一次试试）" : answer);
+                awaitingReply = false;
+                if (!action.isEmpty() && !"none".equalsIgnoreCase(action)) {
+                    CompanionBot.handleAction(action, target, count);
+                }
+            });
         }).exceptionally(error -> {
-            say("（小七暂时联系不上思绪：检查启动器 AI 设置）");
-            awaitingReply = false;
+            runOnClient(() -> {
+                say("（小七暂时联系不上思绪：检查启动器 AI 设置）");
+                awaitingReply = false;
+            });
             return null;
         });
     }
@@ -296,14 +341,24 @@ public final class ClientCompanion {
             return CompletableFuture.failedFuture(error);
         }
         return HTTP.sendAsync(request, HttpResponse.BodyHandlers.ofString())
-                .thenApply(response -> GSON.fromJson(response.body(), JsonObject.class))
+                .thenApply(response -> {
+                    JsonObject parsed = GSON.fromJson(response.body(), JsonObject.class);
+                    return parsed == null ? new JsonObject() : parsed;
+                })
                 .exceptionally(error -> {
                     LOGGER.warn("Aurora AI request failed", error);
                     return new JsonObject();
                 });
     }
 
-    private static void say(String message) {
+    private static void runOnClient(Runnable task) {
+        Minecraft client = Minecraft.getInstance();
+        if (client != null) {
+            client.execute(task);
+        }
+    }
+
+    static void say(String message) {
         Minecraft client = Minecraft.getInstance();
         if (client != null && client.gui != null) {
             client.gui.getChat().addMessage(Component.literal("§d[小七] §f" + message));
@@ -311,11 +366,25 @@ public final class ClientCompanion {
     }
 
     private static String stringField(JsonObject object, String field) {
-        if (object == null) {
+        if (object == null || !object.has(field) || object.get(field).isJsonNull()) {
             return "";
         }
-        return object.has(field) && !object.get(field).isJsonNull()
-                ? object.get(field).getAsString() : "";
+        try {
+            return object.get(field).getAsString();
+        } catch (RuntimeException e) {
+            return "";
+        }
+    }
+
+    private static int intField(JsonObject object, String field) {
+        if (object == null || !object.has(field) || object.get(field).isJsonNull()) {
+            return 0;
+        }
+        try {
+            return object.get(field).getAsInt();
+        } catch (RuntimeException e) {
+            return 0;
+        }
     }
 
     private static String escape(String value) {

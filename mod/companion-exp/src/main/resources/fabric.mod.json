@@ -3,7 +3,7 @@
   "id": "xiaoqi-companion",
   "version": "${version}",
   "name": "小七 AI 伙伴（实验）",
-  "description": "客户端幽灵 AI 伙伴：自动换皮、跟随玩家、聊天指令（#ai 跟随/停下/过来/看我，其余转启动器 AI 桥）。实验项目，可能不稳定。",
+  "description": "客户端幽灵 AI 伙伴：银铃（GLM 狐娘）3D 模型跟随玩家，支持 #ai 跟随/停下/过来/看我 以及自动收集材料、打怪、合成与自主游玩（其余指令转启动器 AI 桥）。实验项目，可能不稳定。",
   "authors": ["Aurora"],
   "license": "MIT",
   "environment": "client",
@@ -15,6 +15,7 @@
     "fabricloader": ">=0.16",
     "minecraft": "~1.21.4",
     "java": ">=21",
-    "fabric-api": "*"
+    "fabric-api": "*",
+    "geckolib": ">=4.8.4"
   }
 }

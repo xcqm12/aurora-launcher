@@ -9,6 +9,8 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.MobCategory;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * 小七伙伴模组（实验项目 mc-native-exp）——公共侧：
@@ -17,6 +19,7 @@ import net.minecraft.world.entity.MobCategory;
  */
 public class XiaoqiMod implements ModInitializer {
     public static final String MOD_ID = "mcne";
+    public static final Logger LOGGER = LoggerFactory.getLogger(MOD_ID);
     public static final ResourceLocation XIAOQI_ID = ResourceLocation.fromNamespaceAndPath(MOD_ID, "xiaoqi");
 
     public static final EntityType<XiaoqiEntity> XIAOQI = Registry.register(

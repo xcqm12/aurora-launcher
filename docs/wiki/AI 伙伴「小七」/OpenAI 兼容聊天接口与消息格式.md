@@ -56,16 +56,16 @@
 
 - `/hello` → 聊天栏显示 `greeting`；
 - `/observe` → 若 `remark` 非空则显示；
-- `/chat` → 先显示 `reply`，再在 `action != "none"` 时调用 `CompanionBot.handleAction(action, target, count)`。
+- `/chat` → 先显示 `reply`，再在 `action != "none"` 时把小七动作交给服务端实体（单人 `CompanionServer.handleAction`，Fabric 经集成服务端，Forge 经动作包）。
 
 ### `/chat` 响应字段
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `reply` | string | LLM 的回复文本；LLM 不可用时为 `（小七联系不上思绪：...）` 等兜底文案 |
-| `action` | string | `none / follow / stop / come / look / collect / fight / craft / auto` |
+| `action` | string | `none / follow / stop / come / look / explore / pickup / collect / fight / craft / auto` |
 | `target` | string | 动作目标：收集为 `log/stone/coal_ore/iron_ore/diamond_ore/dirt/sand`；合成为 `minecraft:<item>`；其余为空串 |
-| `count` | number | 目标数量：`craft` 缺省 1，`collect` 缺省 4，夹在 `1..=64` |
+| `count` | number | 目标数量：`craft` 缺省 1，`collect`/`pickup` 缺省 4，夹在 `1..=64` |
 
 ## 上游 OpenAI 兼容请求
 
@@ -133,7 +133,9 @@
      | 火把 / 箱子 / 熔炉 | `minecraft:torch` / `chest` / `furnace` |
    - 未识别出目标物品 → 返回 `none`（仅聊天）。
 7. `fight`：`打怪 / 攻击 / 战斗 / 杀怪 / 打僵尸 / 怪物 / fight / attack / kill`
-8. `collect`：`收集 / 采集 / 砍树 / 砍木头 / 挖矿 / 挖石头 / 挖方块 / 拾取 / collect / gather / mine`
+8. `explore`：`探索 / 逛逛 / 转转 / 四处看看 / 探险 / explore / wander`（在 `come` 之后、`look` 之前）
+9. `pickup`：`拾取 / 捡起 / 捡东西 / 捡物品 / 捡掉落 / 收集物品 / 收集掉落 / pickup / pick up`
+10. `collect`：`收集 / 采集 / 砍树 / 砍木头 / 挖矿 / 挖石头 / 挖方块 / collect / gather / mine`
    - `target` 匹配 `COLLECT_TARGETS`：
      | 关键词 | 目标 kind |
      | --- | --- |
@@ -213,4 +215,4 @@ curl -s https://open.bigmodel.cn/api/paas/v4/chat/completions \
 | `还没有配置 AI 接口密钥` | DPAPI 中 Key 为空 | 在设置 → AI 伙伴填写 Key |
 | 上游 HTTP 401/403 | Key 无效或与所选服务商不匹配（智谱 Key 填到 DeepSeek 等） | 点预设按钮切换服务商后重填 Key，或用设置页测试 |
 | 返回 `HTTP 4xx：...` | 上游错误信息原样返回（模型名、额度、参数） | 检查模型名（智谱 `glm-5.4`、DeepSeek `deepseek-chat`）与余额 |
-| 回复正常但小七不干活 | 模组为旧版（无 `CompanionBot`）或启动器版本早于 v0.7.4.5（不返回 `action`） | 更新启动器与模组 jar |
+| 回复正常但小七不干活 | 模组为旧版（客户端幽灵/无服务端实体）、启动器未返回 `action`，或小七处于 `stop` 模式 | 更新启动器与模组 jar；说「过来」触发 `come` 传送；让启动器重新解析探索/拾取指令 |

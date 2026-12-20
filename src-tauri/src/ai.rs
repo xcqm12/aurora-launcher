@@ -94,7 +94,7 @@ fn default_model_for(base_url: &str) -> String {
 /// 智能伙伴可执行的游戏动作（由 Rust 侧从玩家话语里解析，模组侧落地执行）。
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
 pub struct AiAction {
-    /// none / follow / stop / come / look / collect / fight / craft / auto
+    /// none / follow / stop / come / look / explore / pickup / collect / fight / craft / auto
     pub action: String,
     /// 目标：采集的方块类别（log/stone/coal_ore/...）或合成的物品 id（minecraft:stick ...）
     pub target: String,
@@ -122,8 +122,10 @@ impl AiAction {
         match self.action.as_str() {
             "follow" => "跟随玩家".to_string(),
             "stop" => "原地待命".to_string(),
-            "come" => "来到玩家身边".to_string(),
+            "come" => "传送回玩家身边".to_string(),
             "look" => "看向玩家".to_string(),
+            "explore" => "在附近自行探索".to_string(),
+            "pickup" => "拾取附近的掉落物并交给玩家".to_string(),
             "collect" => {
                 let what = if self.target.is_empty() {
                     "附近材料".to_string()
@@ -134,7 +136,7 @@ impl AiAction {
             }
             "fight" => "攻击附近怪物".to_string(),
             "craft" => format!("合成物品「{}」x{}", self.target, self.count.max(1)),
-            "auto" => "进入自主游玩模式".to_string(),
+            "auto" => "进入自主探索模式".to_string(),
             _ => "无".to_string(),
         }
     }
@@ -195,10 +197,11 @@ const CRAFT_TARGETS: &[(&[&str], &str)] = &[
 
 const COLLECT_TARGETS: &[(&[&str], &str)] = &[
     (&["原木", "木头", "砍树", "log", "wood"], "log"),
-    (&["圆石", "石头", "stone"], "stone"),
     (&["煤矿", "煤炭", "煤", "coal"], "coal_ore"),
     (&["铁矿", "铁", "iron"], "iron_ore"),
     (&["钻石", "diamond"], "diamond_ore"),
+    (&["圆石", "石头", "stone"], "stone"),
+    (&["矿", "矿石", "ore"], "ore"),
     (&["泥土", "土", "dirt"], "dirt"),
     (&["沙子", "沙", "sand"], "sand"),
 ];
@@ -218,8 +221,11 @@ fn plan_action(message: &str) -> AiAction {
     if contains_any(&text, &["跟随", "跟着", "跟上", "follow"]) {
         return AiAction::of("follow");
     }
-    if contains_any(&text, &["过来", "come here", "come"]) {
+    if contains_any(&text, &["过来", "回来", "回我", "回到我", "回身边", "come here", "come"]) {
         return AiAction::of("come");
+    }
+    if contains_any(&text, &["探索", "逛逛", "转转", "四处看看", "探险", "explore", "wander"]) {
+        return AiAction::of("explore");
     }
     if contains_any(&text, &["看我", "look"]) {
         return AiAction::of("look");
@@ -243,7 +249,12 @@ fn plan_action(message: &str) -> AiAction {
     if contains_any(&text, &["打怪", "攻击", "战斗", "杀怪", "打僵尸", "怪物", "fight", "attack", "kill"]) {
         return AiAction::of("fight");
     }
-    if contains_any(&text, &["收集", "采集", "砍树", "砍木头", "挖矿", "挖石头", "挖方块", "拾取", "collect", "gather", "mine"]) {
+    if contains_any(&text, &["拾取", "捡起", "捡东西", "捡物品", "捡掉落", "收集物品", "收集掉落", "pickup", "pick up"]) {
+        let mut action = AiAction::of("pickup");
+        action.count = first_number(&text).unwrap_or(4);
+        return action;
+    }
+    if contains_any(&text, &["收集", "采集", "砍树", "砍木头", "挖矿", "挖石头", "挖方块", "collect", "gather", "mine"]) {
         let mut action = AiAction::of("collect");
         action.count = first_number(&text).unwrap_or(4);
         action.target = COLLECT_TARGETS
@@ -970,12 +981,18 @@ mod action_tests {
     #[test]
     fn plan_action_routes_commands() {
         assert_eq!(plan_action("过来").action, "come");
+        assert_eq!(plan_action("快回来").action, "come");
         assert_eq!(plan_action("看我一下").action, "look");
         assert_eq!(plan_action("#ai 跟随我").action, "follow");
         assert_eq!(plan_action("停下待命").action, "stop");
         assert_eq!(plan_action("去打怪吧").action, "fight");
+        assert_eq!(plan_action("去附近探索一下").action, "explore");
+        assert_eq!(plan_action("帮我拾取地上的掉落物").action, "pickup");
+        assert_eq!(plan_action("帮我收集物品").action, "pickup");
         assert_eq!(plan_action("帮我砍树收集4个木头").target, "log");
         assert_eq!(plan_action("去挖矿").action, "collect");
+        assert_eq!(plan_action("去挖矿").target, "ore");
+        assert_eq!(plan_action("去挖石头").target, "stone");
         let craft = plan_action("做一把石镐");
         assert_eq!(craft.action, "craft");
         assert_eq!(craft.target, "minecraft:stone_pickaxe");

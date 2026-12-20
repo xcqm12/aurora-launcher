@@ -23,7 +23,7 @@
 5. [动作协议：action / target / count](#动作协议action--target--count)
 6. [三端 Companion 模组](#三端-companion-模组)
 7. [银铃（GLM 狐娘）模型与动画](#银铃glm-狐娘模型与动画)
-8. [自动执行 CompanionBot](#自动执行-companionbot)
+8. [服务端实体 AI（取代旧 CompanionBot）](#服务端实体-ai取代旧-companionbot)
 9. [模组自动安装与校验](#模组自动安装与校验)
 10. [配置与安全边界](#配置与安全边界)
 11. [常见问题](#常见问题)
@@ -33,12 +33,12 @@
 「小七」是 Aurora Launcher 的名称化 AI 伙伴，由两部分组成：
 
 - **启动器侧（Rust + React）**：`src-tauri/src/ai.rs` 在 `127.0.0.1` 上启动本地回环 HTTP 服务，持有 API Key 并调用大模型；React 设置页负责选择服务商预设、填写 Key 与开关 AI。
-- **游戏内模组（客户端）**：三个加载器版本 `mod/companion`（Fabric 1.21.1）、`mod/companion-exp`（Fabric 1.21.4）、`mod/companion-forge`（Forge 1.20.1）。模组创建只存在于客户端世界的幽灵实体小七，外观是「银铃 · GLM 狐娘」3D 模型，并在 `#ai` 对话后执行启动器解析出的动作。
+- **游戏内模组**：三个加载器版本 `mod/companion`（Fabric 1.21.1）、`mod/companion-exp`（Fabric 1.21.4）、`mod/companion-forge`（Forge 1.20.1）。小七是独立注册的伙伴实体，外观是「银铃 · GLM 狐娘」3D 模型：单人世界由集成服务端生成并由实体自己寻路、采集、拾取、探索、战斗，把战利品交给玩家，不会操控玩家角色；多人服务器未安装本模组时客户端退化为只跟随/待命/探索的本地幽灵。
 
 与早期版本相比，当前版本的关键变化：
 
 - 模型由占位实体/玩家皮肤升级为 GeckoLib 4.8.4 骨骼模型 + 双贴图网格层，带待机、走路、跑步、挖矿、敲打、浇水、攻击动画。
-- `#ai` 不再只是聊天：启动器把玩家话语解析为 `collect / fight / craft / auto / follow / stop / come / look` 动作，模组通过玩家自己的客户端输入与数据包真实执行（收集材料、打怪、合成、自主游玩）。
+- `#ai` 不再只是聊天：启动器把玩家话语解析为 `collect / pickup / fight / craft / explore / auto / follow / stop / come / look` 动作，单人世界由服务端小七实体自行完成移动、挖掘、拾取、交付与战斗，`come` 会直接传送到玩家身边；玩家始终保持完全自主。
 - 新增智谱 BigModel（`glm-5.4`）预设与模型回退，同时兼容 DeepSeek 等 OpenAI 兼容接口。
 
 ## 整体架构
@@ -50,9 +50,9 @@ graph LR
     Loop -->|"HTTPS OpenAI 兼容"| LLM["DeepSeek / 智谱 GLM 等"]
     LLM --> Loop
     Loop -->|"{reply, action, target, count}"| Mod
-    Mod --> Bot["CompanionBot 自动执行"]
-    Bot -->|"按键 / 挖掘 / 攻击 / 合成发包"| PlayerClient["本地玩家客户端"]
-    Mod -->|"跟随锚点 / 动画"| Entity["XiaoqiEntity 银铃模型"]
+    Mod -->|"单人：动作包 / 多人：本地幽灵"| Server["CompanionServer / XiaoqiEntity 服务端 AI"]
+    Server -->|"寻路 / 挖掘 / 拾取 / 交付 / 战斗"| Entity["小七实体 银铃模型"]
+    Server -->|"跨维度 / 登录 / 退出管理"| Entity
     Mod -->|"POST /observe"| Loop
 ```
 
@@ -112,17 +112,19 @@ Rust 侧 `plan_action(message)` 按固定优先级做关键词路由（先匹配
 | 1 | `auto` | 自己玩、自己去玩、自行、自动、挂机、自由活动、随便玩、auto、free play | 无 |
 | 2 | `stop` | 停下、停止、别动、待命、stop、stay | 无 |
 | 3 | `follow` | 跟随、跟着、跟上、follow | 无 |
-| 4 | `come` | 过来、come | 无 |
-| 5 | `look` | 看我、look | 无 |
-| 6 | `craft` | 合成、制作、做一把、做一个、做点、craft、make a | 物品 ID（显式 `minecraft:` 优先，否则查 `CRAFT_TARGETS`，如木棍→`minecraft:stick`、工作台、木/石镐、木/石剑、火把、箱子、熔炉等） |
-| 7 | `fight` | 打怪、攻击、战斗、杀怪、打僵尸、怪物、fight、attack、kill | 无 |
-| 8 | `collect` | 收集、采集、砍树、挖矿、挖石头、挖方块、拾取、collect、gather、mine | `log / stone / coal_ore / iron_ore / diamond_ore / dirt / sand` 等 |
+| 4 | `come` | 过来、回来、回我、回到我、回身边、come here、come | 无（小七传送到玩家身边） |
+| 5 | `explore` | 探索、逛逛、转转、四处看看、探险、explore、wander | 无 |
+| 6 | `look` | 看我、look | 无 |
+| 7 | `craft` | 合成、制作、做一把、做一个、做点、craft、make a | 物品 ID（显式 `minecraft:` 优先，否则查 `CRAFT_TARGETS`，如木棍→`minecraft:stick`、工作台、木/石镐、木/石剑、火把、箱子、熔炉等） |
+| 8 | `fight` | 打怪、攻击、战斗、杀怪、打僵尸、怪物、fight、attack、kill | 无 |
+| 9 | `pickup` | 拾取、捡起、捡东西、捡物品、捡掉落、收集物品、收集掉落、pickup、pick up | 数量由 `first_number` 给出，缺省 4 |
+| 10 | `collect` | 收集、采集、砍树、砍木头、挖矿、挖石头、挖方块、collect、gather、mine | `log / stone / coal_ore / iron_ore / diamond_ore / ore / dirt / sand` 等（`矿/矿石/ore` 映射为 `ore`） |
 | — | `none` | 其余聊天 | 仅聊天 |
 
-- 数量解析 `first_number` 读取话语里的第一个正整数并夹在 `1..=64`；`craft` 缺省为 1，`collect` 缺省为 4。
+- 数量解析 `first_number` 读取话语里的第一个正整数并夹在 `1..=64`；`craft` 缺省为 1，`collect`/`pickup` 缺省为 4。
 - `craft` 若既没有显式 `minecraft:` 物品 ID 也没有命中 `CRAFT_TARGETS`，则降级为 `none` 纯聊天。
 - `plan_action` 生成 `AiAction`，其 `describe()` 会写进给 LLM 的指令，要求模型用一两句话确认正在执行，不再拒绝或推辞。
-- 当 `action != none` 时，模组在客户端线程调用 `CompanionBot.handleAction(action, target, count)`。
+- 当 `action != none` 时，模组把 `action/target/count` 交给服务端小七实体（单人经 `CompanionServer.handleAction` / Forge `CompanionNetwork` 动作包；多人仅对客户端幽灵执行 `follow/stop/come/explore`）。
 
 ## 三端 Companion 模组
 
@@ -134,10 +136,12 @@ Rust 侧 `plan_action(message)` 按固定优先级做关键词路由（先匹配
 
 共同点：
 
-- 纯客户端幽灵实体：不跑原版 AI、不受重力/伤害、不参与存档，位置由客户端每 tick 的跟随锚点驱动。
-- 实体 id 固定为 `95270001`；跟随锚点为玩家身后约 2.2 格、右肩侧约 0.9 格。
-- `#ai` 前缀消息被聊天拦截并转发本地 `/chat`，普通聊天继续发送并作为观察素材。
-- 位于 `environment=client`，`Fabric` 两版通过 `FabricDefaultAttributeRegistry` 注册属性；Forge 通过 `EntityAttributeCreationEvent` 注册。
+- 服务端真实实体：`XiaoqiEntity extends PathfinderMob implements GeoEntity`，单人世界由 `CompanionServer.ensureCompanion` 在玩家登录/重生/换维度时生成并归属玩家，退出时交付随身物品后移除；跨维度通过 `relocateForOwner` 迁移。
+- 玩家角色完全由玩家控制：模组不再改写玩家按键、游戏模式、背包或挖掘/攻击发包；所有劳动都由小七实体自己寻路（`PathfinderMob` 导航）与采集完成。
+- 随身 27 格物品栏（`ContainerHelper` 存档）用于收集战利品，回到玩家 3.2 格内自动交付；背包放不下时掉在玩家脚下；玩家下线时也会交付。
+- 多人服务器（服务端无本模组）回退：客户端本地幽灵实体 id `95270001`，只支持跟随/待命/探索/传送，不参与存档与采集。
+- `#ai` 前缀消息被聊天拦截并转发本地 `/chat`，普通聊天继续发送并作为观察素材；Forge 版通过 `SimpleChannel`（`aurora_companion:actions`）把动作发到服务端。
+- 三端均保留 `environment=client`（Forge 版仅客户端逻辑），Fabric 两版通过 `FabricDefaultAttributeRegistry` 注册属性，Forge 通过 `EntityAttributeCreationEvent` 注册。
 
 ## 银铃（GLM 狐娘）模型与动画
 
@@ -158,22 +162,23 @@ Animation 控制器（`XiaoqiEntity`）：
 - 动画时钟由客户端每 tick 调用 `clientTick()` 递增 `animTicks`，并通过覆写 `getTick(Object)` 提供给 GeckoLib，不依赖客户端实体是否被世界 tick。
 - `XiaoqiMeshLayer` 在 `renderForBone` 中按当前骨骼名查找 mesh 四边形，用 `RenderType.entityCutoutNoCull` 按贴图索引分别绘制。
 
-## 自动执行 CompanionBot
+## 服务端实体 AI（取代旧 CompanionBot）
 
-`CompanionBot` 在三端各自维护一份实现（包名随模组变化），对外入口相同：`handleAction(action, target, count)`、`tick(Minecraft)`、`reset()`。
+旧版 `CompanionBot`（客户端模拟玩家按键/挖掘/攻击/背包操作）已从三端全部删除；现在由服务端 `XiaoqiEntity` 在 `customServerAiStep` 里运行自身状态机，模式枚举 `FOLLOW / STOP / EXPLORE / COLLECT / PICKUP / FIGHT`，同步到客户端驱动动画。
 
-| Task | 行为 |
+| 模式 | 行为 |
 | --- | --- |
-| `COLLECT` | 在玩家周围半径 14 格内按 BlockTags 找最近目标方块（`LOGS`、`BASE_STONE_OVERWORLD`、各类矿石、`DIRT`、`SAND` 等），用 `KeyMapping.setDown(true)` 控制 `keyUp/keyJump` 走向目标；到达后转向，调用 `gameMode.startDestroyBlock` / `continueDestroyBlock` 持续挖掘；方块破坏后走到掉落点拾取；小七播放 `mine` 动作。卡住 8 次检查周期后换目标。 |
-| `FIGHT` | 找 16 格内最近的 `Monster`，距离 > 2.9 格时走近；靠近后 `lookAtPoint` 瞄准，攻击冷却 `getAttackStrengthScale(0.5F) >= 0.9F` 时调用 `gameMode.attack(player, target)` 与 `player.swing`，并让小七播放 `hammer` 攻击动作。生命值 ≤ 5 时撤退。 |
-| `CRAFT` | 查找 2×2 可合成的目标物品配方，通过配方书发包摆放材料并点击结果槽 `QUICK_MOVE` 取出；循环制作直至达到数量。Fabric 1.21.4 使用 `RecipeDisplayId` 路径（详见实验版文档），1.21.1 与 Forge 使用 `RecipeHolder`。 |
-| `AUTO` | 自主游玩循环：有怪先打（≤10 格），其次找原木砍 2 个，再找石头挖 2 个；物品栏满足条件时自动合成木棍（4 根）与工作台（1 个）。每轮动作结束冷却 40 tick；玩家生命值 ≤ 6 时退出自主模式。 |
+| `FOLLOW` | 用 `PathfinderMob` 导航走向玩家身后 2.1 格 + 侧向 0.9 格；距离 > 16 格自动传送；顺手捡起 6 格内掉落物并在靠近玩家 3.2 格时交付。 |
+| `STOP` | 停止寻路原地待命。 |
+| `EXPLORE` | 每轮在玩家周围 4–12 格选可行走目标点闲逛，顺手拾取附近掉落物；离玩家 > 22 格回收；可被打断或 `come` 召回。 |
+| `COLLECT` | 按 BlockTags 在玩家周围搜索目标方块（`log / stone / ore / coal_ore / iron_ore / diamond_ore / dirt / sand` 等），寻路靠近后按方块硬度计算挖掘时间，用 `destroyBlockProgress` 显示裂纹，到期 `destroyBlock` 并生成掉落，再拾取进随身物品栏；累计达到数量后回到玩家身边交付并提示。 |
+| `PICKUP` | 在玩家附近找掉落物逐个拾取，交回玩家。 |
+| `FIGHT` | 找 16 格内最近的 `Monster`，寻路接近后按冷却造成伤害，目标死亡/消失后回跟随。 |
+| `craft` 指令 | 2×2 随身配方服务端查找并消耗玩家材料，直接产出物品；1.21.4 当前仅提示（配方 API 重写留待后续）。 |
 
-通用机制：
-
-- 任务超时 `20 * 45` tick。
-- 移动采用 `walkToward`：水平到达阈值 + 高度差容忍（向上 3.0 / 向下 2.5），每 15 tick 检查位移，若无进展则累积 `stuckTicks` 并触发跳跃。
-- 所有动作只调用本地玩家的客户端 API（`Minecraft.getInstance()`、`LocalPlayer`、`MultiPlayerGameMode`、`KeyMapping`），不直接改服务端规则；多人服务器中同样受目标服务器规则约束。
+- 服务端实体受 `CompanionEvents`（Forge）或客户端每 20 tick 的集成服务端 `ensureCompanion`（Fabric）维护；世界切换/重载时保留并迁移随身物品。
+- 动画状态：`DATA_WORK` 由服务端同步（`WORK_MINE/HAMMER/WATER/ATTACK`），`DATA_MOVING/DATA_RUNNING` 驱动 `movement` 控制器；`getTick(Object)` 在客户端幽灵回退时使用本地 `animTicks`。
+- 所有行为只修改小七实体自身（导航、挖掘方块、拾取实体、伤害怪物、给玩家物品），不修改玩家输入或客户端发包。
 
 ## 模组自动安装与校验
 
@@ -196,12 +201,12 @@ Animation 控制器（`XiaoqiEntity`）：
 
 - API Key 仅由 Rust 侧保存，桌面端使用 Windows DPAPI 加密；模组永远拿不到 Key，只拿到回环端口与一次性 Bearer token。
 - 本地回环服务只监听 `127.0.0.1`，请求需携带 `Authorization: Bearer <token>`，避免其他本机程序或网页直接调用。
-- 模组仅客户端运行，服务端不可见幽灵实体；收集/打怪/合成/自主游玩均为模拟玩家输入与发包，不注入、不修改游戏内存或服务端逻辑。
-- 联机使用时应遵守目标服务器反作弊与规则；相关风险已写入 README 免责声明。
+- 单人世界由集成服务端运行真实小七实体并完成寻路/挖掘/拾取/交付/战斗，不模拟玩家输入、不修改玩家背包（交付通过正常背包接口放入并广播）；玩家角色始终可自主操作。
+- 多人服务器若未安装本模组，客户端退化为本地幽灵，只提供跟随/待命/探索/聊天，不进行采集、挖掘或战斗；联机使用时应遵守目标服务器规则。
 
 ## 常见问题
 
-- **游戏里看不到小七**：确认实例是单机存档（Forge 1.21.1 与 Fabric 1.21.1 的跟随实体仅在单人世界生成，实验版 1.21.4 任意世界均可）；确认启动器已开启 AI 且游戏由启动器启动（缺少 `-Daurora.ai.*` 参数时 `AuroraCompanionClient` 会直接保持沉默）。
-- **聊天有回复但不动**：检查启动器版本为 v0.7.4.5 及以上（`/chat` 需要返回 `action/target/count`），且模组 jar 为新版（旧版只渲染 Allay/玩家皮肤、没有 CompanionBot）。
-- **合成失败提示 3×3**：随身 2×2 合成不了需要工作台的配方；Fabric 1.21.4 通过客户端配方书查找 `RecipeDisplayId`，若服务器未同步该配方也会提示找不到。
+- **游戏里看不到小七**：单人世界登录/重生后由 `CompanionServer.ensureCompanion` 自动生成；确认已安装新版模组 jar（旧版是客户端幽灵）。
+- **聊天有回复但不动**：检查启动器版本是否包含 `action/target/count` 协议，以及小七是否处于 `stop` 模式或距离过远（距离 > 16 格跟随模式会自动传送；也可说「过来」触发 `come` 立即传送）。
+- **合成失败提示 3×3**：随身 2×2 合成不了需要工作台的配方；Fabric 1.21.4 版暂时只提示不会合成，1.20.1/1.21.1 已支持服务端 2×2 合成。
 - **智谱请求报 4xx**：确认 Base URL 填 `https://open.bigmodel.cn/api/paas/v4`、模型建议 `glm-5.4`，并在设置页用「测试」按钮检查 Key；`ai.rs` 会自动补全 `/chat/completions`。

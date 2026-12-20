@@ -6,7 +6,7 @@
 - [AuroraCompanionMod.java](../../mod/companion/src/main/java/me/aurora/companion/AuroraCompanionMod.java)
 - [AuroraCompanionClient.java](../../mod/companion/src/client/java/me/aurora/companion/AuroraCompanionClient.java)
 - [XiaoqiEntity.java](../../mod/companion/src/main/java/me/aurora/companion/XiaoqiEntity.java)
-- [CompanionBot.java](../../mod/companion/src/client/java/me/aurora/companion/CompanionBot.java)
+- [CompanionServer.java](../../mod/companion/src/main/java/me/aurora/companion/CompanionServer.java)
 - [XiaoqiGeoModel.java](../../mod/companion/src/client/java/me/aurora/companion/XiaoqiGeoModel.java)
 - [XiaoqiGeoRenderer.java](../../mod/companion/src/client/java/me/aurora/companion/XiaoqiGeoRenderer.java)
 - [XiaoqiMeshLayer.java](../../mod/companion/src/client/java/me/aurora/companion/XiaoqiMeshLayer.java)
@@ -25,16 +25,16 @@
 4. [客户端初始化与事件](#客户端初始化与事件)
 5. [银铃模型渲染](#银铃模型渲染)
 6. [实体行为与动画](#实体行为与动画)
-7. [自动执行 CompanionBot](#自动执行-companionbot)
+7. [服务端实体与服务端 AI](#服务端实体与服务端-ai)
 8. [构建、依赖与发布](#构建依赖与发布)
 
 ## 简介
 
 `mod/companion`（mod id `aurora-companion`）是 Aurora Companion 的 Fabric 1.21.1 版本，运行于客户端（`environment: client`）。主要职责：
 
-- 单人世界生成客户端幽灵实体小七，外观为银铃（GLM 狐娘）GeckoLib 3D 模型；
+- 单人世界生成服务端真实实体小七，外观为银铃（GLM 狐娘）GeckoLib 3D 模型；
 - 监听 `#ai` 聊天、生命/维度/系统消息，经本地回环服务与启动器通信；
-- 接收 `/chat` 返回的 `action / target / count`，通过 `CompanionBot` 真实执行收集材料、打怪、合成与自主游玩。
+- 接收 `/chat` 返回的 `action / target / count`，转发给集成服务端小七实体执行跟随/探索/收集/拾取/战斗/合成/传送；多人无服务端模组时退化为本地幽灵。
 
 ## 项目结构
 
@@ -45,13 +45,13 @@ mod/companion
 └── src
     ├── main/java/me/aurora/companion
     │   ├── AuroraCompanionMod.java  # 注册实体类型与属性
-    │   └── XiaoqiEntity.java        # 小七实体 + GeckoLib 动画控制器
+    │   ├── CompanionServer.java     # 服务端生成/迁移/动作分发/退出交付
+    │   └── XiaoqiEntity.java        # PathfinderMob + GeoEntity 服务端 AI
     ├── main/resources
     │   ├── fabric.mod.json          # main + client 入口、geckolib 依赖
     │   └── assets/aurora-companion/ # icon、geo、animations、textures
     └── client/java/me/aurora/companion
         ├── AuroraCompanionClient.java
-        ├── CompanionBot.java
         ├── XiaoqiGeoModel.java
         ├── XiaoqiGeoRenderer.java
         └── XiaoqiMeshLayer.java
@@ -74,16 +74,16 @@ mod/companion
 2. 读取系统属性 `aurora.ai.port`、`aurora.ai.token`、`aurora.ai.player`。缺少端口或令牌时打印日志并直接返回，不注册后续事件。
 3. 事件订阅：
    - `ClientPlayConnectionEvents.JOIN`：标记 `inWorld`，调用 `/hello`，把 `greeting` 显示在聊天栏。
-   - `ClientPlayConnectionEvents.DISCONNECT`：清理状态、`CompanionBot.reset()`、丢弃实体、清空观察缓冲。
-   - `ClientTickEvents.END_CLIENT_TICK`：执行 `onTick`（观察统计、跟随实体、`CompanionBot.tick`、每 400 tick 上报一次 `/observe`）。
+   - `ClientPlayConnectionEvents.DISCONNECT`：清理状态、丢弃多人幽灵实体、清空观察缓冲。
+   - `ClientTickEvents.END_CLIENT_TICK`：执行 `onTick`（观察统计；单人每 20 tick 通过 `Minecraft.getSingleplayerServer()` 调用 `CompanionServer.ensureCompanion`；多人维护本地幽灵；每 400 tick 上报一次 `/observe`）。
    - `ClientSendMessageEvents.ALLOW_CHAT`：拦截 `#ai` 消息并调用 `ask()`；普通消息记入事件缓冲。
    - `ClientReceiveMessageEvents.GAME`：截断到 120 字符后记入系统消息缓冲。
 
-跟随实体（`tickFollower`）：
+动作分发与多人回退：
 
-- 仅 `client.isSingleplayer()` 时生成；通过 `AuroraCompanionMod.XIAOQI.create(client.level)` 创建，`setId(95270001)`，命名为 `§d小七`，调用 `client.level.addEntity(follower)`。
-- 每 tick 设置锚点：玩家朝向的 `back = (-sin(yaw), 0, cos(yaw)) × -2.2`，`side = (cos(yaw), 0, sin(yaw)) × 0.9`；`lookTicks ≤ 0` 时朝向与玩家一致；传入 `player.isSprinting()` 决定跑步动画，调用 `clientTick(eyePos)`。
-- `#ai` 响应的 `action` 在 `runOnClient` 中执行：显示回复并把 `action/target/count` 交给 `CompanionBot.handleAction`。
+- 单人世界：`dispatchAction` 通过集成服务端 `CompanionServer.handleAction(player, action, target, count)` 直接驱动服务端小七实体；玩家输入与客户端状态不被改写。
+- 多人服务器（无服务端模组）：`tickGhost` 维护本地幽灵实体（id `95270001`），只响应 `follow/stop/come/explore` 并做简单跟随/闲逛，不进行采集/挖掘/战斗。
+- `#ai` 响应的 `action` 在 `runOnClient` 中执行：显示回复并把 `action/target/count` 交给 `dispatchAction`。
 
 ## 银铃模型渲染
 
@@ -96,27 +96,20 @@ mod/companion
 
 ## 实体行为与动画
 
-`XiaoqiEntity extends Mob implements GeoEntity`：
+`XiaoqiEntity extends PathfinderMob implements GeoEntity`：
 
-- 构造时设置 `setNoGravity(true)`、`setSilent(true)`、`setInvulnerable(true)`、`setPersistenceRequired()`；`registerGoals()` 为空，`aiStep()` 为空实现，不参与原版 AI 与物理。
-- 客户端控制接口：`mode()` / `setMode`、`setAnchor(Vec3)`、`setLookingAtPlayer`、`setRunning`、`setWork(int, int)` / `clearWork()`。
-- `clientTick(Vec3 lookTarget)`：
-  - 递增 `animTicks` 并返回（若不在客户端侧则直接返回）；
-  - 以每 tick 最多 0.45 格向锚点平滑移动，`moving = 距离 > 0.06`；
-  - 需要看玩家时 `faceToward(lookTarget)`，否则把 `yBodyRot / yHeadRot` 对齐 `getYRot()`；
-  - 递减 `workTicks`，归零后清除工作状态。
-- `getTick(Object)` 返回 `animTicks`，保证 GeckoLib 动画时钟独立推进。
+- 服务端 AI 在 `customServerAiStep()` 中运行（`FOLLOW / STOP / EXPLORE / COLLECT / PICKUP / FIGHT`），寻路/挖掘/拾取/交付/战斗均只作用于小七实体自己；同步 `DATA_MODE / DATA_WORK / DATA_MOVING / DATA_RUNNING` 给客户端渲染。
+- 随身 27 格物品栏用 `ContainerHelper` 存取；靠近玩家 3.2 格自动交付，退出/换维度由 `CompanionServer` 迁移与交还。
+- 多人回退幽灵使用 `markGhost()`、`setAnchor(Vec3)`、`setLookingAtPlayer`、`clientTick()`；`getTick(Object)` 在幽灵模式使用 `animTicks`。
 - 控制器：`movement`（4 tick 过渡）与 `work`（3 tick 过渡），工作状态常量 `WORK_NONE/MINE/HAMMER/WATER/ATTACK`。
 
-## 自动执行 CompanionBot
+## 服务端实体与服务端 AI
 
-静态工具类，状态机 `NONE / COLLECT / FIGHT / CRAFT`，另有 `autoMode`：
-
-- `handleAction`：`follow/stop` 切换跟随模式并重置任务；`come/look` 操作小七；`collect/fight/craft/auto` 进入对应任务或切换自主模式。
-- **合成（1.21.1）**：遍历 `mc.level.getRecipeManager().getRecipes()` 得到 `RecipeHolder<?>`，过滤 `CraftingRecipe`、`getResultItem(registry)` 匹配目标物品且 `canCraftInDimensions(2, 2)`（优先 `minecraft` 命名空间）；发送 `mc.gameMode.handlePlaceRecipe(player.inventoryMenu.containerId, recipe, false)`，等待 5 tick 后读取 `InventoryMenu.RESULT_SLOT`，再发 `handleInventoryMouseClick(..., ClickType.QUICK_MOVE, player)`。
-- **物品解析**：通过 `BuiltInRegistries.ITEM.containsKey` / `get` 与 `ResourceLocation.tryParse` 解析 `minecraft:stick` 等 ID；`countItem` 遍历 `player.getInventory()`。
-- **方块匹配**：BlockTags（`LOGS`、`BASE_STONE_OVERWORLD`、`COAL_ORES`、`IRON_ORES`、`DIAMOND_ORES`、`DIRT`、`SAND`）加 `BuiltInRegistries.BLOCK.getKey` 路径回退；跳过 `getDestroySpeed < 0` 的不可破坏方块。
-- 移动/挖掘/攻击/自主循环与通用超时、卡死检测逻辑见 [AI 伙伴「小七」](AI%20伙伴「小七」.md) 的 CompanionBot 章节。
+- 旧客户端 `CompanionBot` 已删除，改由 `CompanionServer` + `XiaoqiEntity` 运行服务端状态机（与 Forge 版同源，1.21.1 API 适配：`defineSynchedData(Builder)`、`getEntityData()`、`BuiltInRegistries`、`RecipeHolder`、`levelEvent(null, ...)`）。
+- 模式：`FOLLOW / STOP / EXPLORE / COLLECT / PICKUP / FIGHT`；跟随距离 > 16 格自动传送，`come` 立即传送并交付随身物品，`explore` 在附近选点闲逛并顺手拾取，`collect` 按 BlockTags 找方块→寻路→`destroyBlockProgress` 裂纹计时→`destroyBlock`→拾取入随身栏→达标后回玩家身边交付，`pickup` 收集附近掉落物，`fight` 近战攻击 16 格内怪物。
+- 合成（1.21.1）：服务端遍历 `RecipeManager.getRecipes()` 过滤 `CraftingRecipe`，匹配 2×2 配方并消耗玩家背包材料后直接给出产物。
+- 方块匹配：BlockTags（`LOGS`、`BASE_STONE_OVERWORLD`、各类矿石、`DIRT`、`SAND`）+ 路径回退；跳过 `getDestroySpeed < 0` 的不可破坏方块。
+- 多人无服务端模组时客户端幽灵回退只支持跟随/待命/探索/传送。
 
 ## 构建、依赖与发布
 
@@ -130,4 +123,4 @@ cd mod/companion
 JAVA_HOME='C:\Program Files\Java\jdk-25' ./gradlew build
 ```
 
-- 产物 `build/libs/aurora-companion-1.0.1.jar`（约 1.0 MiB，内置 GeckoLib 653 KB），随 GitHub Release v0.7.4.6 发布为 `aurora-companion-1.0.1.jar`，启动器 `COMPANION_PACKAGES` 按 SHA-256 `c611a50e…c11733` 校验安装到 `<实例>/mods`。
+- 产物 `build/libs/aurora-companion-1.0.1.jar`（约 1.0 MiB，内置 GeckoLib 653 KB；当前本地构建 SHA-256 `d9bc2a5b…392182`，v0.7.4.6 Release 旧资产为 `c611a50e…c11733`）。

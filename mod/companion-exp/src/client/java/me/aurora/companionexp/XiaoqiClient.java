@@ -2,37 +2,47 @@ package me.aurora.companionexp;
 
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.message.v1.ClientReceiveMessageEvents;
 import net.fabricmc.fabric.api.client.message.v1.ClientSendMessageEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.fabric.api.client.rendering.v1.EntityRendererRegistry;
 import net.minecraft.client.Minecraft;
+import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
-import net.minecraft.world.entity.EntitySpawnReason;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.phys.Vec3;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 
 /**
- * 小七客户端逻辑（1.21.4）：
- * 1. 进世界自动生成幽灵实体（客户端专属，服务端不可见），外观是银铃（GLM 狐娘）GeckoLib 模型
- * 2. 跟随玩家（平滑锚点趋近），支持 #ai 指令切换跟随/待命/过来/看我
- * 3. 聊天走启动器本地 AI 桥（127.0.0.1:<port>，Bearer token），
- *    响应里的 action/target/count 交给 {@link CompanionBot} 真实执行（收集/打怪/合成/自主游玩）
+ * Aurora Companion 客户端主体：观察上报、陪你聊天（#ai 前缀），并把启动器解析出的动作
+ * 转发给集成服务端上的独立小七实体（单人世界）。玩家角色完全由玩家控制，模组不再接管
+ * 玩家输入/挖掘/攻击/背包。
+ *
+ * <p>多人服务器（服务端没有本模组）时退化为本地幽灵实体，只会跟随 / 待命 / 探索。</p>
  */
 public class XiaoqiClient implements ClientModInitializer {
     private static final Gson GSON = new Gson();
-    private static final Logger LOGGER = LoggerFactory.getLogger("xiaoqi-companion");
+    static final Logger LOGGER = LoggerFactory.getLogger("xiaoqi-companion");
     private static final String PREFIX = "#ai";
-    private static final int COMPANION_ENTITY_ID = 95270001;
+    /** 多人回退幽灵实体的固定实体 id（仅客户端，避免与真实实体冲突）。 */
+    private static final int GHOST_ENTITY_ID = 95270001;
+    private static final int OBSERVE_FLUSH_TICKS = 400;
+    private static final int MAX_BUFFER = 40;
 
     private static final HttpClient HTTP = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(5))
@@ -41,202 +51,346 @@ public class XiaoqiClient implements ClientModInitializer {
     private static String port = "";
     private static String token = "";
     private static String playerName = "Player";
-    private static boolean bridge = false;
+    private static boolean active = false;
     private static boolean inWorld = false;
     private static boolean awaitingReply = false;
     private static int tickCounter = 0;
-    private static XiaoqiEntity companion;
-    private static Vec3 anchor = Vec3.ZERO;
-    /** look 指令的剩余 tick（>0 时持续看向玩家）。 */
+    private static int lastHealth = -1;
+    private static String lastDimension = "";
     private static int lookTicks = 0;
+    private static final ArrayDeque<String> eventBuffer = new ArrayDeque<>();
+    /** 仅多人回退时使用的客户端幽灵实体。 */
+    private static XiaoqiEntity ghost;
+    private static Vec3 ghostWanderTarget;
+    private static int ghostWanderCooldown = 0;
 
     @Override
     public void onInitializeClient() {
         EntityRendererRegistry.register(XiaoqiMod.XIAOQI, XiaoqiRenderer::new);
 
-        // 启动器注入：-Dmcne.ai.port/token/player（兼容旧的 aurora.ai.*）
-        port = System.getProperty("mcne.ai.port", System.getProperty("aurora.ai.port", ""));
-        token = System.getProperty("mcne.ai.token", System.getProperty("aurora.ai.token", ""));
-        playerName = System.getProperty("mcne.ai.player", System.getProperty("aurora.ai.player", "Player"));
-        bridge = !port.isEmpty() && !token.isEmpty();
-        if (!bridge) {
-            LOGGER.info("AI 桥未注入（-Dmcne.ai.port/token 缺失）：小七只能执行本地跟随指令");
+        port = System.getProperty("aurora.ai.port", "");
+        token = System.getProperty("aurora.ai.token", "");
+        playerName = System.getProperty("aurora.ai.player", "Player");
+        active = !port.isEmpty() && !token.isEmpty();
+        if (!active) {
+            LOGGER.info("Aurora AI 未由启动器注入（-Daurora.ai.port/token 缺失），伙伴保持沉默");
+            return;
         }
 
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
             inWorld = true;
             tickCounter = 0;
             awaitingReply = false;
-            companion = null; // 下次 tick 重新生成
-            if (bridge) {
-                JsonObject body = new JsonObject();
-                body.addProperty("player", playerName);
-                body.addProperty("singleplayer", client.isSingleplayer());
-                post("/hello", body).thenAccept(reply -> {
-                    String greeting = stringField(reply, "greeting");
-                    if (!greeting.isEmpty()) {
-                        runOnClient(() -> say(greeting));
-                    }
-                });
-            } else {
-                say("§7(小七已就位——启动器未开启 AI 桥，可用 #ai 跟随 / 停下 指挥)");
-            }
+            ghost = null;
+            ghostWanderTarget = null;
+            ghostWanderCooldown = 0;
+            JsonObject body = new JsonObject();
+            body.addProperty("player", playerName);
+            body.addProperty("singleplayer", client.isSingleplayer());
+            post("/hello", body).thenAccept(reply -> {
+                String greeting = stringField(reply, "greeting");
+                if (!greeting.isEmpty()) {
+                    runOnClient(() -> say(greeting));
+                }
+            });
+            ensureServerCompanion(client);
         });
 
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
             inWorld = false;
-            awaitingReply = false;
             lookTicks = 0;
-            CompanionBot.reset();
-            removeCompanion();
+            awaitingReply = false;
+            removeGhost();
+            lastHealth = -1;
+            lastDimension = "";
+            synchronized (eventBuffer) {
+                eventBuffer.clear();
+            }
         });
 
-        ClientTickEvents.END_CLIENT_TICK.register(this::onTick);
+        ClientTickEvents.END_CLIENT_TICK.register(XiaoqiClient::onTick);
 
-        // #ai 指令：本地规则优先（跟随/停下/过来/看我），其余转 AI 桥
+        // 拦截 #ai 私聊伙伴；普通聊天作为观察素材
         ClientSendMessageEvents.ALLOW_CHAT.register(message -> {
             if (inWorld && message.startsWith(PREFIX)) {
                 String question = message.substring(PREFIX.length()).trim();
                 if (!question.isEmpty()) {
-                    handleCommand(question);
+                    ask(question);
                 }
                 return false;
             }
+            record("聊天", message);
             return true;
         });
 
-        LOGGER.info("Xiaoqi companion ready: bridge={} player={}", bridge, playerName);
+        ClientReceiveMessageEvents.GAME.register((message, overlay) -> {
+            if (inWorld && !overlay) {
+                String text = message.getString();
+                if (text.length() > 120) {
+                    text = text.substring(0, 120);
+                }
+                record("系统消息", text);
+            }
+        });
+
+        LOGGER.info("Xiaoqi Companion active: 127.0.0.1:{} player={}", port, playerName);
     }
 
-    /* ── 每 tick：维持实体 + 跟随锚点 + 自动执行 ───────────── */
-
-    private void onTick(Minecraft client) {
+    private static void onTick(Minecraft client) {
         if (!inWorld || client.player == null || client.level == null) {
             return;
         }
         tickCounter++;
-        if (companion == null || companion.isRemoved() || companion.level() != client.level) {
-            spawnCompanion(client);
-            return;
+
+        // 生命值骤降 / 死亡
+        int health = (int) Math.ceil(client.player.getHealth());
+        if (health != lastHealth) {
+            if (health == 0 && lastHealth > 0) {
+                record("死亡", "在 " + describePosition(client) + " 倒下了");
+            } else if (lastHealth > 0 && health < lastHealth - 4) {
+                record("受伤", "生命值 " + lastHealth + " → " + health);
+            }
+            lastHealth = health;
         }
 
-        var player = client.player;
-        if (companion.mode() == XiaoqiEntity.Mode.FOLLOW) {
-            // 锚点：玩家身后 2.2 格、右肩侧 0.9 格，脚底与玩家同高
-            double yaw = Math.toRadians(player.getYRot());
-            Vec3 back = new Vec3(-Math.sin(yaw), 0, Math.cos(yaw)).scale(-2.2);
-            Vec3 right = new Vec3(Math.cos(yaw), 0, Math.sin(yaw)).scale(0.9);
-            anchor = player.position().add(back).add(right);
+        // 维度切换
+        String dimension = client.level.dimension().location().toString();
+        if (!dimension.equals(lastDimension)) {
+            if (!lastDimension.isEmpty()) {
+                record("维度切换", lastDimension + " → " + dimension);
+            }
+            lastDimension = dimension;
         }
-        companion.setAnchor(anchor);
+
         if (lookTicks > 0) {
             lookTicks--;
-            companion.setLookingAtPlayer(true);
+        }
+        if (client.isSingleplayer()) {
+            // 单人世界由服务端真实实体自己活动；定期确保它存在/跟着重生与换维度迁移。
+            if (tickCounter % 20 == 0) {
+                ensureServerCompanion(client);
+            }
         } else {
-            companion.setLookingAtPlayer(false);
-            if (companion.mode() == XiaoqiEntity.Mode.FOLLOW) {
-                companion.setYRot(player.getYRot());
+            tickGhost(client);
+        }
+
+        if (tickCounter % OBSERVE_FLUSH_TICKS == 0 && !eventBuffer.isEmpty()) {
+            flushObservations(client);
+        }
+    }
+
+    /* ── 单人世界：通过集成服务端驱动独立实体 ─────────────────── */
+
+    private static void ensureServerCompanion(Minecraft client) {
+        if (!client.isSingleplayer() || client.player == null) {
+            return;
+        }
+        MinecraftServer server = client.getSingleplayerServer();
+        if (server == null) {
+            return;
+        }
+        UUID uuid = client.player.getUUID();
+        server.execute(() -> {
+            ServerPlayer player = server.getPlayerList().getPlayer(uuid);
+            if (player != null) {
+                CompanionServer.ensureCompanion(player);
+            }
+        });
+    }
+
+    private static void dispatchAction(String action, String target, int count) {
+        Minecraft client = Minecraft.getInstance();
+        if (client == null || client.player == null) {
+            return;
+        }
+        if (client.isSingleplayer()) {
+            MinecraftServer server = client.getSingleplayerServer();
+            if (server != null) {
+                UUID uuid = client.player.getUUID();
+                server.execute(() -> {
+                    ServerPlayer player = server.getPlayerList().getPlayer(uuid);
+                    if (player != null) {
+                        CompanionServer.handleAction(player, action, target, count);
+                    }
+                });
+                return;
             }
         }
-        companion.setRunning(player.isSprinting());
-        companion.clientTick(lookTicks > 0 ? player.getEyePosition() : null);
-        CompanionBot.tick(client);
+        handleGhostAction(action, target, count);
     }
 
-    private void spawnCompanion(Minecraft client) {
-        var player = client.player;
-        var level = client.level;
-        if (player == null || level == null) {
+    /* ── 多人服务器回退：只跟随 / 待命 / 探索的客户端幽灵 ─────── */
+
+    private static void tickGhost(Minecraft client) {
+        if (client.player == null || client.level == null) {
             return;
         }
-        XiaoqiEntity entity = XiaoqiMod.XIAOQI.create(level, EntitySpawnReason.COMMAND);
-        if (entity == null) {
-            LOGGER.warn("小七生成失败：实体类型 create 返回 null");
+        if (ghost == null || ghost.isRemoved() || ghost.level() != client.level) {
+            ghost = XiaoqiMod.XIAOQI.create(client.level, net.minecraft.world.entity.EntitySpawnReason.COMMAND);
+            if (ghost != null) {
+                ghost.markGhost();
+                ghost.setId(GHOST_ENTITY_ID);
+                ghost.setPos(client.player.position());
+                ghost.setMode(XiaoqiEntity.Mode.FOLLOW);
+                client.level.addEntity(ghost);
+            }
             return;
         }
-        anchor = player.position();
-        entity.setId(COMPANION_ENTITY_ID);
-        entity.setAnchor(anchor);
-        entity.setPos(player.getX(), player.getY(), player.getZ());
-        entity.setYRot(player.getYRot());
-        entity.setCustomName(Component.literal("§d小七"));
-        entity.setCustomNameVisible(true);
-        level.addEntity(entity);
-        companion = entity;
-        LOGGER.info("小七已生成于 {}", player.position());
+        Vec3 playerPos = client.player.position();
+        double distPlayer = ghost.position().distanceTo(playerPos);
+        switch (ghost.mode()) {
+            case FOLLOW -> {
+                if (distPlayer > 20.0D) {
+                    ghost.setPos(playerPos.x, playerPos.y, playerPos.z);
+                    ghost.setAnchor(playerPos);
+                } else {
+                    double yaw = Math.toRadians(client.player.getYRot());
+                    Vec3 back = new Vec3(-Math.sin(yaw), 0, Math.cos(yaw)).scale(-2.2);
+                    Vec3 side = new Vec3(Math.cos(yaw), 0, Math.sin(yaw)).scale(0.9);
+                    ghost.setAnchor(playerPos.add(back).add(side));
+                }
+            }
+            case EXPLORE -> tickGhostExplore(client, ghost, playerPos, distPlayer);
+            default -> ghost.setAnchor(ghost.position());
+        }
+        ghost.setLookingAtPlayer(lookTicks > 0);
+        ghost.clientTick();
     }
 
-    private void removeCompanion() {
-        if (companion != null) {
-            companion.discard();
-            companion = null;
+    private static void tickGhostExplore(Minecraft client, XiaoqiEntity entity, Vec3 playerPos, double distPlayer) {
+        if (distPlayer > 22.0D) {
+            entity.setPos(playerPos.x, playerPos.y, playerPos.z);
+            entity.setAnchor(playerPos);
+            ghostWanderTarget = null;
+            ghostWanderCooldown = 20;
+            return;
+        }
+        if (ghostWanderTarget == null || entity.position().distanceTo(ghostWanderTarget) < 0.8D) {
+            if (ghostWanderCooldown > 0) {
+                ghostWanderCooldown--;
+                entity.setAnchor(entity.position());
+                return;
+            }
+            double angle = client.level.random.nextDouble() * Math.PI * 2.0D;
+            double radius = 4.0D + client.level.random.nextDouble() * 8.0D;
+            ghostWanderTarget = new Vec3(
+                    playerPos.x + Math.cos(angle) * radius,
+                    playerPos.y,
+                    playerPos.z + Math.sin(angle) * radius);
+        }
+        entity.setAnchor(ghostWanderTarget);
+        if (entity.position().distanceTo(ghostWanderTarget) < 0.8D) {
+            ghostWanderTarget = null;
+            ghostWanderCooldown = 30 + client.level.random.nextInt(40);
         }
     }
 
-    static XiaoqiEntity follower() {
-        return companion;
-    }
-
-    static void setFollowerMode(XiaoqiEntity.Mode mode) {
-        if (companion != null) {
-            companion.setMode(mode);
-            companion.setAnchor(companion.position());
+    private static void removeGhost() {
+        if (ghost != null) {
+            ghost.discard();
+            ghost = null;
         }
+        ghostWanderTarget = null;
+        ghostWanderCooldown = 0;
     }
 
-    static void bringFollowerToPlayer() {
+    private static void handleGhostAction(String action, String target, int count) {
+        String act = action == null ? "" : action.trim().toLowerCase();
         Minecraft client = Minecraft.getInstance();
-        if (companion != null && client.player != null) {
-            Vec3 pos = client.player.position();
-            companion.setPos(pos.x, pos.y, pos.z);
-            companion.setAnchor(pos);
+        switch (act) {
+            case "follow" -> {
+                if (ghost != null) {
+                    ghost.setMode(XiaoqiEntity.Mode.FOLLOW);
+                }
+                ghostWanderTarget = null;
+            }
+            case "stop" -> {
+                if (ghost != null) {
+                    ghost.setMode(XiaoqiEntity.Mode.STOP);
+                }
+                ghostWanderTarget = null;
+            }
+            case "come" -> {
+                if (ghost != null && client.player != null) {
+                    Vec3 pos = client.player.position();
+                    ghost.setPos(pos.x, pos.y, pos.z);
+                    ghost.setAnchor(pos);
+                    ghost.setMode(XiaoqiEntity.Mode.FOLLOW);
+                }
+                ghostWanderTarget = null;
+            }
+            case "look" -> lookTicks = Math.max(lookTicks, 100);
+            case "explore", "auto" -> {
+                if (ghost != null) {
+                    ghost.setMode(XiaoqiEntity.Mode.EXPLORE);
+                }
+                ghostWanderTarget = null;
+                ghostWanderCooldown = 10;
+            }
+            default -> say("（多人服务器里小七只能跟随、探索和陪你聊天，收集物品需要单人世界哦）");
         }
     }
 
-    static void lookAtPlayer(int ticks) {
-        lookTicks = Math.max(lookTicks, ticks);
+    private static String describePosition(Minecraft client) {
+        if (client.player == null || client.level == null) {
+            return "未知位置";
+        }
+        BlockPos pos = client.player.blockPosition();
+        return client.level.dimension().location() + " (" + pos.getX() + ", " + pos.getY() + ", " + pos.getZ() + ")";
     }
 
-    /* ── 聊天指令 ───────────────────────────────────────── */
-
-    private void handleCommand(String text) {
-        String lower = text.toLowerCase();
-        // 本地规则（立即生效，无需 AI 桥）
-        if (lower.contains("跟随") || lower.contains("跟着") || lower.contains("跟上") || lower.contains("follow")) {
-            setFollowerMode(XiaoqiEntity.Mode.FOLLOW);
-            say("好，跟着你。");
+    private static void record(String type, String detail) {
+        if (!active || detail == null || detail.isBlank()) {
             return;
         }
-        if (lower.contains("停下") || lower.contains("待命") || lower.contains("stop") || lower.contains("stay")) {
-            setFollowerMode(XiaoqiEntity.Mode.STOP);
-            say("好，我在这儿等你。");
-            return;
+        synchronized (eventBuffer) {
+            if (eventBuffer.size() >= MAX_BUFFER) {
+                eventBuffer.poll();
+            }
+            eventBuffer.add(type + "|" + detail);
         }
-        if (lower.contains("过来") || lower.contains("come")) {
-            bringFollowerToPlayer();
-            say("来啦。");
-            return;
-        }
-        if (lower.contains("看我") || lower.contains("look")) {
-            lookAtPlayer(100);
-            say("嗯，在看你。");
-            return;
-        }
-        // 其余交给 AI 桥（LLM / 规则兜底在 Rust 侧）
-        if (!bridge) {
-            say("（启动器未开启 AI，我只能执行：#ai 跟随 / 停下 / 过来 / 看我）");
-            return;
-        }
-        ask(text);
     }
 
-    private void ask(String question) {
+    private static void flushObservations(Minecraft client) {
+        List<String> events;
+        synchronized (eventBuffer) {
+            if (eventBuffer.isEmpty()) {
+                return;
+            }
+            events = new ArrayList<>(eventBuffer);
+            eventBuffer.clear();
+        }
+        JsonObject body = new JsonObject();
+        body.addProperty("player", playerName);
+        body.addProperty("position", describePosition(client));
+        body.addProperty("health", (int) Math.ceil(client.player.getHealth()));
+        StringBuilder array = new StringBuilder("[");
+        for (int index = 0; index < events.size(); index++) {
+            String[] split = events.get(index).split("\\|", 2);
+            array.append("{\"type\":\"").append(escape(split[0]))
+                    .append("\",\"detail\":\"").append(escape(split.length > 1 ? split[1] : ""))
+                    .append("\"}");
+            if (index < events.size() - 1) {
+                array.append(",");
+            }
+        }
+        array.append("]");
+        body.addProperty("eventsJson", array.toString());
+        post("/observe", body).thenAccept(reply -> {
+            String remark = stringField(reply, "remark");
+            if (remark != null && !remark.isEmpty()) {
+                runOnClient(() -> say(remark));
+            }
+        });
+    }
+
+    private static void ask(String question) {
         if (awaitingReply) {
-            say("（小七还在想上一句，稍等…）");
+            say("（小七还在想上一句话，稍等…）");
             return;
         }
         awaitingReply = true;
-        say("（小七思考中…）");
+        say("（小七正在思考…）");
         JsonObject body = new JsonObject();
         body.addProperty("player", playerName);
         body.addProperty("message", question);
@@ -249,12 +403,12 @@ public class XiaoqiClient implements ClientModInitializer {
                 say(answer.isEmpty() ? "（小七走神了，再问一次试试）" : answer);
                 awaitingReply = false;
                 if (!action.isEmpty() && !"none".equalsIgnoreCase(action)) {
-                    CompanionBot.handleAction(action, target, count);
+                    dispatchAction(action, target, count);
                 }
             });
         }).exceptionally(error -> {
             runOnClient(() -> {
-                say("（联系不上 AI：检查启动器设置里的 AI 开关与 Key）");
+                say("（小七暂时联系不上思绪：检查启动器 AI 设置）");
                 awaitingReply = false;
             });
             return null;
@@ -266,7 +420,7 @@ public class XiaoqiClient implements ClientModInitializer {
         try {
             request = HttpRequest.newBuilder()
                     .uri(URI.create("http://127.0.0.1:" + port + path))
-                    .timeout(Duration.ofSeconds(45))
+                    .timeout(Duration.ofSeconds(30))
                     .header("Authorization", "Bearer " + token)
                     .header("Content-Type", "application/json")
                     .POST(HttpRequest.BodyPublishers.ofString(GSON.toJson(body)))
@@ -280,7 +434,7 @@ public class XiaoqiClient implements ClientModInitializer {
                     return parsed == null ? new JsonObject() : parsed;
                 })
                 .exceptionally(error -> {
-                    LOGGER.warn("AI bridge request failed", error);
+                    LOGGER.warn("Aurora AI request failed", error);
                     return new JsonObject();
                 });
     }
@@ -319,5 +473,9 @@ public class XiaoqiClient implements ClientModInitializer {
         } catch (RuntimeException e) {
             return 0;
         }
+    }
+
+    private static String escape(String value) {
+        return value.replace("\\", "\\\\").replace("\"", "\\\"");
     }
 }

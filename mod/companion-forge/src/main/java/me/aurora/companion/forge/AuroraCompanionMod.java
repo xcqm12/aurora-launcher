@@ -12,11 +12,11 @@ import net.minecraftforge.registries.ForgeRegistries;
 import net.minecraftforge.registries.RegistryObject;
 
 /**
- * Aurora Companion「小七」——Forge 1.20.1 客户端入口。
+ * Aurora Companion「小七」——Forge 1.20.1 入口。
  *
- * <p>小七的外观是银铃（GLM 狐娘）GeckoLib 模型；除了聊天陪伴，还能按玩家指令
- * 自动收集材料、打怪、合成，或进入自主游玩模式（见 {@link CompanionBot}）。
- * 所有操作都走玩家自己的客户端输入/发包，不修改服务端规则。</p>
+ * <p>小七是注册在服务端的独立实体（银铃 · GLM 狐娘 GeckoLib 模型）：会自己走路、跟随、
+ * 探索、挖掘 / 拾取并把物品交给玩家；所有动作都不再操控玩家角色。客户端只负责聊天、
+ * 观察上报与把动作指令发给服务端（{@link CompanionNetwork}）。</p>
  */
 @Mod(AuroraCompanionMod.MOD_ID)
 public class AuroraCompanionMod {
@@ -34,6 +34,7 @@ public class AuroraCompanionMod {
     public AuroraCompanionMod() {
         ENTITY_TYPES.register(FMLJavaModLoadingContext.get().getModEventBus());
         FMLJavaModLoadingContext.get().getModEventBus().addListener(AuroraCompanionMod::onAttributes);
+        CompanionNetwork.register();
         if (FMLEnvironment.dist.isClient()) {
             ClientCompanion.init();
         }

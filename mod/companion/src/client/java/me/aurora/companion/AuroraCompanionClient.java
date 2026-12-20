@@ -11,9 +11,10 @@ import net.fabricmc.fabric.api.client.message.v1.ClientSendMessageEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.fabric.api.client.rendering.v1.EntityRendererRegistry;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.phys.Vec3;
 
 import java.net.URI;
@@ -24,22 +25,22 @@ import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 
 /**
- * Aurora Companion 客户端主体：随玩家进入世界（单机出现银铃模型跟随实体）、
- * 观察操作过程（生命/维度/聊天/系统消息缓冲上报）、陪你聊天（#ai 前缀），
- * 并执行启动器解析出的游戏动作（收集材料 / 打怪 / 合成 / 自主游玩，见 {@link CompanionBot}）。
+ * Aurora Companion 客户端主体：观察上报、陪你聊天（#ai 前缀），并把启动器解析出的动作
+ * 转发给集成服务端上的独立小七实体（单人世界）。玩家角色完全由玩家控制，模组不再接管
+ * 玩家输入/挖掘/攻击/背包。
  *
- * <p>与启动器本地回环 AI 代理通信：JVM 属性 aurora.ai.port/token/player
- * 由启动器注入；所有动作都走玩家自己的客户端输入与数据包。</p>
+ * <p>多人服务器（服务端没有本模组）时退化为本地幽灵实体，只会跟随 / 待命 / 探索。</p>
  */
 public class AuroraCompanionClient implements ClientModInitializer {
     private static final Gson GSON = new Gson();
     static final Logger LOGGER = LoggerFactory.getLogger("aurora-companion");
     private static final String PREFIX = "#ai";
-    /** 客户端侧跟随实体的固定实体 id（单机演示用，避免与真实实体冲突）。 */
-    private static final int COMPANION_ENTITY_ID = 95270001;
+    /** 多人回退幽灵实体的固定实体 id（仅客户端，避免与真实实体冲突）。 */
+    private static final int GHOST_ENTITY_ID = 95270001;
     private static final int OBSERVE_FLUSH_TICKS = 400;
     private static final int MAX_BUFFER = 40;
 
@@ -58,7 +59,10 @@ public class AuroraCompanionClient implements ClientModInitializer {
     private static String lastDimension = "";
     private static int lookTicks = 0;
     private static final ArrayDeque<String> eventBuffer = new ArrayDeque<>();
-    private static XiaoqiEntity follower;
+    /** 仅多人回退时使用的客户端幽灵实体。 */
+    private static XiaoqiEntity ghost;
+    private static Vec3 ghostWanderTarget;
+    private static int ghostWanderCooldown = 0;
 
     @Override
     public void onInitializeClient() {
@@ -76,6 +80,10 @@ public class AuroraCompanionClient implements ClientModInitializer {
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
             inWorld = true;
             tickCounter = 0;
+            awaitingReply = false;
+            ghost = null;
+            ghostWanderTarget = null;
+            ghostWanderCooldown = 0;
             JsonObject body = new JsonObject();
             body.addProperty("player", playerName);
             body.addProperty("singleplayer", client.isSingleplayer());
@@ -85,14 +93,14 @@ public class AuroraCompanionClient implements ClientModInitializer {
                     runOnClient(() -> say(greeting));
                 }
             });
+            ensureServerCompanion(client);
         });
 
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
             inWorld = false;
             lookTicks = 0;
             awaitingReply = false;
-            CompanionBot.reset();
-            removeFollower();
+            removeGhost();
             lastHealth = -1;
             lastDimension = "";
             synchronized (eventBuffer) {
@@ -157,77 +165,170 @@ public class AuroraCompanionClient implements ClientModInitializer {
         if (lookTicks > 0) {
             lookTicks--;
         }
-        tickFollower(client);
-        CompanionBot.tick(client);
+        if (client.isSingleplayer()) {
+            // 单人世界由服务端真实实体自己活动；定期确保它存在/跟着重生与换维度迁移。
+            if (tickCounter % 20 == 0) {
+                ensureServerCompanion(client);
+            }
+        } else {
+            tickGhost(client);
+        }
 
         if (tickCounter % OBSERVE_FLUSH_TICKS == 0 && !eventBuffer.isEmpty()) {
             flushObservations(client);
         }
     }
 
-    /* ── 跟随实体：银铃（GLM 狐娘）模型 ───────────────────────── */
+    /* ── 单人世界：通过集成服务端驱动独立实体 ─────────────────── */
 
-    private static void tickFollower(Minecraft client) {
-        LocalPlayer player = client.player;
-        if (player == null || client.level == null || !client.isSingleplayer()) {
+    private static void ensureServerCompanion(Minecraft client) {
+        if (!client.isSingleplayer() || client.player == null) {
             return;
         }
-        if (follower == null || follower.isRemoved() || follower.level() != client.level) {
-            follower = AuroraCompanionMod.XIAOQI.create(client.level);
-            if (follower != null) {
-                follower.setId(COMPANION_ENTITY_ID);
-                follower.setPos(player.position());
-                follower.setMode(XiaoqiEntity.Mode.FOLLOW);
-                follower.setCustomName(Component.literal("§d小七"));
-                follower.setCustomNameVisible(true);
-                client.level.addEntity(follower);
-            }
+        MinecraftServer server = client.getSingleplayerServer();
+        if (server == null) {
             return;
         }
-        if (follower.mode() == XiaoqiEntity.Mode.FOLLOW) {
-            double yaw = Math.toRadians(player.getYRot());
-            Vec3 back = new Vec3(-Math.sin(yaw), 0, Math.cos(yaw)).scale(-2.2);
-            Vec3 side = new Vec3(Math.cos(yaw), 0, Math.sin(yaw)).scale(0.9);
-            Vec3 anchor = player.position().add(back).add(side);
-            follower.setAnchor(anchor);
-            if (lookTicks <= 0) {
-                follower.setYRot(player.getYRot());
+        UUID uuid = client.player.getUUID();
+        server.execute(() -> {
+            ServerPlayer player = server.getPlayerList().getPlayer(uuid);
+            if (player != null) {
+                CompanionServer.ensureCompanion(player);
             }
-        }
-        follower.setLookingAtPlayer(lookTicks > 0);
-        follower.setRunning(player.isSprinting());
-        follower.clientTick(lookTicks > 0 ? player.getEyePosition() : null);
+        });
     }
 
-    private static void removeFollower() {
-        if (follower != null) {
-            follower.discard();
-            follower = null;
-        }
-    }
-
-    static XiaoqiEntity follower() {
-        return follower;
-    }
-
-    static void setFollowerMode(XiaoqiEntity.Mode mode) {
-        if (follower != null) {
-            follower.setMode(mode);
-            follower.setAnchor(follower.position());
-        }
-    }
-
-    static void bringFollowerToPlayer() {
+    private static void dispatchAction(String action, String target, int count) {
         Minecraft client = Minecraft.getInstance();
-        if (follower != null && client.player != null) {
-            Vec3 pos = client.player.position();
-            follower.setPos(pos.x, pos.y, pos.z);
-            follower.setAnchor(pos);
+        if (client == null || client.player == null) {
+            return;
+        }
+        if (client.isSingleplayer()) {
+            MinecraftServer server = client.getSingleplayerServer();
+            if (server != null) {
+                UUID uuid = client.player.getUUID();
+                server.execute(() -> {
+                    ServerPlayer player = server.getPlayerList().getPlayer(uuid);
+                    if (player != null) {
+                        CompanionServer.handleAction(player, action, target, count);
+                    }
+                });
+                return;
+            }
+        }
+        handleGhostAction(action, target, count);
+    }
+
+    /* ── 多人服务器回退：只跟随 / 待命 / 探索的客户端幽灵 ─────── */
+
+    private static void tickGhost(Minecraft client) {
+        if (client.player == null || client.level == null) {
+            return;
+        }
+        if (ghost == null || ghost.isRemoved() || ghost.level() != client.level) {
+            ghost = AuroraCompanionMod.XIAOQI.create(client.level);
+            if (ghost != null) {
+                ghost.markGhost();
+                ghost.setId(GHOST_ENTITY_ID);
+                ghost.setPos(client.player.position());
+                ghost.setMode(XiaoqiEntity.Mode.FOLLOW);
+                client.level.addEntity(ghost);
+            }
+            return;
+        }
+        Vec3 playerPos = client.player.position();
+        double distPlayer = ghost.position().distanceTo(playerPos);
+        switch (ghost.mode()) {
+            case FOLLOW -> {
+                if (distPlayer > 20.0D) {
+                    ghost.setPos(playerPos.x, playerPos.y, playerPos.z);
+                    ghost.setAnchor(playerPos);
+                } else {
+                    double yaw = Math.toRadians(client.player.getYRot());
+                    Vec3 back = new Vec3(-Math.sin(yaw), 0, Math.cos(yaw)).scale(-2.2);
+                    Vec3 side = new Vec3(Math.cos(yaw), 0, Math.sin(yaw)).scale(0.9);
+                    ghost.setAnchor(playerPos.add(back).add(side));
+                }
+            }
+            case EXPLORE -> tickGhostExplore(client, ghost, playerPos, distPlayer);
+            default -> ghost.setAnchor(ghost.position());
+        }
+        ghost.setLookingAtPlayer(lookTicks > 0);
+        ghost.clientTick();
+    }
+
+    private static void tickGhostExplore(Minecraft client, XiaoqiEntity entity, Vec3 playerPos, double distPlayer) {
+        if (distPlayer > 22.0D) {
+            entity.setPos(playerPos.x, playerPos.y, playerPos.z);
+            entity.setAnchor(playerPos);
+            ghostWanderTarget = null;
+            ghostWanderCooldown = 20;
+            return;
+        }
+        if (ghostWanderTarget == null || entity.position().distanceTo(ghostWanderTarget) < 0.8D) {
+            if (ghostWanderCooldown > 0) {
+                ghostWanderCooldown--;
+                entity.setAnchor(entity.position());
+                return;
+            }
+            double angle = client.level.random.nextDouble() * Math.PI * 2.0D;
+            double radius = 4.0D + client.level.random.nextDouble() * 8.0D;
+            ghostWanderTarget = new Vec3(
+                    playerPos.x + Math.cos(angle) * radius,
+                    playerPos.y,
+                    playerPos.z + Math.sin(angle) * radius);
+        }
+        entity.setAnchor(ghostWanderTarget);
+        if (entity.position().distanceTo(ghostWanderTarget) < 0.8D) {
+            ghostWanderTarget = null;
+            ghostWanderCooldown = 30 + client.level.random.nextInt(40);
         }
     }
 
-    static void lookAtPlayer(int ticks) {
-        lookTicks = Math.max(lookTicks, ticks);
+    private static void removeGhost() {
+        if (ghost != null) {
+            ghost.discard();
+            ghost = null;
+        }
+        ghostWanderTarget = null;
+        ghostWanderCooldown = 0;
+    }
+
+    private static void handleGhostAction(String action, String target, int count) {
+        String act = action == null ? "" : action.trim().toLowerCase();
+        Minecraft client = Minecraft.getInstance();
+        switch (act) {
+            case "follow" -> {
+                if (ghost != null) {
+                    ghost.setMode(XiaoqiEntity.Mode.FOLLOW);
+                }
+                ghostWanderTarget = null;
+            }
+            case "stop" -> {
+                if (ghost != null) {
+                    ghost.setMode(XiaoqiEntity.Mode.STOP);
+                }
+                ghostWanderTarget = null;
+            }
+            case "come" -> {
+                if (ghost != null && client.player != null) {
+                    Vec3 pos = client.player.position();
+                    ghost.setPos(pos.x, pos.y, pos.z);
+                    ghost.setAnchor(pos);
+                    ghost.setMode(XiaoqiEntity.Mode.FOLLOW);
+                }
+                ghostWanderTarget = null;
+            }
+            case "look" -> lookTicks = Math.max(lookTicks, 100);
+            case "explore", "auto" -> {
+                if (ghost != null) {
+                    ghost.setMode(XiaoqiEntity.Mode.EXPLORE);
+                }
+                ghostWanderTarget = null;
+                ghostWanderCooldown = 10;
+            }
+            default -> say("（多人服务器里小七只能跟随、探索和陪你聊天，收集物品需要单人世界哦）");
+        }
     }
 
     private static String describePosition(Minecraft client) {
@@ -302,7 +403,7 @@ public class AuroraCompanionClient implements ClientModInitializer {
                 say(answer.isEmpty() ? "（小七走神了，再问一次试试）" : answer);
                 awaitingReply = false;
                 if (!action.isEmpty() && !"none".equalsIgnoreCase(action)) {
-                    CompanionBot.handleAction(action, target, count);
+                    dispatchAction(action, target, count);
                 }
             });
         }).exceptionally(error -> {

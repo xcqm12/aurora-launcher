@@ -9,7 +9,7 @@
 - [XiaoqiRenderer.java](../../mod/companion-exp/src/client/java/me/aurora/companionexp/XiaoqiRenderer.java)
 - [XiaoqiGeoModel.java](../../mod/companion-exp/src/client/java/me/aurora/companionexp/XiaoqiGeoModel.java)
 - [XiaoqiMeshLayer.java](../../mod/companion-exp/src/client/java/me/aurora/companionexp/XiaoqiMeshLayer.java)
-- [CompanionBot.java](../../mod/companion-exp/src/client/java/me/aurora/companionexp/CompanionBot.java)
+- [CompanionServer.java](../../mod/companion-exp/src/main/java/me/aurora/companionexp/CompanionServer.java)
 - [build.gradle](../../mod/companion-exp/build.gradle)
 - [fabric.mod.json](../../mod/companion-exp/src/main/resources/fabric.mod.json)
 - [ai.rs](../../src-tauri/src/ai.rs)
@@ -23,12 +23,12 @@
 3. [实体与注册](#实体与注册)
 4. [客户端逻辑与动作分发](#客户端逻辑与动作分发)
 5. [银铃模型渲染与 1.21.4 适配](#银铃模型渲染与-1214-适配)
-6. [CompanionBot 的 1.21.4 合成路径](#companionbot-的-1214-合成路径)
+6. [服务端实体与 1.21.4 适配](#服务端实体与-1214-适配)
 7. [构建与安装](#构建与安装)
 
 ## 简介
 
-`mod/companion-exp`（mod id `mcne`，产物名 `xiaoqi-companion-1.0.1.jar`）是 AI 伙伴在 Fabric 1.21.4 上的实验版。早期版本使用玩家 Slim 皮肤模型与简单跟随；当前版本已同步银铃（GLM 狐娘）GeckoLib 模型、动画与完整 `CompanionBot` 自动执行逻辑，并由启动器 `COMPANION_PACKAGES` 的 `Fabric 1.21.4` 专用条目自动安装。
+`mod/companion-exp`（mod id `mcne`，产物名 `xiaoqi-companion-1.0.1.jar`）是 AI 伙伴在 Fabric 1.21.4 上的实验版。当前版本已与 1.21.1/Forge 同步：银铃（GLM 狐娘）GeckoLib 模型与动画、由服务端 `CompanionServer` + `XiaoqiEntity` 驱动的独立实体 AI（跟随/待命/探索/收集/拾取/战斗），多人无服务端模组时退化为本地幽灵；1.21.4 配方 API 重写，随身合成暂以提示替代。
 
 ## 项目结构
 
@@ -38,13 +38,13 @@ mod/companion-exp
 └── src
     ├── main/java/me/aurora/companionexp
     │   ├── XiaoqiMod.java               # 注册 mcne:xiaoqi 与属性
-    │   └── XiaoqiEntity.java            # GeoEntity 实体
+    │   ├── CompanionServer.java         # 服务端生成/迁移/动作分发/退出交付
+    │   └── XiaoqiEntity.java            # PathfinderMob + GeoEntity 服务端 AI
     ├── main/resources
     │   ├── fabric.mod.json              # main + client 入口、geckolib 依赖
     │   └── assets/mcne/{geo,mesh,animations,textures/entity}
     └── client/java/me/aurora/companionexp
         ├── XiaoqiClient.java
-        ├── CompanionBot.java
         ├── XiaoqiRenderer.java          # GeckoLib 渲染器
         ├── XiaoqiGeoModel.java
         └── XiaoqiMeshLayer.java
@@ -58,11 +58,10 @@ mod/companion-exp
 - 通过 `EntityType.Builder.<XiaoqiEntity>of(XiaoqiEntity::new, MobCategory.MISC).sized(0.6f, 1.85f).clientTrackingRange(10).build(ResourceKey.create(Registries.ENTITY_TYPE, XIAOQI_ID))` 注册（1.21.4 使用 `ResourceKey` 重载）；
 - `onInitialize()` 中 `FabricDefaultAttributeRegistry.register(XIAOQI, XiaoqiEntity.createAttributes())`。
 
-`XiaoqiEntity` 与另外两版同构：
+`XiaoqiEntity extends PathfinderMob implements GeoEntity`，与另外两版同构：
 
-- `extends Mob implements GeoEntity`，构造时 `setNoGravity(true)` / `setSilent(true)` / `setInvulnerable(true)` / `setPersistenceRequired()`；
-- `defineSynchedData(SynchedEntityData.Builder)` 必须调用 `super`（1.21.4 使用 Builder）；
-- `clientTick(Vec3 lookTarget)` 处理锚点趋近（每 tick ≤ 0.45 格）、朝向、跑步标记与工作计时；`getTick(Object)` 返回 `animTicks`；
+- 1.21.4 覆写 `customServerAiStep(ServerLevel serverLevel)` 运行服务端状态机（`FOLLOW/STOP/EXPLORE/COLLECT/PICKUP/FIGHT`），`hurt` 返回 `void`；`defineSynchedData(SynchedEntityData.Builder)` 必须调用 `super`；
+- 跟随/探索/收集/拾取/战斗/动作分发逻辑与 1.21.1 版同源；多人回退幽灵使用 `clientTick()` 与 `getTick(Object)`；
 - GeckoLib 控制器：`movement`（`idle_whale` / `walk` / `run`）与 `work`（`mine` / `hammer` / `water`）。
 
 ## 客户端逻辑与动作分发
@@ -73,11 +72,10 @@ mod/companion-exp
 - 读取系统属性 `mcne.ai.port/token/player`，缺失时回退 `aurora.ai.*`；端口或令牌缺失时 `bridge = false`，但仍注册事件以支持本地 `#ai 跟随/停下/过来/看我`。
 - 事件：
   - `ClientPlayConnectionEvents.JOIN / DISCONNECT`：初始化/清理并调用 `/hello`（仅 `bridge` 时）；
-  - `ClientTickEvents.END_CLIENT_TICK`：生成并驱动实体、调用 `CompanionBot.tick(client)`；
+  - `ClientTickEvents.END_CLIENT_TICK`：单人每 20 tick 通过集成服务端 `CompanionServer.ensureCompanion` 维护服务端实体；多人维护本地幽灵；
   - `ClientSendMessageEvents.ALLOW_CHAT`：拦截 `#ai` 消息，本地规则优先，其余转 `/chat`。
-- 实体生成：`XiaoqiMod.XIAOQI.create(level, EntitySpawnReason.COMMAND)`，`setId(95270001)`，命名为 `§d小七`，`level.addEntity(entity)`；与 1.21.1/Forge 的单机限制不同，实验版在任何世界都会尝试生成客户端幽灵实体。
-- 跟随锚点：玩家朝向的 `back = (-sin(yaw), 0, cos(yaw)) × -2.2`、`right = (cos(yaw), 0, sin(yaw)) × 0.9`；每 tick 设置 `setRunning(player.isSprinting())` 并调用 `clientTick(lookTicks > 0 ? player.getEyePosition() : null)`。
-- `/chat` 响应解析 `reply / action / target / count`，在 `client.execute` 中显示回复并交给 `CompanionBot.handleAction`。
+- 单人：`dispatchAction` 通过 `CompanionServer.handleAction` 把动作直接交给服务端小七实体；多人：客户端幽灵（`XiaoqiMod.XIAOQI.create(level, EntitySpawnReason.COMMAND)`、id `95270001`）只响应跟随/待命/探索/传送。
+- `/chat` 响应解析 `reply / action / target / count`，在 `client.execute` 中显示回复并交给 `dispatchAction`。
 
 ## 银铃模型渲染与 1.21.4 适配
 
@@ -97,19 +95,11 @@ mod/companion-exp
 
 `XiaoqiMeshLayer` 与 1.21.1 版相同地读取 `mesh/silver_bell_mesh.json`（不能放 `geo/`，GeckoLib 会把 `geo/*.json` 全部当骨骼模型解析），按骨骼名绘制四边形并使用双贴图；1.21.4 多出的 `renderColor` 参数当前被忽略，统一使用不透明白色顶点色。
 
-## CompanionBot 的 1.21.4 合成路径
+## 服务端实体与 1.21.4 适配
 
-1.21.4 移除了按 `RecipeHolder` 的客户端摆放接口，`MultiPlayerGameMode.handlePlaceRecipe` 改为 `(int containerId, RecipeDisplayId, boolean)`。因此 `findCraftDisplay(player, item)` 从客户端配方书查找：
-
-- 遍历 `player.getRecipeBook().getCollections()` 的 `RecipeCollection`，再遍历 `getRecipes()` 得到 `RecipeDisplayEntry`；
-- 取 `entry.display()`：
-  - `ShapedCraftingRecipeDisplay`：要求 `width() <= 2 && height() <= 2`，结果取 `result()`；
-  - `ShapelessCraftingRecipeDisplay`：要求 `ingredients().size() <= 4`，结果取 `result()`；
-- 结果 `SlotDisplay` 为 `SlotDisplay.ItemSlotDisplay` 且 `item().value() == 目标物品` 时返回 `entry.id()`（`RecipeDisplayId`）。
-
-执行流程：`handlePlaceRecipe(containerId, displayId, false)` → 等待 5 tick → 读取 `InventoryMenu.RESULT_SLOT` → `handleInventoryMouseClick(containerId, 0, 0, ClickType.QUICK_MOVE, player)` → 等待 4 tick 后继续下一轮，直到达到数量。
-
-其余动作（collect / fight / auto / follow / stop / come / look）的直接逐 tick 逻辑与 1.21.1 版一致：按键移动、`startDestroyBlock/continueDestroyBlock`、`attack`、`lookAtPoint`、900 tick 超时与卡死跳跃。
+- 服务端 AI 与 1.21.1/Forge 同构（跟随/探索/收集/拾取/战斗/`come` 传送/随身物品交付）；1.21.4 差异：`customServerAiStep(ServerLevel)`、`hurt` 返回 `void`、`BuiltInRegistries.ITEM.get(key)` 返回 `Optional<Holder.Reference<Item>>`、`EntityType.create(level, EntitySpawnReason.COMMAND)`。
+- 1.21.4 配方系统重写（`RecipeManager` 不再挂在 `Level`，`CraftingRecipe` 结果/材料接口变更），因此 `craftForOwner` 当前只提示「这个版本的小七还不会合成，不过我可以帮你把材料收集好」，其余动作不受影响。
+- 旧客户端 `CompanionBot`（配方书 `RecipeDisplayId` 摆放路径）已删除。
 
 ## 构建与安装
 
@@ -127,5 +117,5 @@ cd mod/companion-exp
 JAVA_HOME='C:\Program Files\Java\jdk-25' ./gradlew build
 ```
 
-- 产物 `build/libs/xiaoqi-companion-1.0.1.jar`；jar 内 `META-INF/jars/geckolib-fabric-1.21.4-4.8.4.jar` 作为 JiJ 随包分发。
-- Release v0.7.4.6 已上传该文件并以 SHA-256 `d5088072…0e435cc` 记录在 `COMPANION_PACKAGES` 的 `Fabric 1.21.4` 条目中；由于 1.21.4 同时以 `1.21` 开头，安装匹配时必须先命中该专用条目。
+- 产物 `build/libs/xiaoqi-companion-1.0.1.jar`（当前本地构建 SHA-256 `d1e37ce8…bd06e46`）；jar 内 `META-INF/jars/geckolib-fabric-1.21.4-4.8.4.jar` 作为 JiJ 随包分发。
+- v0.7.4.6 Release 旧资产 SHA-256 为 `d5088072…0e435cc`；由于 1.21.4 同时以 `1.21` 开头，安装匹配时必须先命中该专用条目。

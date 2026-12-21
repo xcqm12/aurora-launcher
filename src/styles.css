@@ -1949,6 +1949,121 @@ button:disabled {
   color: var(--muted);
 }
 
+.tab-update-badge {
+  min-width: 18px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(255, 170, 60, 0.16);
+  color: #ffbe6b;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+}
+
+.update-panel {
+  margin-bottom: 10px;
+  padding: 10px 12px;
+  border: 1px solid #5a4a2a;
+  border-radius: 10px;
+  background: var(--panel-2);
+}
+
+.update-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.update-panel-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: #ffcf8a;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.update-panel-title small {
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 400;
+}
+
+.update-list {
+  display: grid;
+  gap: 6px;
+}
+
+.update-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+}
+
+.update-item.manual {
+  opacity: 0.72;
+}
+
+.update-item .row-check {
+  margin-top: 2px;
+}
+
+.update-main {
+  display: grid;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+
+.update-name {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--text);
+}
+
+.update-version {
+  color: #9bf5d4;
+  font-size: 11px;
+  font-style: normal;
+  font-family: var(--mono);
+}
+
+.update-item.manual .update-version {
+  color: var(--muted);
+}
+
+.update-meta {
+  color: var(--muted);
+  font-size: 10.5px;
+  overflow-wrap: anywhere;
+}
+
+.update-status {
+  margin-bottom: 10px;
+  padding: 8px 12px;
+  border: 1px solid #5a4a2a;
+  border-radius: 8px;
+  background: var(--panel-2);
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.update-status.error {
+  border-color: #6a3340;
+  color: var(--danger);
+}
+
 .content-file {
   color: var(--muted-2);
   font-family: var(--mono);
@@ -2731,6 +2846,12 @@ button:disabled {
 :root[data-theme="light"] .mod-loader.forge { color: #a15c14; }
 :root[data-theme="light"] .mod-loader.neoforge { color: #8a5f10; }
 :root[data-theme="light"] .mod-loader.quilt { color: #7a4fd0; }
+:root[data-theme="light"] .tab-update-badge { background: rgba(180, 105, 10, 0.12); color: #9a5a00; }
+:root[data-theme="light"] .update-panel,
+:root[data-theme="light"] .update-status { border-color: #d9b877; }
+:root[data-theme="light"] .update-panel-title { color: #9a5a00; }
+:root[data-theme="light"] .update-version { color: #0a9470; }
+:root[data-theme="light"] .update-status.error { border-color: #d8a7b4; color: #c94b66; }
 :root[data-theme="light"] .changelog-list code { color: #0a9470; }
 :root[data-theme="light"] .changelog-list li::marker { color: #0e7c52; }
 :root[data-theme="light"] .changelog-sub li::marker { color: #8a97ab; }

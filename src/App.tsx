@@ -69,6 +69,7 @@ import {
   LoaderCatalog,
   ModMeta,
   ModUpdateEntry,
+  ModUpdateReport,
   DependencyInfo,
   ResourceFile,
   ResourceVersion,
@@ -1900,6 +1901,50 @@ function formatSize(bytes: number): string {
   return `${bytes} B`;
 }
 
+/* ── 模组更新自动检查：10 分钟缓存 + 并发去重 + 结果广播（实例管理页签徽标同步） ── */
+const MOD_UPDATE_CACHE_TTL = 10 * 60 * 1000;
+type ModUpdateCacheEntry = { at: number; report: ModUpdateReport };
+const modUpdateCache = new Map<string, ModUpdateCacheEntry>();
+const modUpdateRequests = new Map<string, Promise<ModUpdateReport>>();
+const modUpdateListeners = new Set<(instanceId: string, report: ModUpdateReport | null) => void>();
+
+function publishModUpdateReport(instanceId: string, report: ModUpdateReport | null) {
+  if (report) modUpdateCache.set(instanceId, { at: Date.now(), report });
+  else modUpdateCache.delete(instanceId);
+  for (const listener of modUpdateListeners) listener(instanceId, report);
+}
+
+/** 读取模组更新报告：新鲜缓存直接复用；force=true 强制重新向源站查询。 */
+function loadModUpdates(instanceId: string, force = false): Promise<ModUpdateReport> {
+  const cached = modUpdateCache.get(instanceId);
+  if (!force && cached && Date.now() - cached.at < MOD_UPDATE_CACHE_TTL) {
+    return Promise.resolve(cached.report);
+  }
+  const pending = modUpdateRequests.get(instanceId);
+  if (pending && !force) return pending;
+  let request: Promise<ModUpdateReport>;
+  request = api
+    .modUpdateCheck(instanceId)
+    .then((report) => {
+      // 期间若又发起了更新的请求（force 检查），旧结果直接丢弃，不覆盖缓存。
+      if (modUpdateRequests.get(instanceId) === request) {
+        modUpdateRequests.delete(instanceId);
+        publishModUpdateReport(instanceId, report);
+      }
+      return report;
+    })
+    .catch((error) => {
+      if (modUpdateRequests.get(instanceId) === request) modUpdateRequests.delete(instanceId);
+      throw error;
+    });
+  modUpdateRequests.set(instanceId, request);
+  return request;
+}
+
+function updateEntryKey(entry: ModUpdateEntry): string {
+  return `${entry.source}:${entry.project_id}`;
+}
+
 function InstanceManager({
   instance,
   onClose,
@@ -1915,6 +1960,7 @@ function InstanceManager({
 }) {
   const [tab, setTab] = useState<ManagerTab>("settings");
   const [summary, setSummary] = useState<ContentSummary | null>(null);
+  const [modUpdateCount, setModUpdateCount] = useState<number | null>(null);
   const [java, setJava] = useState(instance.java_path ?? "");
   const [memory, setMemory] = useState(instance.memory_mb);
   const [loaderVersion, setLoaderVersion] = useState(instance.loader_version ?? "");
@@ -1989,6 +2035,28 @@ function InstanceManager({
   useEffect(() => {
     void reloadSummary();
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [instance.id]);
+
+  // 打开实例管理就自动检查一次模组更新（10 分钟内复用缓存），在「模组」页签上挂数量徽标。
+  useEffect(() => {
+    let active = true;
+    const apply = (report: ModUpdateReport | null) => {
+      if (active) setModUpdateCount(report ? report.updates.length : null);
+    };
+    const listener = (id: string, report: ModUpdateReport | null) => {
+      if (id === instance.id) apply(report);
+    };
+    modUpdateListeners.add(listener);
+    const cached = modUpdateCache.get(instance.id);
+    if (cached) apply(cached.report);
+    else setModUpdateCount(null);
+    loadModUpdates(instance.id)
+      .then(apply)
+      .catch(() => undefined);
+    return () => {
+      active = false;
+      modUpdateListeners.delete(listener);
+    };
   }, [instance.id]);
 
   const guard = async (key: string, action: () => Promise<void>) => {
@@ -2090,6 +2158,11 @@ function InstanceManager({
               <item.icon size={14} />
               {item.label}
               {item.count !== null && <span className="tab-count">{item.count}</span>}
+              {item.id === "mod" && modUpdateCount ? (
+                <span className="tab-update-badge" title={`自动检查：${modUpdateCount} 个模组有新版本`}>
+                  更新 {modUpdateCount}
+                </span>
+              ) : null}
             </button>
           ))}
         </div>
@@ -2247,10 +2320,15 @@ function ContentPanel({
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [sort, setSort] = useState<"name" | "enabled" | "update">("name");
   const [busy, setBusy] = useState<string | null>(null);
-  const [updates, setUpdates] = useState<ModUpdateEntry[]>([]);
+  const [updateReport, setUpdateReport] = useState<ModUpdateReport | null>(null);
+  const updateReportRef = useRef<ModUpdateReport | null>(null);
+  const [selectedUpdates, setSelectedUpdates] = useState<Set<string>>(new Set());
+  const [updateCheckedAt, setUpdateCheckedAt] = useState<number | null>(null);
+  const [updateAutoError, setUpdateAutoError] = useState("");
   const [updateCheckBusy, setUpdateCheckBusy] = useState(false);
   const [upgrading, setUpgrading] = useState<string | null>(null);
   const [upgradeProgress, setUpgradeProgress] = useState<Record<string, ResourceProgressPayload>>({});
+  const updates = updateReport?.updates ?? [];
 
   useEffect(() => {
     if (kind !== "mod") return;
@@ -2282,10 +2360,49 @@ function ContentPanel({
     }
   };
 
+  const applyUpdateReport = (report: ModUpdateReport, resetSelection = true) => {
+    updateReportRef.current = report;
+    setUpdateReport(report);
+    setUpdateCheckedAt(Date.now());
+    setUpdateAutoError("");
+    if (resetSelection) {
+      // 默认勾选所有可直接下载的更新，用户可逐项取消后再「更新所选」。
+      setSelectedUpdates(
+        new Set(report.updates.filter((entry) => entry.downloadable).map(updateEntryKey)),
+      );
+    }
+  };
+
   useEffect(() => {
-    setUpdates([]);
+    updateReportRef.current = null;
+    setUpdateReport(null);
+    setSelectedUpdates(new Set());
+    setUpdateCheckedAt(null);
+    setUpdateAutoError("");
     setUpgradeProgress({});
     void reload();
+    if (kind !== "mod") return;
+    // 自动检查：进入「模组」页就查一次（10 分钟内复用缓存）；失败只在面板里提示，不弹全局通知。
+    const cached = modUpdateCache.get(instanceId);
+    if (cached) {
+      applyUpdateReport(cached.report);
+      return;
+    }
+    let cancelled = false;
+    setUpdateCheckBusy(true);
+    loadModUpdates(instanceId)
+      .then((report) => {
+        if (!cancelled) applyUpdateReport(report);
+      })
+      .catch((error) => {
+        if (!cancelled) setUpdateAutoError(String(error));
+      })
+      .finally(() => {
+        if (!cancelled) setUpdateCheckBusy(false);
+      });
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [instanceId, kind]);
 
@@ -2450,12 +2567,17 @@ function ContentPanel({
     for (const name of entry.names) updateByFile[name] = entry;
   }
   const upgradesAvailable = updates.filter((entry) => entry.downloadable);
+  const selectedUpgradeEntries = updates.filter(
+    (entry) => entry.downloadable && selectedUpdates.has(updateEntryKey(entry)),
+  );
+  const allDownloadableSelected =
+    upgradesAvailable.length > 0 && selectedUpgradeEntries.length === upgradesAvailable.length;
 
   const checkUpdates = async () => {
     setUpdateCheckBusy(true);
     try {
-      const report = await api.modUpdateCheck(instanceId);
-      setUpdates(report.updates);
+      const report = await loadModUpdates(instanceId, true);
+      applyUpdateReport(report);
       const parts: string[] = [];
       if (report.updates.length) parts.push(`${report.updates.length} 个模组可升级`);
       parts.push(`${report.up_to_date} 个已是最新`);
@@ -2463,10 +2585,48 @@ function ContentPanel({
       if (report.errors.length) parts.push(`部分来源失败：${report.errors[0]}`);
       onNotice(parts.join(" · "));
     } catch (error) {
+      setUpdateAutoError(String(error));
       onNotice(String(error));
     } finally {
       setUpdateCheckBusy(false);
     }
+  };
+
+  const toggleUpdateSelected = (entry: ModUpdateEntry) => {
+    const key = updateEntryKey(entry);
+    setSelectedUpdates((previous) => {
+      const next = new Set(previous);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const selectAllUpdates = () =>
+    setSelectedUpdates(new Set(upgradesAvailable.map(updateEntryKey)));
+
+  const clearUpdateSelection = () => setSelectedUpdates(new Set());
+
+  /** 从报告/缓存里摘掉一条已升级（或已不存在）的更新，页签徽标随之刷新。 */
+  const dropUpdateEntry = (entry: ModUpdateEntry) => {
+    const previous = updateReportRef.current;
+    if (!previous) return;
+    const next: ModUpdateReport = {
+      ...previous,
+      updates: previous.updates.filter(
+        (item) => !(item.project_id === entry.project_id && item.source === entry.source),
+      ),
+    };
+    updateReportRef.current = next;
+    setUpdateReport(next);
+    publishModUpdateReport(instanceId, next);
+    const key = updateEntryKey(entry);
+    setSelectedUpdates((prev) => {
+      if (!prev.has(key)) return prev;
+      const copy = new Set(prev);
+      copy.delete(key);
+      return copy;
+    });
   };
 
   const upgradeOne = async (entry: ModUpdateEntry, silent = false): Promise<boolean> => {
@@ -2480,9 +2640,7 @@ function ContentPanel({
         versionId: entry.latest_version_id,
         dependencyIds: entry.dependencies.map((dep) => dep.project_id),
       });
-      setUpdates((previous) =>
-        previous.filter((item) => !(item.project_id === entry.project_id && item.source === entry.source)),
-      );
+      dropUpdateEntry(entry);
       await reload();
       onChanged();
       if (!silent) {
@@ -2515,25 +2673,26 @@ function ContentPanel({
     void upgradeOne(entry);
   };
 
-  const upgradeAll = async () => {
-    if (!upgradesAvailable.length || upgrading) return;
-    const lines = upgradesAvailable.map((entry) => `· ${entry.title}：${entry.current_version} → ${entry.latest_version}`);
+  const upgradeSelected = async () => {
+    if (!selectedUpgradeEntries.length || upgrading) return;
+    const targets = selectedUpgradeEntries;
+    const lines = targets.map((entry) => `· ${entry.title}：${entry.current_version} → ${entry.latest_version}`);
     if (
       !window.confirm(
-        `将升级以下 ${upgradesAvailable.length} 个模组（旧文件自动备份到 mods/backup/）：\n${lines.join("\n")}\n\n继续？`,
+        `将升级所选的 ${targets.length} 个模组（旧文件自动备份到 mods/backup/）：\n${lines.join("\n")}\n\n继续？`,
       )
     ) {
       return;
     }
     let ok = 0;
     const failures: string[] = [];
-    for (const entry of upgradesAvailable) {
+    for (const entry of targets) {
       const success = await upgradeOne(entry, true);
       if (success) ok += 1;
       else failures.push(entry.title);
     }
     onNotice(
-      `已升级 ${ok}/${upgradesAvailable.length} 个模组` +
+      `已升级所选 ${ok}/${targets.length} 个模组` +
         (failures.length ? `；失败：${failures.slice(0, 3).join("、")}` : ""),
     );
   };
@@ -2549,6 +2708,22 @@ function ContentPanel({
       <div className="content-toolbar">
         <span className="content-hint">
           {labels[kind]} · {keyword ? `${shown.length}/${items?.length ?? 0}` : (items?.length ?? "…")} 项 · 位于 {folder}/
+          {kind === "mod" && (
+            <>
+              {" · "}
+              {updateCheckBusy
+                ? "正在自动检查更新…"
+                : updateReport
+                  ? updates.length > 0
+                    ? `发现 ${updates.length} 个可更新` +
+                      (updateCheckedAt ? `（${new Date(updateCheckedAt).toLocaleTimeString()} 检查）` : "")
+                    : "已是最新" +
+                      (updateCheckedAt ? `（${new Date(updateCheckedAt).toLocaleTimeString()} 检查）` : "")
+                  : updateAutoError
+                    ? "自动检查失败"
+                    : "等待检查更新"}
+            </>
+          )}
         </span>
         <div className="manager-actions">
           <input
@@ -2574,19 +2749,9 @@ function ContentPanel({
               className="ghost-button"
               onClick={() => void checkUpdates()}
               disabled={updateCheckBusy || Boolean(upgrading)}
-              title="按 Modrinth 与 CurseForge 数据检查已安装模组的更新"
+              title="按 Modrinth 与 CurseForge 数据检查已安装模组的更新（进入页面时会自动检查）"
             >
-              {updateCheckBusy ? <LoaderCircle className="spin" size={15} /> : <ArrowUpCircle size={15} />} 升级模组
-            </button>
-          )}
-          {kind === "mod" && upgradesAvailable.length > 0 && (
-            <button
-              className="ghost-button"
-              onClick={() => void upgradeAll()}
-              disabled={Boolean(upgrading) || updateCheckBusy}
-            >
-              {upgrading ? <LoaderCircle className="spin" size={15} /> : <ArrowUpCircle size={15} />} 全部升级 (
-              {upgradesAvailable.length})
+              {updateCheckBusy ? <LoaderCircle className="spin" size={15} /> : <RefreshCw size={15} />} 检查更新
             </button>
           )}
           {(kind === "shader" || kind === "resourcepack" || kind === "schematic") && (
@@ -2602,6 +2767,118 @@ function ContentPanel({
           </button>
         </div>
       </div>
+
+      {kind === "mod" && updates.length > 0 && (
+        <div className="update-panel">
+          <div className="update-panel-head">
+            <div className="update-panel-title">
+              <ArrowUpCircle size={16} />
+              <span>
+                发现 {updates.length} 个模组有新版本
+                <small>
+                  {updateCheckedAt ? ` · 自动检查于 ${new Date(updateCheckedAt).toLocaleTimeString()}` : ""}
+                </small>
+              </span>
+            </div>
+            <div className="manager-actions">
+              <button
+                className="ghost-button small"
+                onClick={selectAllUpdates}
+                disabled={
+                  !upgradesAvailable.length || allDownloadableSelected || Boolean(upgrading) || updateCheckBusy
+                }
+              >
+                <Check size={14} /> 全选
+              </button>
+              <button
+                className="ghost-button small"
+                onClick={clearUpdateSelection}
+                disabled={!selectedUpgradeEntries.length || Boolean(upgrading) || updateCheckBusy}
+              >
+                全不选
+              </button>
+              <button
+                className="primary-button small"
+                onClick={() => void upgradeSelected()}
+                disabled={!selectedUpgradeEntries.length || Boolean(upgrading) || updateCheckBusy}
+                title="只升级勾选的模组；需要先关闭游戏"
+              >
+                {upgrading ? <LoaderCircle className="spin" size={14} /> : <ArrowUpCircle size={14} />} 更新所选 (
+                {selectedUpgradeEntries.length})
+              </button>
+            </div>
+          </div>
+          <div className="update-list">
+            {updates.map((entry) => {
+              const key = updateEntryKey(entry);
+              const payload = upgradeProgress[entry.filename];
+              const percent =
+                payload && payload.total > 0
+                  ? Math.min(100, Math.round((payload.downloaded / payload.total) * 100))
+                  : null;
+              return (
+                <div className={`update-item ${entry.downloadable ? "" : "manual"}`} key={key}>
+                  <input
+                    type="checkbox"
+                    className="row-check"
+                    checked={selectedUpdates.has(key)}
+                    disabled={!entry.downloadable || Boolean(upgrading) || updateCheckBusy}
+                    onChange={() => toggleUpdateSelected(entry)}
+                    title={entry.downloadable ? "勾选后点「更新所选」" : "该文件没有官方直链，需手动下载"}
+                  />
+                  <div className="update-main">
+                    <span className="update-name">
+                      {entry.title}
+                      <em className={`mod-loader ${entry.source === "modrinth" ? "fabric" : "forge"}`}>
+                        {entry.source === "modrinth" ? "Modrinth" : "CurseForge"}
+                      </em>
+                      <em className="update-version">
+                        {entry.current_version} → {entry.latest_version}
+                      </em>
+                    </span>
+                    <span className="update-meta">
+                      {entry.names.join("、")}
+                      {entry.dependencies.length > 0 &&
+                        ` · 自动补齐前置：${entry.dependencies.map((dep) => dep.title).join("、")}`}
+                    </span>
+                    {upgrading === entry.project_id && (
+                      <div className="download-progress">
+                        <div className="progress-track">
+                          <div className="progress-fill" style={{ width: `${percent ?? 0}%` }} />
+                        </div>
+                        <small>升级中{percent !== null ? ` · ${percent}%` : "…"}</small>
+                      </div>
+                    )}
+                  </div>
+                  <div className="content-actions">
+                    {entry.downloadable ? (
+                      <button
+                        className="ghost-button small"
+                        onClick={() => upgradeRow(entry)}
+                        disabled={Boolean(upgrading) || updateCheckBusy}
+                      >
+                        {upgrading === entry.project_id ? (
+                          <LoaderCircle className="spin" size={14} />
+                        ) : (
+                          <ArrowUpCircle size={14} />
+                        )}
+                        升级
+                      </button>
+                    ) : (
+                      <span className="update-pill manual">需手动下载</span>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+      {kind === "mod" && updateAutoError && (
+        <div className="update-status error">
+          自动检查更新失败：{updateAutoError}
+        </div>
+      )}
 
       {kind === "mod" && selectable.length > 0 && (
         <div className="bulk-bar">

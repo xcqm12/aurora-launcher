@@ -3648,15 +3648,15 @@ async fn mod_update_check_core(
 }
 
 /// 检查实例 mods/ 的更新：Modrinth 与 CurseForge 双源。
+///
+/// 只读检查（读 jar 算哈希、查源站），不写 mods/，实例运行中也可以检查；
+/// 真正替换文件仍由 `instance_mod_upgrade` 要求先关闭游戏。
 #[tauri::command]
 async fn instance_mod_update_check(
     app: tauri::AppHandle,
-    state: tauri::State<'_, LaunchState>,
+    _state: tauri::State<'_, LaunchState>,
     instance_id: String,
 ) -> Result<ModUpdateReport, String> {
-    if launch_status_is_running(&state, &instance_id) {
-        return Err("实例正在运行，请先关闭游戏再检查更新".into());
-    }
     let instance = read_instances(&app)?
         .into_iter()
         .find(|item| item.id == instance_id)

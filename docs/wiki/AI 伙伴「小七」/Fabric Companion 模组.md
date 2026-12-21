@@ -123,4 +123,4 @@ cd mod/companion
 JAVA_HOME='C:\Program Files\Java\jdk-25' ./gradlew build
 ```
 
-- 产物 `build/libs/aurora-companion-1.0.1.jar`（约 1.0 MiB，内置 GeckoLib 653 KB；当前本地构建 SHA-256 `d9bc2a5b…392182`，v0.7.4.6 Release 旧资产为 `c611a50e…c11733`）。
+- 产物 `build/libs/aurora-companion-1.0.2.jar`（约 1.0 MiB，内置 GeckoLib 653 KB；SHA-256 `a841734b003be9b9d5e3208bc37a890bedcc4fa10131fc357b4a54bcb14c7302`，随 v0.7.4.7 发布）。

@@ -28,7 +28,7 @@
 
 ## 简介
 
-`mod/companion-exp`（mod id `mcne`，产物名 `xiaoqi-companion-1.0.1.jar`）是 AI 伙伴在 Fabric 1.21.4 上的实验版。当前版本已与 1.21.1/Forge 同步：银铃（GLM 狐娘）GeckoLib 模型与动画、由服务端 `CompanionServer` + `XiaoqiEntity` 驱动的独立实体 AI（跟随/待命/探索/收集/拾取/战斗），多人无服务端模组时退化为本地幽灵；1.21.4 配方 API 重写，随身合成暂以提示替代。
+`mod/companion-exp`（mod id `mcne`，产物名 `xiaoqi-companion-1.0.2.jar`）是 AI 伙伴在 Fabric 1.21.4 上的实验版。当前版本已与 1.21.1/Forge 同步：银铃（GLM 狐娘）GeckoLib 模型与动画、由服务端 `CompanionServer` + `XiaoqiEntity` 驱动的独立实体 AI（跟随/待命/探索/收集/拾取/战斗），多人无服务端模组时退化为本地幽灵；1.21.4 配方 API 重写，随身合成暂以提示替代。
 
 ## 项目结构
 
@@ -117,5 +117,5 @@ cd mod/companion-exp
 JAVA_HOME='C:\Program Files\Java\jdk-25' ./gradlew build
 ```
 
-- 产物 `build/libs/xiaoqi-companion-1.0.1.jar`（当前本地构建 SHA-256 `d1e37ce8…bd06e46`）；jar 内 `META-INF/jars/geckolib-fabric-1.21.4-4.8.4.jar` 作为 JiJ 随包分发。
-- v0.7.4.6 Release 旧资产 SHA-256 为 `d5088072…0e435cc`；由于 1.21.4 同时以 `1.21` 开头，安装匹配时必须先命中该专用条目。
+- 产物 `build/libs/xiaoqi-companion-1.0.2.jar`（SHA-256 `a3e6c6d8998c335a05ea37b1d56dfd663e9d495bb1ba3da7ff6570030a6dc660`，随 v0.7.4.7 发布）；jar 内 `META-INF/jars/geckolib-fabric-1.21.4-4.8.4.jar` 作为 JiJ 随包分发。
+- 由于 1.21.4 同时以 `1.21` 开头，安装匹配时必须先命中该专用条目。

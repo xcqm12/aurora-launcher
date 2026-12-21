@@ -54,4 +54,4 @@ cd mod/companion
 JAVA_HOME='C:\Program Files\Java\jdk-25' ./gradlew build
 ```
 
-产物 `build/libs/aurora-companion-1.0.1.jar`（含 `META-INF/jars/geckolib-fabric-1.21.1-4.8.4.jar`；当前本地构建 SHA-256 `d9bc2a5b96ff3708667973071a1380d406c41de1eadc960b5ef81bdf27392182`，Release v0.7.4.6 旧资产为 `c611a50e060881d15bf7f6d043cdef4871ea351d47ce821aa83be795e0c11733`）。
+产物 `build/libs/aurora-companion-1.0.2.jar`（含 `META-INF/jars/geckolib-fabric-1.21.1-4.8.4.jar`；SHA-256 `a841734b003be9b9d5e3208bc37a890bedcc4fa10131fc357b4a54bcb14c7302`，随 v0.7.4.7 发布）。

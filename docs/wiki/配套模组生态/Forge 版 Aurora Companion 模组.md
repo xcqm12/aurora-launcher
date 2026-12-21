@@ -21,7 +21,7 @@
 
 ## 工程与清单
 
-- `gradle.properties`：`minecraft_version=1.20.1`、`forge_version=47.4.28`、`geckolib_version=4.8.4`、`mod_version=1.0.1`。
+- `gradle.properties`：`minecraft_version=1.20.1`、`forge_version=47.4.28`、`geckolib_version=4.8.4`、`mod_version=1.0.2`。
 - `build.gradle`：ForgeGradle `6.0.54`、官方 Mojang mappings、GeckoLib cloudsmith maven 与：
 
 ```groovy
@@ -57,4 +57,4 @@ cd mod/companion-forge
 ./gradlew build --offline   # JDK 17（~/.gradle/jdks/jdk-17）
 ```
 
-产物 `build/libs/aurora-companion-forge-1.20.1-1.0.1.jar`（当前本地构建 SHA-256 `fcf889febcb58f7c2bdedd6a3f3b796bc6fb9cc91cce0efe0513cf7605af99d4`，已部署到活跃实例 `mods/`；Release v0.7.4.6 上的旧资产仍为 `529ab0be4b22c751d8fd2bef049ea3c94a7b63347bd4424fbcce712609dd0026`）。
+产物 `build/libs/aurora-companion-forge-1.20.1-1.0.2.jar`（SHA-256 `903e15fc55948ba15a67e5ce70ce901869b62f5f5c3b5e5aac1d718e312f7435`，随 v0.7.4.7 发布，已部署到活跃实例 `mods/`）。

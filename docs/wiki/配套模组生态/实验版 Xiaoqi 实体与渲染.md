@@ -16,7 +16,7 @@
 
 ## 简介
 
-`mod/companion-exp`（mod id `mcne`）是 Fabric 1.21.4 的实验版 AI 伙伴，产物名为 `xiaoqi-companion-1.0.1.jar`。当前版本已与 1.21.1/Forge 同步：银铃（GLM 狐娘）GeckoLib 模型、动画与服务端独立实体 `XiaoqiEntity`（`CompanionServer` 生成/迁移/分发动作，支持跟随/探索/采集/拾取/战斗/`come` 传送；1.21.4 随身合成暂以提示替代），并通过 JiJ 内置 `geckolib-fabric-1.21.4-4.8.4.jar`。详细实现见「AI 伙伴『小七』」专题的《实验版 XiaoqiEntity 实体与渲染（Fabric 1.21.4）》。
+`mod/companion-exp`（mod id `mcne`）是 Fabric 1.21.4 的实验版 AI 伙伴，产物名为 `xiaoqi-companion-1.0.2.jar`。当前版本已与 1.21.1/Forge 同步：银铃（GLM 狐娘）GeckoLib 模型、动画与服务端独立实体 `XiaoqiEntity`（`CompanionServer` 生成/迁移/分发动作，支持跟随/探索/采集/拾取/战斗/`come` 传送；1.21.4 随身合成暂以提示替代），并通过 JiJ 内置 `geckolib-fabric-1.21.4-4.8.4.jar`。详细实现见「AI 伙伴『小七』」专题的《实验版 XiaoqiEntity 实体与渲染（Fabric 1.21.4）》。
 
 ## 与正式版的差异
 
@@ -46,4 +46,4 @@ cd mod/companion-exp
 JAVA_HOME='C:\Program Files\Java\jdk-25' ./gradlew build
 ```
 
-产物 `build/libs/xiaoqi-companion-1.0.1.jar`（当前本地构建 SHA-256 `d1e37ce8b881ce0ad71ce10748f55f83dbbf7200eaa6bb9199f945e53bd06e46`，Release v0.7.4.6 旧资产为 `d50880726fc609139f8489cbfd00f55c60e6c8d0e76d12fce1230c3db0e435cc`），内嵌 `META-INF/jars/geckolib-fabric-1.21.4-4.8.4.jar`；`COMPANION_PACKAGES` 的 Fabric `1.21.4` 条目优先于 `1.21` 匹配。
+产物 `build/libs/xiaoqi-companion-1.0.2.jar`（SHA-256 `a3e6c6d8998c335a05ea37b1d56dfd663e9d495bb1ba3da7ff6570030a6dc660`，随 v0.7.4.7 发布），内嵌 `META-INF/jars/geckolib-fabric-1.21.4-4.8.4.jar`；`COMPANION_PACKAGES` 的 Fabric `1.21.4` 条目优先于 `1.21` 匹配。

@@ -112,4 +112,4 @@ cd mod/companion-forge
 ./gradlew build --offline
 ```
 
-- 产物 `build/libs/aurora-companion-forge-1.20.1-1.0.1.jar`（当前本地构建 SHA-256 `fcf889fe…5af99d4`；v0.7.4.6 Release 上的旧资产仍为 `529ab0be…d0026`）。已安装到活跃实例 `F:\app\------1793976731\mods\`（旧版备份于 `mods\backup\companion-fix-20261219-183405\`）。
+- 产物 `build/libs/aurora-companion-forge-1.20.1-1.0.2.jar`（SHA-256 `903e15fc55948ba15a67e5ce70ce901869b62f5f5c3b5e5aac1d718e312f7435`，随 v0.7.4.7 发布）。已安装到活跃实例 `F:\app\------1793976731\mods\`（1.0.1 旧版备份于 `mods\backup\companion-1.0.1-20261221\`）。

@@ -189,13 +189,13 @@ Animation 控制器（`XiaoqiEntity`）：
 3. 下载后校验 JAR 头 `PK`、体积上限与 SHA-256；校验失败直接中止。
 4. 写入 `<实例目录>/mods/<filename>`（注意不是 `<实例目录>/game/mods`——启动器 `game_directory` 实际是实例根目录）。
 
-当前发布包指向 v0.7.4.6 Release：
+当前发布包指向 v0.7.4.7 Release：
 
 | 匹配 | 文件名 | 说明 |
 | --- | --- | --- |
-| Fabric 1.21.4 | `xiaoqi-companion-1.0.1.jar` | mod id `mcne` |
-| Fabric 1.21.x | `aurora-companion-1.0.1.jar` | mod id `aurora-companion` |
-| Forge 1.20.1 | `aurora-companion-forge-1.20.1-1.0.1.jar` | mod id `aurora_companion` |
+| Fabric 1.21.4 | `xiaoqi-companion-1.0.2.jar` | mod id `mcne`，SHA-256 `a3e6c6d8…0a6dc660` |
+| Fabric 1.21.x | `aurora-companion-1.0.2.jar` | mod id `aurora-companion`，SHA-256 `a841734b…b14c7302` |
+| Forge 1.20.1 | `aurora-companion-forge-1.20.1-1.0.2.jar` | mod id `aurora_companion`，SHA-256 `903e15fc…312f7435` |
 
 ## 配置与安全边界
 

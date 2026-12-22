@@ -1337,6 +1337,13 @@ fn cached_mod_meta(path: &Path) -> Option<ModMeta> {
     meta
 }
 
+/// 读取 jar 的 (modId, 显示名)，供模组升级回退识别旧备份与当前文件的对应关系。
+pub(crate) fn mod_identity(path: &Path) -> (Option<String>, Option<String>) {
+    cached_mod_meta(path)
+        .map(|meta| (meta.mod_id, meta.title))
+        .unwrap_or((None, None))
+}
+
 #[tauri::command]
 pub(crate) fn instance_mod_metadata(
     app: tauri::AppHandle,

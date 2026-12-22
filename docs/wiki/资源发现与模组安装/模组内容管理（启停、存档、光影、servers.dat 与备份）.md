@@ -522,11 +522,18 @@ flowchart TD
 - **选择性更新**：更新列表上方为汇总条（发现 N 个模组有新版本、自动检查时间、全选 / 全不选 / 更新所选 (k)），每条更新带复选框（默认全选可下载项，`需手动下载` 项禁用勾选）、Modrinth / CurseForge 来源徽标、`当前版本 → 最新版本`、文件名与自动补齐前置说明；「更新所选」只升级勾选的条目，行内「升级」按钮可单独升级；行内进度条复用 `resource-progress` 事件。升级完成后该条从列表与页签徽标中移除。
 - `ContentPanel` 行内继续显示「可升级 → 版本」徽标，排序保留「有更新优先」。
 
+模组升级回退：
+
+- **备份清单**：`mod_upgrade_core` 在创建 `mods/backup/mod-upgrade-<unix秒>/` 后写入 `mod-upgrade-manifest.json`，记录 `created_at`、`source`、`project_id`、`old_files`（旧文件）、`new_files`（替换后的新文件）、`added_dependencies`（升级时自动补齐的前置）与 `rolled_back`。
+- `instance_mod_backups(instance_id) -> Vec<ModBackupInfo>`：只读列出 `mods/backup/mod-upgrade-*` 备份（运行中也可用）；无清单的旧备份自动按 jar 元数据 modId 配对当前文件，元数据缺失时退化为文件名家族前缀匹配。
+- `instance_mod_rollback(instance_id, backup_ids) -> ModRollbackResult`：实例运行中拒绝；按备份时间从新到旧处理，移除对应的新版本文件并把备份中的旧文件复制回 `mods/`，保留 `.disabled` 状态与升级时补齐的前置（给出提示）；成功后把备份标记为 `rolled_back` 并补写清单。前端在「模组」页的「升级备份（可回退）」面板支持单条回退、勾选回退与「全部回退」，回退后刷新列表并重新检查更新。
+- **启动崩溃自动回退**：启动记录 `LaunchRun`（`healthy` / `stop_requested` / `allow_auto_recover`）；日志出现 `Sound engine started`、`OpenAL initialized`、`Started server thread`、`Saving and pausing game` 之一，或进程存活超过 240 秒，即视为启动成功并把实例启动时间写入 `data_dir/launch_health.json` 的 `last_good`。启动阶段异常退出（非用户 `kill_instance` 主动停止、未标记健康，且退出码非零或日志出现 Mixin / ModLoading / 注册失败 / crash report 等特征）时，`recover_from_startup_crash` 自动选出创建时间晚于 `last_good` 且未回退的备份，调用 `mod_rollback_core` 回退，发出 `mod-auto-rollback` 事件，然后自动重新启动一次（`allow_auto_recover=false`，再次崩溃不再循环重试）。若日志实时出现 `Error during pre-loading phase`、`Crash report saved to`、`Cowardly refusing to send event`、`Mixin apply failed` 等致命行（例如 Forge 停在“Error loading mods”错误界面而进程未退出），`handle_fatal_startup_line` 也会结束该进程并走同一恢复流程。
+
 **章节来源**
 
-- [lib.rs](../../src-tauri/src/lib.rs)（`mod_update_check_core`、`mod_upgrade_core`、`curseforge_fingerprint_file`、`pick_modrinth_target`、`pick_curseforge_target`）
+- [lib.rs](../../src-tauri/src/lib.rs)（`mod_update_check_core`、`mod_upgrade_core`、`mod_rollback_core`、`curseforge_fingerprint_file`、`pick_modrinth_target`、`pick_curseforge_target`）
 - [App.tsx](../../src/App.tsx)（`ContentPanel`）
-- [api.ts](../../src/api.ts)（`modUpdateCheck`、`modUpgrade`）
+- [api.ts](../../src/api.ts)（`modUpdateCheck`、`modUpgrade`、`modBackups`、`modRollback`）
 
 ## 端到端调用示例：启用模组
 

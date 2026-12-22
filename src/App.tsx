@@ -31,6 +31,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   ScrollText,
   Search,
   Server as ServerIcon,
@@ -67,6 +68,7 @@ import {
   DiscoverItem,
   Instance,
   LoaderCatalog,
+  ModBackupInfo,
   ModMeta,
   ModUpdateEntry,
   ModUpdateReport,
@@ -290,6 +292,16 @@ function App() {
     })();
     return () => {
       cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    const unlisten = listen<{ instance_id: string; message: string }>("mod-auto-rollback", (event) => {
+      publishModUpdateReport(event.payload.instance_id, null);
+      setNotice(`检测到游戏启动崩溃，已自动回退模组并重新启动：${event.payload.message}`);
+    });
+    return () => {
+      void unlisten.then((fn) => fn());
     };
   }, []);
 
@@ -2328,6 +2340,10 @@ function ContentPanel({
   const [updateCheckBusy, setUpdateCheckBusy] = useState(false);
   const [upgrading, setUpgrading] = useState<string | null>(null);
   const [upgradeProgress, setUpgradeProgress] = useState<Record<string, ResourceProgressPayload>>({});
+  const [backups, setBackups] = useState<ModBackupInfo[]>([]);
+  const [selectedBackups, setSelectedBackups] = useState<Set<string>>(new Set());
+  const [rollbackBusy, setRollbackBusy] = useState(false);
+  const [rollbackNotice, setRollbackNotice] = useState("");
   const updates = updateReport?.updates ?? [];
 
   useEffect(() => {
@@ -2360,6 +2376,25 @@ function ContentPanel({
     }
   };
 
+  const reloadBackups = () => {
+    if (kind !== "mod") {
+      setBackups([]);
+      return;
+    }
+    api
+      .modBackups(instanceId)
+      .then((list) => {
+        setBackups(list);
+        setSelectedBackups(
+          (previous) =>
+            new Set(
+              [...previous].filter((id) => list.some((item) => item.id === id && !item.rolled_back)),
+            ),
+        );
+      })
+      .catch(() => setBackups([]));
+  };
+
   const applyUpdateReport = (report: ModUpdateReport, resetSelection = true) => {
     updateReportRef.current = report;
     setUpdateReport(report);
@@ -2380,8 +2415,12 @@ function ContentPanel({
     setUpdateCheckedAt(null);
     setUpdateAutoError("");
     setUpgradeProgress({});
+    setBackups([]);
+    setSelectedBackups(new Set());
+    setRollbackNotice("");
     void reload();
     if (kind !== "mod") return;
+    reloadBackups();
     // 自动检查：进入「模组」页就查一次（10 分钟内复用缓存）；失败只在面板里提示，不弹全局通知。
     const cached = modUpdateCache.get(instanceId);
     if (cached) {
@@ -2642,6 +2681,7 @@ function ContentPanel({
       });
       dropUpdateEntry(entry);
       await reload();
+      reloadBackups();
       onChanged();
       if (!silent) {
         const backup = result.backup_dir ? `；旧版已备份到 ${result.backup_dir}` : "";
@@ -2695,6 +2735,80 @@ function ContentPanel({
       `已升级所选 ${ok}/${targets.length} 个模组` +
         (failures.length ? `；失败：${failures.slice(0, 3).join("、")}` : ""),
     );
+  };
+
+  const pendingBackups = backups.filter((item) => !item.rolled_back);
+  const allPendingBackupsSelected =
+    pendingBackups.length > 0 && pendingBackups.every((item) => selectedBackups.has(item.id));
+
+  const toggleBackupSelected = (id: string) => {
+    setSelectedBackups((previous) => {
+      const next = new Set(previous);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const selectAllBackups = () => {
+    setSelectedBackups(
+      allPendingBackupsSelected ? new Set() : new Set(pendingBackups.map((item) => item.id)),
+    );
+  };
+
+  const rollbackBackups = async (ids: string[]) => {
+    if (!ids.length || rollbackBusy || upgrading) return;
+    const chosen = backups.filter((item) => ids.includes(item.id) && !item.rolled_back);
+    if (!chosen.length) return;
+    const lines = chosen.map((item) => {
+      const oldText = item.old_files.join("、");
+      const currentText = item.new_files.length
+        ? item.new_files.join("、")
+        : "未识别到当前对应文件";
+      return `· ${new Date(item.created_at * 1000).toLocaleString()}：移除 ${currentText}，恢复 ${oldText}`;
+    });
+    if (
+      !window.confirm(
+        `回退 ${chosen.length} 个升级备份？请先关闭游戏，回退会恢复升级前的旧模组文件。\n${lines.join("\n")}\n\n继续？`,
+      )
+    ) {
+      return;
+    }
+    setRollbackBusy(true);
+    setRollbackNotice("");
+    try {
+      const result = await api.modRollback(
+        instanceId,
+        chosen.map((item) => item.id),
+      );
+      await reload();
+      reloadBackups();
+      onChanged();
+      setSelectedBackups(new Set());
+      // 版本已变化：清掉旧的更新检查结果并重新检查。
+      updateReportRef.current = null;
+      setUpdateReport(null);
+      setSelectedUpdates(new Set());
+      publishModUpdateReport(instanceId, null);
+      const parts = [
+        `已回退 ${chosen.length} 个升级备份：恢复 ${result.restored.length} 个旧文件，移除 ${result.removed.length} 个新文件`,
+      ];
+      if (result.warnings.length) parts.push(result.warnings.join("；"));
+      const message = parts.join("；");
+      setRollbackNotice(message);
+      onNotice(message);
+      setUpdateCheckBusy(true);
+      loadModUpdates(instanceId, true)
+        .then((report) => applyUpdateReport(report))
+        .catch((error) => setUpdateAutoError(String(error)))
+        .finally(() => setUpdateCheckBusy(false));
+    } catch (error) {
+      const message = `回退失败：${String(error)}`;
+      setRollbackNotice(message);
+      onNotice(message);
+    } finally {
+      setRollbackBusy(false);
+    }
   };
 
   return (
@@ -2759,7 +2873,13 @@ function ContentPanel({
               {busy === "upload" ? <LoaderCircle className="spin" size={15} /> : <Plus size={15} />} 导入文件
             </button>
           )}
-          <button className="ghost-button" onClick={() => void reload()}>
+          <button
+            className="ghost-button"
+            onClick={() => {
+              void reload();
+              reloadBackups();
+            }}
+          >
             <RefreshCw size={15} /> 刷新
           </button>
           <button className="ghost-button" onClick={() => void api.contentOpenFolder(instanceId, kind)}>
@@ -2874,6 +2994,91 @@ function ContentPanel({
           </div>
         </div>
       )}
+      {kind === "mod" && backups.length > 0 && (
+        <div className="backup-panel">
+          <div className="update-panel-head">
+            <div className="backup-panel-title">
+              <History size={16} />
+              <span>
+                升级备份（可回退）
+                <small>
+                  {" "}
+                  · 共 {backups.length} 份
+                  {pendingBackups.length ? `，${pendingBackups.length} 份可回退` : "，均已回退"}
+                </small>
+              </span>
+            </div>
+            <div className="manager-actions">
+              <button
+                className="ghost-button small"
+                onClick={selectAllBackups}
+                disabled={!pendingBackups.length || rollbackBusy || Boolean(upgrading)}
+              >
+                <Check size={14} /> {allPendingBackupsSelected ? "全不选" : "全选可回退"}
+              </button>
+              <button
+                className="primary-button small"
+                onClick={() => void rollbackBackups(pendingBackups.map((item) => item.id))}
+                disabled={!pendingBackups.length || rollbackBusy || Boolean(upgrading)}
+                title="恢复所有升级前的旧模组文件；需要先关闭游戏"
+              >
+                {rollbackBusy ? <LoaderCircle className="spin" size={14} /> : <RotateCcw size={14} />}{" "}
+                全部回退 ({pendingBackups.length})
+              </button>
+              <button
+                className="ghost-button small"
+                onClick={() => void rollbackBackups([...selectedBackups])}
+                disabled={!selectedBackups.size || rollbackBusy || Boolean(upgrading)}
+                title="只回退勾选的备份；需要先关闭游戏"
+              >
+                {rollbackBusy ? <LoaderCircle className="spin" size={14} /> : <RotateCcw size={14} />}{" "}
+                回退所选 ({selectedBackups.size})
+              </button>
+            </div>
+          </div>
+          <div className="update-list">
+            {backups.map((item) => (
+              <div
+                className={`update-item backup-item ${item.rolled_back ? "rolled-back" : ""}`}
+                key={item.id}
+              >
+                <input
+                  type="checkbox"
+                  className="row-check"
+                  checked={selectedBackups.has(item.id)}
+                  disabled={item.rolled_back || rollbackBusy || Boolean(upgrading)}
+                  onChange={() => toggleBackupSelected(item.id)}
+                />
+                <div className="update-main">
+                  <span className="update-name">
+                    {new Date(item.created_at * 1000).toLocaleString()}
+                    {item.legacy && <em className="update-pill">旧备份 · 自动识别</em>}
+                    {item.rolled_back && <em className="update-pill manual">已回退</em>}
+                  </span>
+                  <span className="update-meta">
+                    恢复：{item.old_files.join("、") || "—"}
+                    {" · "}
+                    移除：
+                    {item.new_files.length ? item.new_files.join("、") : "未识别到对应当前文件"}
+                    {item.added_dependencies.length > 0 &&
+                      ` · 升级时补齐前置：${item.added_dependencies.join("、")}`}
+                  </span>
+                </div>
+                <div className="content-actions">
+                  <button
+                    className="ghost-button small"
+                    onClick={() => void rollbackBackups([item.id])}
+                    disabled={item.rolled_back || rollbackBusy || Boolean(upgrading)}
+                  >
+                    <RotateCcw size={14} /> {item.rolled_back ? "已回退" : "回退"}
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+      {kind === "mod" && rollbackNotice && <div className="update-status">{rollbackNotice}</div>}
       {kind === "mod" && updateAutoError && (
         <div className="update-status error">
           自动检查更新失败：{updateAutoError}
@@ -3674,12 +3879,26 @@ function LogPanel({ instanceId, onClose }: { instanceId: string; onClose: () => 
     void api.launchStatus(instanceId).then(setStatus).catch(() => undefined);
     const unlistenLog = listen<{ instance_id: string; line: string }>("game-log", (event) => {
       if (event.payload.instance_id !== instanceId) return;
-      setLines((current) => [...current, event.payload.line].slice(-1000));
+      const line = event.payload.line;
+      if (line.startsWith("[Aurora] 开始准备启动文件") || line.startsWith("[Aurora] 检测到游戏启动崩溃")) {
+        setStatus("preparing");
+      } else if (line.startsWith("[Aurora] 启动 Java 进程")) {
+        setStatus("running");
+      }
+      setLines((current) => [...current, line].slice(-1000));
     });
-    const unlistenExit = listen<{ instance_id: string; code?: number | null }>("game-exit", (event) => {
+    const unlistenExit = listen<{
+      instance_id: string;
+      code?: number | null;
+      startup_crash?: boolean;
+    }>("game-exit", (event) => {
       if (event.payload.instance_id !== instanceId) return;
       setStatus("exited");
-      setLines((current) => [...current, `[Aurora] 进程退出，代码 ${event.payload.code ?? "-"}`]);
+      const crashTag = event.payload.startup_crash ? "（启动崩溃）" : "";
+      setLines((current) => [
+        ...current,
+        `[Aurora] 进程退出，代码 ${event.payload.code ?? "-"}${crashTag}`,
+      ]);
     });
     return () => {
       void unlistenLog.then((fn) => fn());

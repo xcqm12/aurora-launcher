@@ -300,6 +300,23 @@ export type ModUpgradeResult = {
   warnings: string[];
 };
 
+export type ModBackupInfo = {
+  id: string;
+  created_at: number;
+  legacy: boolean;
+  rolled_back: boolean;
+  old_files: string[];
+  new_files: string[];
+  added_dependencies: string[];
+  total_bytes: number;
+};
+
+export type ModRollbackResult = {
+  restored: string[];
+  removed: string[];
+  warnings: string[];
+};
+
 export type ServerEntry = {
   name: string;
   ip: string;
@@ -529,6 +546,10 @@ export const api = {
     versionId: string;
     dependencyIds: string[];
   }) => invoke<ModUpgradeResult>("instance_mod_upgrade", payload),
+  modBackups: (instanceId: string) =>
+    invoke<ModBackupInfo[]>("instance_mod_backups", { instanceId }),
+  modRollback: (instanceId: string, backupIds: string[]) =>
+    invoke<ModRollbackResult>("instance_mod_rollback", { instanceId, backupIds }),
   exportWorld: (instanceId: string, name: string, path: string) =>
     invoke<string>("instance_save_export", { instanceId, name, path }),
   pickSaveExport: (defaultName: string) =>

@@ -1710,6 +1710,32 @@ pub async fn prepare(
     })
 }
 
+/// 按字节读取子进程输出并用 UTF-8 有损解码：游戏日志可能混入系统编码字符，
+/// `BufRead::lines()` 遇到非法 UTF-8 会提前结束，导致读取线程退出、日志面板停更。
+fn pump_lines<R: Read>(
+    reader: R,
+    output_lines: &std::sync::atomic::AtomicUsize,
+    on_line: &(dyn Fn(String) + Send + Sync),
+) {
+    use std::io::BufRead;
+    let mut reader = std::io::BufReader::new(reader);
+    let mut buffer = Vec::new();
+    loop {
+        buffer.clear();
+        match reader.read_until(b'\n', &mut buffer) {
+            Ok(0) => break,
+            Ok(_) => {
+                while matches!(buffer.last(), Some(b'\n') | Some(b'\r')) {
+                    buffer.pop();
+                }
+                output_lines.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                on_line(String::from_utf8_lossy(&buffer).into_owned());
+            }
+            Err(_) => break,
+        }
+    }
+}
+
 pub fn spawn(
     prepared: &Prepared,
     on_line: Arc<dyn Fn(String) + Send + Sync>,
@@ -1725,33 +1751,28 @@ pub fn spawn(
     let mut child = command.spawn().map_err(|e| format!("无法启动 Java：{e}"))?;
     let pid = child.id();
     let output_lines = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut readers = Vec::new();
     if let Some(stdout) = child.stdout.take() {
         let on_line = on_line.clone();
         let output_lines = Arc::clone(&output_lines);
-        std::thread::spawn(move || {
-            use std::io::BufRead;
-            let reader = std::io::BufReader::new(stdout);
-            for line in reader.lines().map_while(Result::ok) {
-                output_lines.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                on_line(line);
-            }
-        });
+        readers.push(std::thread::spawn(move || {
+            pump_lines(stdout, &output_lines, on_line.as_ref());
+        }));
     }
     if let Some(stderr) = child.stderr.take() {
         let on_line = on_line.clone();
         let output_lines = Arc::clone(&output_lines);
-        std::thread::spawn(move || {
-            use std::io::BufRead;
-            let reader = std::io::BufReader::new(stderr);
-            for line in reader.lines().map_while(Result::ok) {
-                output_lines.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                on_line(line);
-            }
-        });
+        readers.push(std::thread::spawn(move || {
+            pump_lines(stderr, &output_lines, on_line.as_ref());
+        }));
     }
     std::thread::spawn(move || {
         let status = child.wait();
         let code = status.as_ref().ok().and_then(|value| value.code());
+        // 等输出线程把最后一批日志交给 on_line，再执行退出回调，避免崩溃检测漏掉末尾的 FATAL 行。
+        for handle in readers {
+            let _ = handle.join();
+        }
         let _ = on_line(format!(
             "[Aurora] 游戏进程已退出：{}",
             status

@@ -2064,6 +2064,33 @@ button:disabled {
   color: var(--danger);
 }
 
+.backup-panel {
+  margin-bottom: 10px;
+  padding: 10px 12px;
+  border: 1px solid #4b566d;
+  border-radius: 10px;
+  background: var(--panel-2);
+}
+
+.backup-panel-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: #a9c7ff;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.backup-panel-title small {
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 400;
+}
+
+.backup-item.rolled-back {
+  opacity: 0.62;
+}
+
 .content-file {
   color: var(--muted-2);
   font-family: var(--mono);
@@ -2850,6 +2877,8 @@ button:disabled {
 :root[data-theme="light"] .update-panel,
 :root[data-theme="light"] .update-status { border-color: #d9b877; }
 :root[data-theme="light"] .update-panel-title { color: #9a5a00; }
+:root[data-theme="light"] .backup-panel { border-color: #9fb3d1; }
+:root[data-theme="light"] .backup-panel-title { color: #3b5e9a; }
 :root[data-theme="light"] .update-version { color: #0a9470; }
 :root[data-theme="light"] .update-status.error { border-color: #d8a7b4; color: #c94b66; }
 :root[data-theme="light"] .changelog-list code { color: #0a9470; }

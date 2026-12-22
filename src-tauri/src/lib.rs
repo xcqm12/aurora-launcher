@@ -17,12 +17,15 @@ mod yggdrasil;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::{Emitter, Manager};
@@ -2755,6 +2758,49 @@ struct ModUpgradeResult {
     warnings: Vec<String>,
 }
 
+/// 升级备份清单：记录本次升级前保留了哪些旧文件、替换/新增了哪些文件。
+#[derive(Debug, Serialize, Deserialize, Clone)]
+struct ModUpgradeManifest {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    created_at: i64,
+    #[serde(default)]
+    source: String,
+    #[serde(default)]
+    project_id: String,
+    #[serde(default)]
+    old_files: Vec<String>,
+    #[serde(default)]
+    new_files: Vec<String>,
+    #[serde(default)]
+    added_dependencies: Vec<String>,
+    #[serde(default)]
+    rolled_back: bool,
+}
+
+const MOD_BACKUP_MANIFEST: &str = "mod-upgrade-manifest.json";
+
+/// 一条可回退的模组升级备份（无清单的旧备份由 modId / 文件名自动识别对应新文件）。
+#[derive(Debug, Serialize, Clone)]
+struct ModBackupInfo {
+    id: String,
+    created_at: i64,
+    legacy: bool,
+    rolled_back: bool,
+    old_files: Vec<String>,
+    new_files: Vec<String>,
+    added_dependencies: Vec<String>,
+    total_bytes: u64,
+}
+
+#[derive(Debug, Serialize, Clone)]
+struct ModRollbackResult {
+    restored: Vec<String>,
+    removed: Vec<String>,
+    warnings: Vec<String>,
+}
+
 struct InstalledModFile {
     name: String,
     enabled: bool,
@@ -3289,6 +3335,386 @@ fn remove_old_mod_files(mods_dir: &Path, old_names: &[String], keep_name: &str) 
     warnings
 }
 
+fn now_unix_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// 是否为 mods 目录顶层的合法模组文件名（`.jar` / `.jar.disabled`）。
+fn is_mod_file_name(name: &str) -> bool {
+    if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." {
+        return false;
+    }
+    let lower = name.to_lowercase();
+    lower.ends_with(".jar") || lower.ends_with(".jar.disabled")
+}
+
+/// 校验 `name` 是 `dir` 顶层的安全文件名并返回路径；目标尚不存在时也允许。
+/// 已存在的文件/目录会规范化并确认仍位于 `dir` 内（防止符号链接逃逸）。
+fn safe_child_path(dir: &Path, name: &str) -> Option<PathBuf> {
+    if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." {
+        return None;
+    }
+    let base = fs::canonicalize(dir).ok()?;
+    let target = base.join(name);
+    if target.exists() {
+        let canonical = fs::canonicalize(&target).ok()?;
+        if !canonical.starts_with(&base) {
+            return None;
+        }
+        Some(canonical)
+    } else {
+        Some(target)
+    }
+}
+
+fn write_upgrade_manifest(backup_dir: &Path, manifest: &ModUpgradeManifest) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(manifest)
+        .map_err(|e| format!("序列化升级清单失败：{e}"))?;
+    fs::write(backup_dir.join(MOD_BACKUP_MANIFEST), text)
+        .map_err(|e| format!("写入升级清单失败：{e}"))
+}
+
+fn read_upgrade_manifest(backup_dir: &Path) -> Option<ModUpgradeManifest> {
+    let text = fs::read_to_string(backup_dir.join(MOD_BACKUP_MANIFEST)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// 备份目录内的实际模组文件（排除清单等辅助文件）。
+fn backup_dir_files(backup_dir: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    let Ok(entries) = fs::read_dir(backup_dir) else {
+        return files;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        if name == MOD_BACKUP_MANIFEST || !is_mod_file_name(&name) {
+            continue;
+        }
+        files.push(name);
+    }
+    files.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    files
+}
+
+/// 从文件名提取稳定家族前缀（去掉版本数字与分隔符），用于旧备份无清单时配对当前文件。
+fn mod_file_family(name: &str) -> Option<String> {
+    let lower = name.to_lowercase();
+    let base = lower.strip_suffix(".disabled").unwrap_or(&lower);
+    let stem = base.strip_suffix(".jar").unwrap_or(base);
+    let stem = stem.rsplit("] ").next().unwrap_or(stem).trim();
+    let mut prefix = String::new();
+    for ch in stem.chars() {
+        if ch.is_ascii_digit() {
+            break;
+        }
+        prefix.push(ch);
+    }
+    let key: String = prefix
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if key.chars().count() >= 3 {
+        Some(key)
+    } else {
+        None
+    }
+}
+
+/// 推断旧备份目录对应的当前 mods 文件：优先按 jar 内 modId 匹配，退化为文件名家族前缀。
+fn infer_counterpart_files(mods_dir: &Path, backup_dir: &Path, old_files: &[String]) -> Vec<String> {
+    let mut old_ids: HashSet<String> = HashSet::new();
+    let mut old_families: HashSet<String> = HashSet::new();
+    for name in old_files {
+        let Some(path) = safe_child_path(backup_dir, name) else {
+            continue;
+        };
+        if !path.is_file() {
+            continue;
+        }
+        let (mod_id, _title) = crate::content::mod_identity(&path);
+        if let Some(id) = mod_id {
+            let id = id.trim().to_lowercase();
+            if !id.is_empty() {
+                old_ids.insert(id);
+            }
+        }
+        if let Some(family) = mod_file_family(name) {
+            old_families.insert(family);
+        }
+    }
+    if old_ids.is_empty() && old_families.is_empty() {
+        return Vec::new();
+    }
+    let mut matches = Vec::new();
+    for file in list_installed_mod_files(mods_dir) {
+        if old_files.iter().any(|old| old == &file.name) {
+            continue;
+        }
+        let (mod_id, _title) = crate::content::mod_identity(&file.path);
+        let id_match = mod_id
+            .map(|id| old_ids.contains(&id.trim().to_lowercase()))
+            .unwrap_or(false);
+        let family_match = mod_file_family(&file.name)
+            .map(|family| {
+                old_families.iter().any(|old_family| {
+                    old_family == &family
+                        || (family.len() >= 6
+                            && old_family.len() >= 6
+                            && (family.starts_with(old_family.as_str())
+                                || old_family.starts_with(family.as_str())))
+                })
+            })
+            .unwrap_or(false);
+        if id_match || family_match {
+            matches.push(file.name);
+        }
+    }
+    matches.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    matches.dedup();
+    matches
+}
+
+fn parse_backup_stamp(id: &str) -> i64 {
+    id.strip_prefix("mod-upgrade-")
+        .and_then(|rest| rest.split('-').next())
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0)
+}
+
+fn describe_mod_backup(mods_dir: &Path, backup_dir: &Path, id: &str) -> ModBackupInfo {
+    let actual = backup_dir_files(backup_dir);
+    let manifest = read_upgrade_manifest(backup_dir);
+    let legacy = manifest.is_none();
+    let (created_at, old_files, new_files, added_dependencies, rolled_back) = match manifest {
+        Some(m) => {
+            let listed_old: Vec<String> = m
+                .old_files
+                .iter()
+                .filter(|n| is_mod_file_name(n) && actual.contains(n))
+                .cloned()
+                .collect();
+            let old_files = if listed_old.is_empty() {
+                actual.clone()
+            } else {
+                listed_old
+            };
+            let new_files = m
+                .new_files
+                .into_iter()
+                .filter(|n| is_mod_file_name(n))
+                .collect();
+            let added_dependencies = m
+                .added_dependencies
+                .into_iter()
+                .filter(|n| is_mod_file_name(n))
+                .collect();
+            (
+                if m.created_at > 0 {
+                    m.created_at
+                } else {
+                    parse_backup_stamp(id)
+                },
+                old_files,
+                new_files,
+                added_dependencies,
+                m.rolled_back,
+            )
+        }
+        None => {
+            let new_files = infer_counterpart_files(mods_dir, backup_dir, &actual);
+            (
+                parse_backup_stamp(id),
+                actual.clone(),
+                new_files,
+                Vec::new(),
+                false,
+            )
+        }
+    };
+    let total_bytes = actual
+        .iter()
+        .filter_map(|name| fs::metadata(backup_dir.join(name)).ok().map(|m| m.len()))
+        .sum();
+    ModBackupInfo {
+        id: id.to_string(),
+        created_at,
+        legacy,
+        rolled_back,
+        old_files,
+        new_files,
+        added_dependencies,
+        total_bytes,
+    }
+}
+
+fn list_mod_backups(mods_dir: &Path) -> Vec<ModBackupInfo> {
+    let backup_root = mods_dir.join("backup");
+    let Ok(entries) = fs::read_dir(&backup_root) else {
+        return Vec::new();
+    };
+    let Some(root_canonical) = fs::canonicalize(&backup_root).ok() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(id) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        if !id.starts_with("mod-upgrade-") {
+            continue;
+        }
+        let Some(canonical) = fs::canonicalize(&path).ok() else {
+            continue;
+        };
+        if !canonical.starts_with(&root_canonical) || !canonical.is_dir() {
+            continue;
+        }
+        let info = describe_mod_backup(mods_dir, &canonical, &id);
+        if info.old_files.is_empty() && info.new_files.is_empty() {
+            continue;
+        }
+        out.push(info);
+    }
+    out.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    out
+}
+
+/// 回退模组升级：恢复备份中的旧文件到 mods/，并移除对应的新版本文件。
+/// 同一模组连续升级多次时按备份时间从新到旧回退，最终落到最早选中的版本。
+fn mod_rollback_core(
+    mods_dir: &Path,
+    backup_ids: &[String],
+) -> Result<ModRollbackResult, String> {
+    if backup_ids.is_empty() {
+        return Err("未选择要回退的备份".into());
+    }
+    let backup_root = mods_dir.join("backup");
+    let root_canonical =
+        fs::canonicalize(&backup_root).map_err(|_| "备份目录不存在".to_string())?;
+    let mut entries: Vec<(String, PathBuf, ModBackupInfo)> = Vec::new();
+    for id in backup_ids {
+        if !id.starts_with("mod-upgrade-") || id.contains(['/', '\\']) || id == "." || id == ".." {
+            return Err(format!("备份名称无效：{id}"));
+        }
+        let dir = backup_root.join(id);
+        let Some(canonical) = fs::canonicalize(&dir).ok().filter(|p| p.is_dir()) else {
+            return Err(format!("备份不存在：{id}"));
+        };
+        if !canonical.starts_with(&root_canonical) {
+            return Err(format!("备份名称无效：{id}"));
+        }
+        let info = describe_mod_backup(mods_dir, &canonical, id);
+        entries.push((id.clone(), canonical, info));
+    }
+    entries.sort_by(|a, b| {
+        b.2.created_at
+            .cmp(&a.2.created_at)
+            .then_with(|| b.0.cmp(&a.0))
+    });
+
+    let mut restored: Vec<String> = Vec::new();
+    let mut removed: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    for (id, dir, info) in entries {
+        let old_files = &info.old_files;
+        let mut candidates = info.new_files.clone();
+        for name in infer_counterpart_files(mods_dir, &dir, old_files) {
+            if !candidates.contains(&name) {
+                candidates.push(name);
+            }
+        }
+        for name in candidates {
+            if old_files.contains(&name) {
+                continue;
+            }
+            let Some(target) = safe_child_path(mods_dir, &name) else {
+                warnings.push(format!("跳过无效文件名：{name}"));
+                continue;
+            };
+            if target.is_file() {
+                match fs::remove_file(&target) {
+                    Ok(()) => {
+                        if !removed.contains(&name) {
+                            removed.push(name);
+                        }
+                    }
+                    Err(e) => warnings.push(format!("移除 {name} 失败：{e}")),
+                }
+            }
+        }
+        let mut restored_here = 0usize;
+        for name in old_files {
+            let Some(src) = safe_child_path(&dir, name) else {
+                warnings.push(format!("跳过无效备份文件名：{name}"));
+                continue;
+            };
+            if !src.is_file() {
+                warnings.push(format!("备份文件缺失：{name}"));
+                continue;
+            }
+            let Some(dst) = safe_child_path(mods_dir, name) else {
+                warnings.push(format!("跳过无效文件名：{name}"));
+                continue;
+            };
+            match fs::copy(&src, &dst) {
+                Ok(_) => {
+                    restored_here += 1;
+                    if !restored.contains(name) {
+                        restored.push(name.clone());
+                    }
+                }
+                Err(e) => warnings.push(format!("恢复 {name} 失败：{e}")),
+            }
+        }
+        if !info.added_dependencies.is_empty() {
+            warnings.push(format!(
+                "备份 {id} 升级时自动补齐的前置 {} 已保留，如不需要可手动删除",
+                info.added_dependencies.join("、")
+            ));
+        }
+        // 标记为已回退；旧格式备份顺便补写清单，后续仍可识别。
+        let mut manifest = read_upgrade_manifest(&dir).unwrap_or_else(|| ModUpgradeManifest {
+            version: 1,
+            created_at: info.created_at,
+            source: "legacy".into(),
+            project_id: String::new(),
+            old_files: old_files.clone(),
+            new_files: info.new_files.clone(),
+            added_dependencies: info.added_dependencies.clone(),
+            rolled_back: false,
+        });
+        manifest.old_files = old_files.clone();
+        manifest.new_files = info.new_files.clone();
+        manifest.added_dependencies = info.added_dependencies.clone();
+        manifest.rolled_back = restored_here > 0;
+        if let Err(e) = write_upgrade_manifest(&dir, &manifest) {
+            warnings.push(format!("更新备份清单 {id} 失败：{e}"));
+        }
+    }
+    Ok(ModRollbackResult {
+        restored,
+        removed,
+        warnings,
+    })
+}
+
 /// 网络抖动时重试一次（间隔 700ms）：避免单次瞬时失败漏掉某个模组的更新。
 async fn retry_once<T, F, Fut>(mut call: F) -> Result<T, String>
 where
@@ -3757,12 +4183,26 @@ where
                 filename.clone()
             };
             backup_dir = backup_upgrade_files(mods_dir, &old_names, &new_name)?;
+            let mut manifest = ModUpgradeManifest {
+                version: 1,
+                created_at: now_unix_seconds(),
+                source: source.clone(),
+                project_id: project_id.clone(),
+                old_files: old_names.clone(),
+                new_files: vec![new_name.clone()],
+                added_dependencies: Vec::new(),
+                rolled_back: false,
+            };
+            if let Err(e) = write_upgrade_manifest(&backup_dir, &manifest) {
+                warnings.push(format!("升级清单写入失败：{e}"));
+            }
             let target = mods_dir.join(&new_name);
             download_modrinth_with_emit(client, &file, &target, emit).await?;
             warnings.extend(remove_old_mod_files(mods_dir, &old_names, &new_name));
             installed.push(new_name);
 
             // 自动补齐缺失的必需前置（仅 Modrinth 来源）。
+            let mut added_dependencies: Vec<String> = Vec::new();
             let loader = modrinth_loader_name(loader_id).map(str::to_string);
             for dep_id in &dependency_ids {
                 let fetched = match fetch_modrinth_versions(
@@ -3806,8 +4246,17 @@ where
                 }
                 let dep_target = mods_dir.join(&dep_filename);
                 match download_modrinth_with_emit(client, dep_file, &dep_target, emit).await {
-                    Ok(()) => installed.push(dep_filename),
+                    Ok(()) => {
+                        added_dependencies.push(dep_filename.clone());
+                        installed.push(dep_filename);
+                    }
                     Err(e) => warnings.push(format!("前置 {} 安装失败：{e}", dep_file.filename)),
+                }
+            }
+            if !added_dependencies.is_empty() {
+                manifest.added_dependencies = added_dependencies;
+                if let Err(e) = write_upgrade_manifest(&backup_dir, &manifest) {
+                    warnings.push(format!("升级清单更新失败：{e}"));
                 }
             }
         }
@@ -3837,6 +4286,19 @@ where
                 filename.clone()
             };
             backup_dir = backup_upgrade_files(mods_dir, &old_names, &new_name)?;
+            let manifest = ModUpgradeManifest {
+                version: 1,
+                created_at: now_unix_seconds(),
+                source: source.clone(),
+                project_id: project_id.clone(),
+                old_files: old_names.clone(),
+                new_files: vec![new_name.clone()],
+                added_dependencies: Vec::new(),
+                rolled_back: false,
+            };
+            if let Err(e) = write_upgrade_manifest(&backup_dir, &manifest) {
+                warnings.push(format!("升级清单写入失败：{e}"));
+            }
             let target = mods_dir.join(&new_name);
             download_curseforge_with_emit(client, &file, &target, emit).await?;
             warnings.extend(remove_old_mod_files(mods_dir, &old_names, &new_name));
@@ -3892,6 +4354,39 @@ async fn instance_mod_upgrade(
         &mut emit,
     )
     .await
+}
+
+/// 列出实例 mods/backup/mod-upgrade-* 升级备份（只读，运行中也可查看）。
+#[tauri::command]
+fn instance_mod_backups(
+    app: tauri::AppHandle,
+    instance_id: String,
+) -> Result<Vec<ModBackupInfo>, String> {
+    let instance = read_instances(&app)?
+        .into_iter()
+        .find(|item| item.id == instance_id)
+        .ok_or_else(|| "实例不存在".to_string())?;
+    let mods_dir = PathBuf::from(&instance.directory).join("mods");
+    Ok(list_mod_backups(&mods_dir))
+}
+
+/// 回退到选中的升级备份：恢复旧版本文件并移除对应的新版本文件。
+#[tauri::command]
+fn instance_mod_rollback(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, LaunchState>,
+    instance_id: String,
+    backup_ids: Vec<String>,
+) -> Result<ModRollbackResult, String> {
+    if launch_status_is_running(&state, &instance_id) {
+        return Err("实例正在运行，请先关闭游戏再回退模组".into());
+    }
+    let instance = read_instances(&app)?
+        .into_iter()
+        .find(|item| item.id == instance_id)
+        .ok_or_else(|| "实例不存在".to_string())?;
+    let mods_dir = PathBuf::from(&instance.directory).join("mods");
+    mod_rollback_core(&mods_dir, &backup_ids)
 }
 
 struct ModrinthMatch {
@@ -5370,11 +5865,24 @@ async fn download_loader_installer(
     Ok(target.display().to_string())
 }
 
+#[derive(Clone, Debug)]
+struct LaunchRun {
+    token: u64,
+    started_at: i64,
+    healthy: bool,
+    stop_requested: bool,
+    allow_auto_recover: bool,
+    recovery_triggered: bool,
+}
+
 #[derive(Clone, Default)]
 struct LaunchState {
     logs: Arc<Mutex<HashMap<String, Vec<String>>>>,
     status: Arc<Mutex<HashMap<String, String>>>,
-    pids: Arc<Mutex<HashMap<String, u32>>>,
+    /// instance_id -> (pid, launch token)
+    pids: Arc<Mutex<HashMap<String, (u32, u64)>>>,
+    runs: Arc<Mutex<HashMap<String, LaunchRun>>>,
+    next_token: Arc<AtomicU64>,
 }
 
 impl LaunchState {
@@ -5387,10 +5895,16 @@ impl LaunchState {
     fn push_log(&self, instance_id: &str, line: &str) {
         if let Ok(mut logs) = self.logs.lock() {
             let entry = logs.entry(instance_id.to_string()).or_default();
-            if entry.len() < 2000 {
-                entry.push(line.to_string());
+            entry.push(line.to_string());
+            if entry.len() > 2000 {
+                let overflow = entry.len() - 2000;
+                entry.drain(0..overflow);
             }
         }
+    }
+
+    fn next_run_token(&self) -> u64 {
+        self.next_token.fetch_add(1, Ordering::Relaxed) + 1
     }
 }
 
@@ -5404,6 +5918,17 @@ struct GameLogPayload {
 struct GameExitPayload {
     instance_id: String,
     code: Option<i32>,
+    startup_crash: bool,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct AutoRollbackPayload {
+    instance_id: String,
+    backups: Vec<String>,
+    restored: Vec<String>,
+    removed: Vec<String>,
+    warnings: Vec<String>,
+    message: String,
 }
 
 #[tauri::command]
@@ -5459,11 +5984,464 @@ fn ensure_forge_install_files(instance: &Instance, libraries_root: &Path) -> Res
     ))
 }
 
+/// 日志中出现这些标记说明游戏已经完成启动（进入主菜单或已进入世界），
+/// 之后再崩溃不属于“启动崩溃”，不触发自动回退。
+fn line_marks_game_started(line: &str) -> bool {
+    [
+        "Sound engine started",
+        "OpenAL initialized",
+        "Started server thread",
+        "Saving and pausing game",
+    ]
+    .iter()
+    .any(|marker| line.contains(marker))
+}
+
+/// 启动阶段日志中出现这些行，说明游戏已进入 Forge 错误界面或正在发生致命崩溃；
+/// 即使进程仍然存活（例如停在错误界面），也应终止并触发自动回退。
+fn line_indicates_fatal_startup(line: &str) -> bool {
+    [
+        "Error during pre-loading phase",
+        "Error during loading phase",
+        "Crash report saved to",
+        "Cowardly refusing to send event",
+        "Mixin apply failed",
+    ]
+    .iter()
+    .any(|marker| line.contains(marker))
+}
+
+/// 退出码为 0 或日志缺失时的兜底：最近日志里出现明确的模组加载/注册/Mixin 崩溃特征。
+fn logs_indicate_startup_crash(lines: &[String]) -> bool {
+    lines.iter().rev().take(400).any(|line| {
+        [
+            "Mixin apply failed",
+            "MixinApplyError",
+            "ModLoadingException",
+            "Detected errors during registry event dispatch",
+            "Registry Object not present",
+            "Preparing crash report",
+            "A fatal error has been detected by the Java Runtime Environment",
+            "Exception in thread \"main\"",
+        ]
+        .iter()
+        .any(|marker| line.contains(marker))
+    })
+}
+
+/// 启动后持续存活达到该时长也视为启动成功（日志事件缺失时的兜底）。
+const STARTUP_HEALTHY_GRACE: Duration = Duration::from_secs(240);
+
+#[derive(Debug, Serialize, Deserialize, Default)]
+struct LaunchHealth {
+    #[serde(default)]
+    last_good: HashMap<String, i64>,
+}
+
+fn launch_health_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn launch_health_file(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    Ok(data_dir(app)?.join("launch_health.json"))
+}
+
+fn read_launch_health(app: &tauri::AppHandle) -> LaunchHealth {
+    launch_health_file(app)
+        .ok()
+        .and_then(|path| fs::read_to_string(path).ok())
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn last_good_launch_time(app: &tauri::AppHandle, instance_id: &str) -> i64 {
+    read_launch_health(app)
+        .last_good
+        .get(instance_id)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// 记录该实例最近一次成功启动的时间（unix 秒）。升级备份时间晚于该时间才视为“未验证升级”。
+fn mark_launch_healthy(app: &tauri::AppHandle, instance_id: &str, started_at: i64) {
+    let Ok(path) = launch_health_file(app) else {
+        return;
+    };
+    let _guard = launch_health_lock().lock();
+    let mut health = read_launch_health(app);
+    let entry = health.last_good.entry(instance_id.to_string()).or_insert(0);
+    if started_at > *entry {
+        *entry = started_at;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(bytes) = serde_json::to_vec_pretty(&health) {
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, bytes).is_ok() {
+            let _ = fs::rename(tmp, path);
+        }
+    }
+}
+
+/// 自动回退候选：尚未回退、且创建时间晚于最近一次成功启动的升级备份。
+fn select_auto_rollback_backups(backups: &[ModBackupInfo], last_good: i64) -> Vec<String> {
+    backups
+        .iter()
+        .filter(|backup| !backup.rolled_back && backup.created_at > last_good)
+        .map(|backup| backup.id.clone())
+        .collect()
+}
+
+fn auto_rollback_backup_ids(
+    app: &tauri::AppHandle,
+    instance_id: &str,
+    mods_dir: &Path,
+) -> Vec<String> {
+    let last_good = last_good_launch_time(app, instance_id);
+    let backups = list_mod_backups(mods_dir);
+    select_auto_rollback_backups(&backups, last_good)
+}
+
+fn emit_game_exit(
+    app: &tauri::AppHandle,
+    state: &LaunchState,
+    instance_id: &str,
+    code: Option<i32>,
+    startup_crash: bool,
+) {
+    state.set_status(instance_id, "exited");
+    let _ = app.emit(
+        "game-exit",
+        GameExitPayload {
+            instance_id: instance_id.to_string(),
+            code,
+            startup_crash,
+        },
+    );
+}
+
+/// 日志里出现致命启动错误时（包括进程停在 Forge “Error loading mods” 错误界面的情况），
+/// 结束仍在运行的游戏进程并交给恢复流程处理；每次启动只触发一次。
+fn handle_fatal_startup_line(
+    app: &tauri::AppHandle,
+    state: &LaunchState,
+    instance_id: &str,
+    token: u64,
+) {
+    let (pid, stop_retry) = {
+        let Ok(mut runs) = state.runs.lock() else {
+            return;
+        };
+        let Some(run) = runs.get_mut(instance_id) else {
+            return;
+        };
+        if run.token != token
+            || run.healthy
+            || run.stop_requested
+            || run.recovery_triggered
+        {
+            return;
+        }
+        run.recovery_triggered = true;
+        if !run.allow_auto_recover {
+            (None, true)
+        } else {
+            // 标记为无需由退出回调再次触发恢复；真正结束进程由恢复线程负责。
+            run.stop_requested = true;
+            let pid = state
+                .pids
+                .lock()
+                .ok()
+                .and_then(|pids| pids.get(instance_id).copied())
+                .filter(|(_, pid_token)| *pid_token == token)
+                .map(|(pid, _)| pid);
+            (pid, false)
+        }
+    };
+    if stop_retry {
+        let line = "[Aurora] 自动回退后游戏再次启动失败，已停止自动重试；请查看日志或崩溃报告。";
+        state.push_log(instance_id, line);
+        let _ = app.emit(
+            "game-log",
+            GameLogPayload {
+                instance_id: instance_id.to_string(),
+                line: line.to_string(),
+            },
+        );
+        return;
+    }
+    state.set_status(instance_id, "preparing");
+    let recover_app = app.clone();
+    let recover_state = state.clone();
+    let recover_id = instance_id.to_string();
+    std::thread::spawn(move || {
+        let mut pid_to_kill = pid;
+        if pid_to_kill.is_none() {
+            for _ in 0..10 {
+                std::thread::sleep(Duration::from_millis(100));
+                pid_to_kill = recover_state
+                    .pids
+                    .lock()
+                    .ok()
+                    .and_then(|pids| pids.get(&recover_id).copied())
+                    .filter(|(_, pid_token)| *pid_token == token)
+                    .map(|(pid, _)| pid);
+                if pid_to_kill.is_some() {
+                    break;
+                }
+            }
+        }
+        // 给日志一点时间把完整的崩溃栈写完，再结束停在错误界面的进程。
+        std::thread::sleep(Duration::from_millis(1200));
+        if let Some(pid) = pid_to_kill {
+            let mut command = Command::new("taskkill");
+            command.args(["/PID", &pid.to_string(), "/T", "/F"]);
+            hide_console(&mut command);
+            let _ = command.output();
+            std::thread::sleep(Duration::from_millis(400));
+        }
+        tauri::async_runtime::block_on(recover_from_startup_crash(
+            recover_app,
+            recover_state,
+            recover_id,
+            None,
+        ));
+    });
+}
+
+/// 监视实例的 `logs/latest.log`：标准输出可能因缓冲滞后，直接看日志文件更可靠地
+/// 判断启动成功（进入主菜单/世界）或停在错误界面/启动崩溃。
+fn spawn_game_log_watcher(
+    app: tauri::AppHandle,
+    state: LaunchState,
+    instance_id: String,
+    token: u64,
+    log_path: PathBuf,
+    launch_time: SystemTime,
+) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(400));
+        let (alive, healthy, stopped, recovered) = {
+            let Ok(runs) = state.runs.lock() else {
+                break;
+            };
+            match runs.get(&instance_id) {
+                Some(run) if run.token == token => (
+                    true,
+                    run.healthy,
+                    run.stop_requested,
+                    run.recovery_triggered,
+                ),
+                _ => (false, false, false, false),
+            }
+        };
+        if !alive || healthy || stopped || recovered {
+            break;
+        }
+        let recent = fs::metadata(&log_path)
+            .and_then(|meta| meta.modified())
+            .map(|modified| match modified.duration_since(launch_time) {
+                Ok(_) => true,
+                Err(error) => error.duration() < Duration::from_millis(500),
+            })
+            .unwrap_or(false);
+        if !recent {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&log_path) else {
+            continue;
+        };
+        let content = String::from_utf8_lossy(&bytes);
+        let lines: Vec<&str> = content.lines().collect();
+        // 新一次启动会覆盖 latest.log；行数变少说明文件被重写，从头再看。
+        if lines.len() < 2 {
+            continue;
+        }
+        let mut stop = false;
+        for line in lines {
+            if line_marks_game_started(line) {
+                let mut started = None;
+                if let Ok(mut runs) = state.runs.lock() {
+                    if let Some(run) = runs.get_mut(&instance_id) {
+                        if run.token == token && !run.healthy && !run.stop_requested {
+                            run.healthy = true;
+                            started = Some(run.started_at);
+                        }
+                    }
+                }
+                if let Some(started_at) = started {
+                    mark_launch_healthy(&app, &instance_id, started_at);
+                }
+                stop = true;
+                break;
+            }
+            if line_indicates_fatal_startup(line) {
+                handle_fatal_startup_line(&app, &state, &instance_id, token);
+                stop = true;
+                break;
+            }
+        }
+        if stop {
+            break;
+        }
+    });
+}
+
+/// 游戏进程在启动阶段崩溃时的恢复流程：回退未验证的模组升级备份，然后自动重新启动一次。
+async fn recover_from_startup_crash(
+    app: tauri::AppHandle,
+    state: LaunchState,
+    instance_id: String,
+    code: Option<i32>,
+) {
+    let code_text = code
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "错误界面/无退出码".into());
+    state.push_log(
+        &instance_id,
+        &format!("[Aurora] 检测到游戏启动崩溃（退出码 {code_text}），尝试自动回退最近升级的模组…"),
+    );
+    let _ = app.emit(
+        "game-log",
+        GameLogPayload {
+            instance_id: instance_id.clone(),
+            line: format!(
+                "[Aurora] 检测到游戏启动崩溃（退出码 {code_text}），尝试自动回退最近升级的模组…"
+            ),
+        },
+    );
+    let instance = read_instances(&app)
+        .ok()
+        .and_then(|list| list.into_iter().find(|item| item.id == instance_id));
+    let Some(instance) = instance else {
+        state.push_log(&instance_id, "[Aurora] 自动回退失败：实例不存在");
+        let _ = app.emit(
+            "game-log",
+            GameLogPayload {
+                instance_id: instance_id.clone(),
+                line: "[Aurora] 自动回退失败：实例不存在".into(),
+            },
+        );
+        emit_game_exit(&app, &state, &instance_id, code, true);
+        return;
+    };
+    let mods_dir = PathBuf::from(&instance.directory).join("mods");
+    let backup_ids = auto_rollback_backup_ids(&app, &instance_id, &mods_dir);
+    if backup_ids.is_empty() {
+        let line = "[Aurora] 没有找到可自动回退的模组升级备份；请查看日志或崩溃报告。";
+        state.push_log(&instance_id, line);
+        let _ = app.emit(
+            "game-log",
+            GameLogPayload {
+                instance_id: instance_id.clone(),
+                line: line.into(),
+            },
+        );
+        emit_game_exit(&app, &state, &instance_id, code, true);
+        return;
+    }
+    let start_line = format!(
+        "[Aurora] 找到 {} 个未验证的模组升级备份：{}，正在回退…",
+        backup_ids.len(),
+        backup_ids.join("、")
+    );
+    state.push_log(&instance_id, &start_line);
+    let _ = app.emit(
+        "game-log",
+        GameLogPayload {
+            instance_id: instance_id.clone(),
+            line: start_line,
+        },
+    );
+    match mod_rollback_core(&mods_dir, &backup_ids) {
+        Ok(result) => {
+            let mut parts = vec![format!(
+                "已自动回退 {} 个升级备份：恢复 {} 个旧文件，移除 {} 个新文件",
+                backup_ids.len(),
+                result.restored.len(),
+                result.removed.len()
+            )];
+            if !result.warnings.is_empty() {
+                parts.push(result.warnings.join("；"));
+            }
+            let message = parts.join("；");
+            let done_line = format!("[Aurora] {message}");
+            state.push_log(&instance_id, &done_line);
+            let _ = app.emit(
+                "game-log",
+                GameLogPayload {
+                    instance_id: instance_id.clone(),
+                    line: done_line,
+                },
+            );
+            let _ = app.emit(
+                "mod-auto-rollback",
+                AutoRollbackPayload {
+                    instance_id: instance_id.clone(),
+                    backups: backup_ids,
+                    restored: result.restored,
+                    removed: result.removed,
+                    warnings: result.warnings,
+                    message,
+                },
+            );
+            let relaunch_line = "[Aurora] 自动回退完成，正在重新启动游戏…";
+            state.push_log(&instance_id, relaunch_line);
+            let _ = app.emit(
+                "game-log",
+                GameLogPayload {
+                    instance_id: instance_id.clone(),
+                    line: relaunch_line.into(),
+                },
+            );
+            match launch_instance_inner(app.clone(), state.clone(), instance_id.clone(), false).await
+            {
+                Ok(_) => {}
+                Err(error) => {
+                    let fail_line = format!("[Aurora] 自动回退后重新启动失败：{error}");
+                    state.push_log(&instance_id, &fail_line);
+                    let _ = app.emit(
+                        "game-log",
+                        GameLogPayload {
+                            instance_id: instance_id.clone(),
+                            line: fail_line,
+                        },
+                    );
+                    emit_game_exit(&app, &state, &instance_id, code, true);
+                }
+            }
+        }
+        Err(error) => {
+            let fail_line = format!("[Aurora] 自动回退失败：{error}");
+            state.push_log(&instance_id, &fail_line);
+            let _ = app.emit(
+                "game-log",
+                GameLogPayload {
+                    instance_id: instance_id.clone(),
+                    line: fail_line,
+                },
+            );
+            emit_game_exit(&app, &state, &instance_id, code, true);
+        }
+    }
+}
+
 #[tauri::command]
 async fn launch_instance(
     app: tauri::AppHandle,
     state: tauri::State<'_, LaunchState>,
     instance_id: String,
+) -> Result<String, String> {
+    launch_instance_inner(app, state.inner().clone(), instance_id, true).await
+}
+
+async fn launch_instance_inner(
+    app: tauri::AppHandle,
+    state: LaunchState,
+    instance_id: String,
+    allow_auto_recover: bool,
 ) -> Result<String, String> {
     ensure_download_allowed()?;
     let instance = read_instances(&app)?
@@ -5538,7 +6516,7 @@ async fn launch_instance(
     };
     state.set_status(&instance_id, "preparing");
     state.push_log(&instance_id, "[Aurora] 开始准备启动文件");
-    let report_state = state.inner().clone();
+    let report_state = state.clone();
     let report_app = app.clone();
     let report_id = instance_id.clone();
     let report = move |message: &str| {
@@ -5551,12 +6529,48 @@ async fn launch_instance(
             },
         );
     };
-    let prepared = launch::prepare(&context, &report).await?;
+    let prepared = match launch::prepare(&context, &report).await {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            state.set_status(&instance_id, "exited");
+            return Err(error);
+        }
+    };
     state.push_log(&instance_id, "[Aurora] 启动 Java 进程");
-    let line_state = state.inner().clone();
+    let token = state.next_run_token();
+    let started_at = now_unix_seconds();
+    if let Ok(mut runs) = state.runs.lock() {
+        runs.insert(
+            instance_id.clone(),
+            LaunchRun {
+                token,
+                started_at,
+                healthy: false,
+                stop_requested: false,
+                allow_auto_recover,
+                recovery_triggered: false,
+            },
+        );
+    }
+    let line_state = state.clone();
     let line_app = app.clone();
     let line_id = instance_id.clone();
     let on_line = Arc::new(move |line: String| {
+        if line_marks_game_started(&line) {
+            let mut started = None;
+            if let Ok(mut runs) = line_state.runs.lock() {
+                if let Some(run) = runs.get_mut(&line_id) {
+                    if run.token == token && !run.healthy && !run.stop_requested {
+                        run.healthy = true;
+                        started = Some(run.started_at);
+                    }
+                }
+            }
+            if let Some(started_at) = started {
+                mark_launch_healthy(&line_app, &line_id, started_at);
+            }
+        }
+        let fatal = line_indicates_fatal_startup(&line);
         line_state.push_log(&line_id, &line);
         let _ = line_app.emit(
             "game-log",
@@ -5565,45 +6579,173 @@ async fn launch_instance(
                 line,
             },
         );
+        if fatal {
+            handle_fatal_startup_line(&line_app, &line_state, &line_id, token);
+        }
     });
-    let exit_state = state.inner().clone();
+    let exit_state = state.clone();
     let exit_app = app.clone();
     let exit_id = instance_id.clone();
     let on_exit = Arc::new(move |code: Option<i32>| {
-        exit_state.set_status(&exit_id, "exited");
+        let run = {
+            match exit_state.runs.lock() {
+                Ok(mut runs) => {
+                    if runs.get(&exit_id).map(|run| run.token == token).unwrap_or(false) {
+                        runs.remove(&exit_id)
+                    } else {
+                        None
+                    }
+                }
+                Err(_) => None,
+            }
+        };
         if let Ok(mut pids) = exit_state.pids.lock() {
-            pids.remove(&exit_id);
+            if pids
+                .get(&exit_id)
+                .map(|(_, pid_token)| *pid_token == token)
+                .unwrap_or(false)
+            {
+                pids.remove(&exit_id);
+            }
         }
-        let _ = exit_app.emit(
-            "game-exit",
-            GameExitPayload {
-                instance_id: exit_id.clone(),
-                code,
-            },
-        );
+        // 本次运行的记录已被恢复流程接管（或已被新启动替换）时不再重复发退出事件。
+        let Some(run) = run else {
+            return;
+        };
+        if run.recovery_triggered {
+            return;
+        }
+        let logs = exit_state
+            .logs
+            .lock()
+            .ok()
+            .and_then(|logs| logs.get(&exit_id).cloned())
+            .unwrap_or_default();
+        let failed = code.map(|value| value != 0).unwrap_or(true);
+        let startup_crash = !run.healthy
+            && !run.stop_requested
+            && (failed || logs_indicate_startup_crash(&logs));
+        if startup_crash && run.allow_auto_recover {
+            // 保持“准备中”状态，恢复流程回退完成后会直接重新启动游戏。
+            exit_state.set_status(&exit_id, "preparing");
+            let recover_app = exit_app.clone();
+            let recover_state = exit_state.clone();
+            let recover_id = exit_id.clone();
+            std::thread::spawn(move || {
+                tauri::async_runtime::block_on(recover_from_startup_crash(
+                    recover_app,
+                    recover_state,
+                    recover_id,
+                    code,
+                ));
+            });
+            return;
+        }
+        if startup_crash && !run.allow_auto_recover {
+            let line =
+                "[Aurora] 自动回退后游戏再次启动失败，已停止自动重试；请查看日志或崩溃报告。";
+            exit_state.push_log(&exit_id, line);
+            let _ = exit_app.emit(
+                "game-log",
+                GameLogPayload {
+                    instance_id: exit_id.clone(),
+                    line: line.into(),
+                },
+            );
+        }
+        emit_game_exit(&exit_app, &exit_state, &exit_id, code, startup_crash);
     });
-    let pid = launch::spawn(&prepared, on_line, on_exit)?;
-    if let Ok(mut pids) = state.pids.lock() {
-        pids.insert(instance_id.clone(), pid);
+    let launch_time = SystemTime::now();
+    let log_path = instance_dir.join("logs").join("latest.log");
+    let pid = match launch::spawn(&prepared, on_line, on_exit) {
+        Ok(pid) => pid,
+        Err(error) => {
+            if let Ok(mut runs) = state.runs.lock() {
+                runs.remove(&instance_id);
+            }
+            state.set_status(&instance_id, "exited");
+            return Err(error);
+        }
+    };
+    // 先检查本次运行是否仍在进行，避免进程秒退时把退出回调刚设置的“准备中/已退出”覆盖回“运行中”。
+    let still_active = if let Ok(runs) = state.runs.lock() {
+        if runs
+            .get(&instance_id)
+            .map(|run| run.token == token && !run.recovery_triggered && !run.stop_requested)
+            .unwrap_or(false)
+        {
+            if let Ok(mut pids) = state.pids.lock() {
+                pids.insert(instance_id.clone(), (pid, token));
+            }
+            state.set_status(&instance_id, "running");
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if still_active {
+        spawn_game_log_watcher(
+            app.clone(),
+            state.clone(),
+            instance_id.clone(),
+            token,
+            log_path,
+            launch_time,
+        );
+        // 日志标记缺失时的兜底：进程存活超过启动观察期即视为启动成功，避免后续误回退。
+        let timer_state = state.clone();
+        let timer_app = app.clone();
+        let timer_id = instance_id.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(STARTUP_HEALTHY_GRACE);
+            let mut started = None;
+            if let Ok(mut runs) = timer_state.runs.lock() {
+                if let Some(run) = runs.get_mut(&timer_id) {
+                    if run.token == token && !run.healthy && !run.stop_requested {
+                        run.healthy = true;
+                        started = Some(run.started_at);
+                    }
+                }
+            }
+            if let Some(started_at) = started {
+                mark_launch_healthy(&timer_app, &timer_id, started_at);
+            }
+        });
     }
-    state.set_status(&instance_id, "running");
     Ok(pid.to_string())
 }
 
 #[tauri::command]
-fn kill_instance(state: tauri::State<'_, LaunchState>, instance_id: String) -> Result<(), String> {
+fn kill_instance(
+    state: tauri::State<'_, LaunchState>,
+    instance_id: String,
+) -> Result<(), String> {
     let pid = state
         .pids
         .lock()
         .ok()
-        .and_then(|pids| pids.get(&instance_id).copied())
+        .and_then(|pids| pids.get(&instance_id).map(|(pid, _)| *pid))
         .ok_or_else(|| "没有正在运行的游戏进程".to_string())?;
+    // 标记为用户主动停止，退出回调不会把它当作启动崩溃去自动回退。
+    if let Ok(mut runs) = state.runs.lock() {
+        if let Some(run) = runs.get_mut(&instance_id) {
+            run.stop_requested = true;
+        }
+    }
     let mut command = Command::new("taskkill");
     command.args(["/PID", &pid.to_string(), "/T", "/F"]);
     hide_console(&mut command);
-    command
-        .output()
-        .map_err(|e| format!("结束进程失败：{e}"))?;
+    if let Err(error) = command.output() {
+        // taskkill 没能执行时撤销标记，后续真正的崩溃仍可自动回退。
+        if let Ok(mut runs) = state.runs.lock() {
+            if let Some(run) = runs.get_mut(&instance_id) {
+                run.stop_requested = false;
+            }
+        }
+        return Err(format!("结束进程失败：{error}"));
+    }
     state.set_status(&instance_id, "stopped");
     Ok(())
 }
@@ -6720,6 +7862,169 @@ mod mod_upgrade_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    fn make_test_jar(path: &Path, mod_id: &str, title: &str, version: &str) {
+        let file = fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file("META-INF/mods.toml", options).unwrap();
+        let toml = format!(
+            "modLoader=\"javafml\"\nloaderVersion=\"[47,)\"\n[[mods]]\nmodId=\"{mod_id}\"\nversion=\"{version}\"\ndisplayName=\"{title}\"\n"
+        );
+        zip.write_all(toml.as_bytes()).unwrap();
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn mod_rollback_uses_manifest_and_marks_rolled_back() {
+        let root = std::env::temp_dir().join(format!("aurora-rollback-manifest-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mods = root.join("mods");
+        let backup = mods.join("backup").join("mod-upgrade-1700000000");
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(backup.join("demo-1.0.jar"), b"old").unwrap();
+        write_upgrade_manifest(
+            &backup,
+            &ModUpgradeManifest {
+                version: 1,
+                created_at: 1700000000,
+                source: "modrinth".into(),
+                project_id: "p".into(),
+                old_files: vec!["demo-1.0.jar".into()],
+                new_files: vec!["demo-2.0.jar".into()],
+                added_dependencies: vec![],
+                rolled_back: false,
+            },
+        )
+        .unwrap();
+        fs::write(mods.join("demo-2.0.jar"), b"new").unwrap();
+        fs::write(mods.join("keep.jar"), b"keep").unwrap();
+
+        let list = list_mod_backups(&mods);
+        assert_eq!(list.len(), 1);
+        assert!(!list[0].legacy);
+        assert_eq!(list[0].old_files, vec!["demo-1.0.jar"]);
+        assert_eq!(list[0].new_files, vec!["demo-2.0.jar"]);
+
+        let result = mod_rollback_core(&mods, &["mod-upgrade-1700000000".into()]).unwrap();
+        assert!(result.warnings.is_empty(), "warnings: {:?}", result.warnings);
+        assert_eq!(fs::read(mods.join("demo-1.0.jar")).unwrap(), b"old");
+        assert!(!mods.join("demo-2.0.jar").exists());
+        assert!(mods.join("keep.jar").is_file());
+        let list = list_mod_backups(&mods);
+        assert!(list[0].rolled_back);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mod_rollback_legacy_backup_infers_by_mod_id_and_family() {
+        let root = std::env::temp_dir().join(format!("aurora-rollback-legacy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mods = root.join("mods");
+        let backup_id = mods.join("backup").join("mod-upgrade-1700000100");
+        fs::create_dir_all(&backup_id).unwrap();
+        // 改名后的新旧 jar 只能靠 modId 配对。
+        make_test_jar(&backup_id.join("renamed-old-1.0.jar"), "examplemod", "Example Mod", "1.0");
+        make_test_jar(&mods.join("renamed-new-2.0.jar"), "examplemod", "Example Mod", "2.0");
+        // 无元数据的 jar 退化为文件名家族前缀配对。
+        let backup_nometa = mods.join("backup").join("mod-upgrade-1700000200");
+        fs::create_dir_all(&backup_nometa).unwrap();
+        fs::write(backup_nometa.join("kotlinforforge-4.12.0-all.jar"), b"old").unwrap();
+        fs::write(mods.join("kotlinforforge-4.13.0-all.jar"), b"new").unwrap();
+        // 禁用状态在回退后保留。
+        let backup_disabled = mods.join("backup").join("mod-upgrade-1700000300");
+        fs::create_dir_all(&backup_disabled).unwrap();
+        fs::write(backup_disabled.join("off-1.0.jar.disabled"), b"old-off").unwrap();
+        fs::write(mods.join("off-2.0.jar.disabled"), b"new-off").unwrap();
+
+        let list = list_mod_backups(&mods);
+        assert_eq!(list.len(), 3);
+        let example = list.iter().find(|b| b.id == "mod-upgrade-1700000100").unwrap();
+        assert!(example.legacy);
+        assert_eq!(example.new_files, vec!["renamed-new-2.0.jar"]);
+        let kff = list.iter().find(|b| b.id == "mod-upgrade-1700000200").unwrap();
+        assert_eq!(kff.new_files, vec!["kotlinforforge-4.13.0-all.jar"]);
+        let off = list.iter().find(|b| b.id == "mod-upgrade-1700000300").unwrap();
+        assert_eq!(off.new_files, vec!["off-2.0.jar.disabled"]);
+
+        let result = mod_rollback_core(
+            &mods,
+            &[
+                "mod-upgrade-1700000100".into(),
+                "mod-upgrade-1700000200".into(),
+                "mod-upgrade-1700000300".into(),
+            ],
+        )
+        .unwrap();
+        assert!(result.warnings.is_empty(), "warnings: {:?}", result.warnings);
+        assert!(mods.join("renamed-old-1.0.jar").is_file());
+        assert!(!mods.join("renamed-new-2.0.jar").exists());
+        assert!(mods.join("kotlinforforge-4.12.0-all.jar").is_file());
+        assert!(!mods.join("kotlinforforge-4.13.0-all.jar").exists());
+        assert!(mods.join("off-1.0.jar.disabled").is_file());
+        assert!(!mods.join("off-2.0.jar.disabled").exists());
+
+        assert!(mod_rollback_core(&mods, &["../evil".into()]).is_err());
+        assert!(mod_rollback_core(&mods, &["mod-upgrade-missing".into()]).is_err());
+        assert!(mod_rollback_core(&mods, &[]).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn startup_crash_helpers_detect_markers_and_select_unproven_backups() {
+        assert!(line_marks_game_started(
+            "[10:00] [Render thread/INFO] [net.minecraft.client.sounds.SoundEngine/SOUNDS]: Sound engine started"
+        ));
+        assert!(line_marks_game_started(
+            "[10:00] [Render thread/INFO] [com.mojang.blaze3d.audio.Library/]: OpenAL initialized on device OpenAL Soft"
+        ));
+        assert!(!line_marks_game_started(
+            "[10:00] [main/ERROR] [mixin/]: Mixin apply failed mixins.superbwarfare.json:GeoModelAccessor"
+        ));
+        assert!(logs_indicate_startup_crash(&[
+            "[main/INFO] loading".into(),
+            "[Render thread/FATAL] [mixin/]: Mixin apply failed".into(),
+        ]));
+        assert!(logs_indicate_startup_crash(&[
+            "java.lang.NullPointerException: Registry Object not present: x:y".into(),
+        ]));
+        assert!(!logs_indicate_startup_crash(&["[main/INFO] loading".into()]));
+        assert!(line_indicates_fatal_startup(
+            "[Render thread/FATAL] [net.minecraftforge.fml.ModLoader/CORE]: Error during pre-loading phase"
+        ));
+        assert!(line_indicates_fatal_startup(
+            "[Render thread/ERROR] [net.minecraftforge.fml.ModLoader/]: Cowardly refusing to send event to a broken mod state"
+        ));
+        assert!(!line_indicates_fatal_startup("[main/INFO] loading"));
+        let mk = |id: &str, created_at: i64, rolled_back: bool| ModBackupInfo {
+            id: id.into(),
+            created_at,
+            legacy: false,
+            rolled_back,
+            old_files: vec![],
+            new_files: vec![],
+            added_dependencies: vec![],
+            total_bytes: 0,
+        };
+        let backups = vec![
+            mk("mod-upgrade-old", 100, false),
+            mk("mod-upgrade-new", 200, false),
+            mk("mod-upgrade-rolled", 300, true),
+            mk("mod-upgrade-same", 150, false),
+        ];
+        assert_eq!(
+            select_auto_rollback_backups(&backups, 150),
+            vec!["mod-upgrade-new".to_string()]
+        );
+        assert_eq!(
+            select_auto_rollback_backups(&backups, 0),
+            vec![
+                "mod-upgrade-old".to_string(),
+                "mod-upgrade-new".to_string(),
+                "mod-upgrade-same".to_string(),
+            ]
+        );
+    }
+
     #[test]
     fn dependency_pick_prefers_release() {
         let versions = vec![
@@ -7001,6 +8306,8 @@ pub fn run() {
             modrinth_versions,
             instance_mod_update_check,
             instance_mod_upgrade,
+            instance_mod_backups,
+            instance_mod_rollback,
             get_launch_status,
             get_instance_log,
             launch_instance,

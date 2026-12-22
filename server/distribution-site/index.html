@@ -25,8 +25,8 @@
   "applicationCategory": "GameApplication",
   "description": "Rust + Tauri 打造的 Minecraft Java 版启动器：微软正版 / LittleSkin / 离线登录，Forge / NeoForge / Fabric 一键安装，实例与模组管理，EasyTier 联机，镜像加速下载，AI 伙伴「小七」。",
   "url": "https://aurora.qlm.org.cn/",
-  "downloadUrl": "https://aurora.qlm.org.cn/download/Aurora-Launcher-0.7.4.7-standard-x64-setup.exe",
-  "softwareVersion": "0.7.4.7",
+  "downloadUrl": "https://aurora.qlm.org.cn/download/Aurora-Launcher-0.7.4.8-standard-x64-setup.exe",
+  "softwareVersion": "0.7.4.8",
   "offers": { "@type": "Offer", "price": "0", "priceCurrency": "CNY" },
   "author": { "@type": "Organization", "name": "Aurora Launcher" }
 }
@@ -357,7 +357,7 @@ nav a.link.cur::after{width:100%}
       <span class="ring r1"></span><span class="ring r2"></span>
       <span class="sat-wrap"><span class="sat"></span></span>
     </div>
-    <span class="pill"><span class="dot"></span> v0.7.4.7 · 2026-12-21</span>
+    <span class="pill"><span class="dot"></span> v0.7.4.8 · 2026-12-22</span>
     <h1 class="split" aria-label="Aurora Launcher">
       <span class="word" aria-hidden="true"><span class="ch" style="--i:0">A</span><span class="ch" style="--i:1">u</span><span class="ch" style="--i:2">r</span><span class="ch" style="--i:3">o</span><span class="ch" style="--i:4">r</span><span class="ch" style="--i:5">a</span></span>
       <span class="word" aria-hidden="true"><span class="ch g" style="--i:6">L</span><span class="ch g" style="--i:7">a</span><span class="ch g" style="--i:8">u</span><span class="ch g" style="--i:9">n</span><span class="ch g" style="--i:10">c</span><span class="ch g" style="--i:11">h</span><span class="ch g" style="--i:12">e</span><span class="ch g" style="--i:13">r</span></span>
@@ -372,7 +372,7 @@ nav a.link.cur::after{width:100%}
       <a class="btn btn-ghost" href="music.html" style="border-color:rgba(95,232,255,.5);color:var(--cyan)">♪ 进入音乐舱</a>
     </div>
     <div class="stats">
-      <div class="stat"><div class="k">当前版本</div><div class="v" data-count="0.7.4.7" data-text="v0.7.4.7">v0.7.4.7</div></div>
+      <div class="stat"><div class="k">当前版本</div><div class="v" data-count="0.7.4.8" data-text="v0.7.4.8">v0.7.4.8</div></div>
       <div class="stat"><div class="k">安装包体积</div><div class="v"><span data-count="2.89" data-dec="2">2.89</span><em>MiB</em></div></div>
       <div class="stat"><div class="k">单元测试</div><div class="v"><span data-count="127">127</span><em>项通过</em></div></div>
       <div class="stat"><div class="k">许可与签名</div><div class="v" data-text="MIT">MIT<em>已签名</em></div></div>
@@ -492,7 +492,7 @@ nav a.link.cur::after{width:100%}
           <li>樱花二次元背景：内置三源随机轮换，顶栏一键换图</li>
           <li>启动器内置「更新内容」页，随版本附带更新日志，无需联网</li>
           <li>日志面板实时推送，进程异常退出时给出排查方向</li>
-          <li>实例「模组升级」按钮：按 Modrinth 与 CurseForge 检查已装模组更新，一键升级并自动备份旧文件（<code>mods/backup/</code>）</li>
+          <li>模组更新自动检查与选择性更新：打开实例管理 / 模组页即向 Modrinth 与 CurseForge 自动检查已装模组更新（页签显示可更新数量），更新列表可逐项勾选、全选 / 全不选 / 更新所选，只升级所选条目并自动备份旧文件（<code>mods/backup/</code>）</li>
           <li>AI 伙伴「小七」（实验）：银铃 · GLM 狐娘 3D 模型（GeckoLib 已内置），支持智谱 GLM / DeepSeek，<code>#ai</code> 对话；小七是服务端独立实体，会自行跟随、探索、收集材料、拾取掉落物交给玩家、打怪、合成与传送到身边，不接管玩家操作（Fabric 1.21.1 / 1.21.4、Forge 1.20.1）</li>
         </ul>
       </div>
@@ -607,7 +607,7 @@ nav a.link.cur::after{width:100%}
   <section id="download">
     <div class="reveal">
       <span class="eyebrow">DOWNLOAD</span>
-      <h2 class="sec">下载 v0.7.4.7</h2>
+      <h2 class="sec">下载 v0.7.4.8</h2>
       <p class="sec-sub">Windows 10 / 11 x64。安装版适合长期使用，便携版解压即用；Linux x64 为早期预览版。</p>
     </div>
     <div class="dl-grid reveal d1">
@@ -615,29 +615,29 @@ nav a.link.cur::after{width:100%}
         <span class="tag">推荐 · 标准版</span>
         <h4>安装版（NSIS Setup）</h4>
         <small>2.9 MiB · 安装向导 · 含全部功能 · 自动创建快捷方式</small>
-        <a class="btn btn-primary" href="download/Aurora-Launcher-0.7.4.7-standard-x64-setup.exe">下载安装版</a>
-        <a class="btn btn-ghost" href="download/Aurora-Launcher-0.7.4.7-standard-portable.exe">便携版（7.49 MiB，免安装）</a>
+        <a class="btn btn-primary" href="download/Aurora-Launcher-0.7.4.8-standard-x64-setup.exe">下载安装版</a>
+        <a class="btn btn-ghost" href="download/Aurora-Launcher-0.7.4.8-standard-portable.exe">便携版（7.49 MiB，免安装）</a>
       </div>
       <div class="dl">
         <span class="tag">地区限制版</span>
         <h4>cn-restricted（锁区构建）</h4>
         <small>功能与标准版一致，构建时启用地区检查提示</small>
-        <a class="btn btn-primary" href="download/Aurora-Launcher-0.7.4.7-cn-restricted-x64-setup.exe">下载安装版</a>
-        <a class="btn btn-ghost" href="download/Aurora-Launcher-0.7.4.7-cn-restricted-portable.exe">便携版（7.49 MiB，免安装）</a>
+        <a class="btn btn-primary" href="download/Aurora-Launcher-0.7.4.8-cn-restricted-x64-setup.exe">下载安装版</a>
+        <a class="btn btn-ghost" href="download/Aurora-Launcher-0.7.4.8-cn-restricted-portable.exe">便携版（7.49 MiB，免安装）</a>
       </div>
       <div class="dl">
         <span class="tag">Linux x64 · 预览</span>
         <h4>AppImage / deb / rpm</h4>
         <small>AppImage 79 MiB 免安装；deb / rpm 各 4.3 MiB（标准版与锁区版）。界面、曲库与在线更新可用，游戏启动链路仍以 Windows 为主。</small>
-        <a class="btn btn-primary" href="download/Aurora-Launcher-0.7.4.7-standard-linux-x64.AppImage">下载 AppImage</a>
-        <a class="btn btn-ghost" href="download/Aurora-Launcher-0.7.4.7-standard-linux-x64.deb">deb 安装包</a>
-        <a class="btn btn-ghost" href="download/Aurora-Launcher-0.7.4.7-standard-linux-x64.rpm">rpm 安装包</a>
+        <a class="btn btn-primary" href="download/Aurora-Launcher-0.7.4.8-standard-linux-x64.AppImage">下载 AppImage</a>
+        <a class="btn btn-ghost" href="download/Aurora-Launcher-0.7.4.8-standard-linux-x64.deb">deb 安装包</a>
+        <a class="btn btn-ghost" href="download/Aurora-Launcher-0.7.4.8-standard-linux-x64.rpm">rpm 安装包</a>
       </div>
     </div>
     <div class="note reveal d2">
       <b>校验：</b>Windows 产物经代码签名（<code>CN=SevenZeroMeowTeam</code>），全部产物 SHA256 见
       <a href="download/SHA256SUMS.txt">SHA256SUMS.txt</a>。
-      PowerShell 复核：<code>Get-FileHash .\Aurora-Launcher-0.7.4.7-standard-x64-setup.exe -Algorithm SHA256</code>；
+      PowerShell 复核：<code>Get-FileHash .\Aurora-Launcher-0.7.4.8-standard-x64-setup.exe -Algorithm SHA256</code>；
       Linux/macOS：<code>sha256sum -c SHA256SUMS.txt</code>。
     </div>
   </section>

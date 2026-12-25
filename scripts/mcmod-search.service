@@ -1,11 +1,27 @@
 [Unit]
 Description=MCmod search cache proxy (Aurora moddb runtime fallback)
-After=network.target
+After=network.target redis.service
+Wants=redis.service
 
 [Service]
-ExecStart=/usr/bin/python2 /usr/local/bin/mcmod-search-proxy.py
+# 只做「本机回环上的 HTTP + 一次到 mcmod.cn 的抓取」，没必要是 root。
+# 这台机器是 CentOS 7 / systemd 219，ProtectSystem、ReadWritePaths、
+# IPAddressAllow 这些新指令还不支持，写了只会得到 Unknown lvalue 警告。
+User=mcmod
+Group=mcmod
+ExecStart=/usr/bin/python3 /usr/local/bin/mcmod-search-proxy.py
+Environment=LANG=en_US.UTF-8
+Environment=PYTHONIOENCODING=utf-8
+Environment=MCMOD_REDIS_PASS_FILE=/etc/mcmod-search/redis.pass
 Restart=always
 RestartSec=3
+SyslogIdentifier=mcmod-search
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LimitNOFILE=4096
+MemoryLimit=256M
 
 [Install]
 WantedBy=multi-user.target

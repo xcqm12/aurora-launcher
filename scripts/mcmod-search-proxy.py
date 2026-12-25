@@ -1,4 +1,4 @@
-#!/usr/bin/env python2
+#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """Aurora 中文名解析服务（mc.qlm.org.cn 后端）。
 
@@ -12,9 +12,13 @@ GET /search?key=背包&page=1 → MC百科搜索页 HTML（兼容旧客户端，
 
 缓存持久化：Redis（127.0.0.1:6379，AOF+RDB 双持久化）为主层，磁盘
 /var/cache/mcmod-search 为回退——Redis 挂了服务照常工作，Redis 正常
-时重启/重建不丢缓存。连接失败静默回退，不构成可用性依赖。
+时重启/重建不丢缓存。连接失败静默回退，不构成可用性依赖。Redis 需要
+鉴权时把密码写进 /etc/mcmod-search/redis.pass（root:mcmod 0640）或
+MCMOD_REDIS_PASS；没有该文件时按无密码老行为连本机。
 
-监听 127.0.0.1:8899，nginx 反代 /resolve 与 /search。
+监听 127.0.0.1:8899（MCMOD_LISTEN/MCMOD_PORT 可覆盖），nginx 反代
+/resolve 与 /search。同一份代码兼容 python2.7 与 python3（服务端以
+python3 运行，回滚时仍能用 python2 起）。
 """
 import errno
 import json
@@ -23,70 +27,145 @@ import re
 import socket
 import sys
 import time
-import urllib
-import urllib2
 
 try:
     from BaseHTTPServer import HTTPServer, BaseHTTPRequestHandler
     from urlparse import urlparse, parse_qs
+    from urllib import urlencode
+    from urllib2 import Request, urlopen
 except ImportError:
     from http.server import HTTPServer, BaseHTTPRequestHandler
-    from urllib.parse import urlparse, parse_qs
+    from urllib.parse import urlparse, parse_qs, urlencode
+    from urllib.request import Request, urlopen
 
-CACHE_DIR = "/var/cache/mcmod-search"
-SEED_FILE = "/usr/local/bin/mcmod-name-seed.json"
+PY3 = sys.version_info[0] >= 3
+try:
+    _STR = unicode  # noqa: F821  python2 的文本类型
+except NameError:
+    _STR = str
+
+if PY3:
+    try:
+        # 服务里 LANG 常是 POSIX/C，中文日志会直接把进程写崩
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+
+def _b(v):
+    """文本/数字 → UTF-8 字节串（RESP 的 $ 长度必须按字节算）。"""
+    if isinstance(v, bytes):
+        return v
+    return _STR(v).encode("utf-8")
+
+
+def _t(v):
+    """字节串/数字 → 文本（进程内部一律用文本比较与拼接）。"""
+    if isinstance(v, bytes):
+        return v.decode("utf-8", "replace")
+    return v if isinstance(v, _STR) else _STR(v)
+
+
+def _wire(v):
+    """表单参数形态：python2 要 UTF-8 字节串，python3 要文本。"""
+    return _t(v) if PY3 else _b(v)
+
+
+CACHE_DIR = os.environ.get("MCMOD_CACHE_DIR") or "/var/cache/mcmod-search"
+SEED_FILE = os.environ.get("MCMOD_SEED_FILE") or "/usr/local/bin/mcmod-name-seed.json"
 TTL = 24 * 3600
 COOKIE_FILE = os.path.join(CACHE_DIR, "MCMOD_SEED")
-REDIS_HOST, REDIS_PORT = "127.0.0.1", 6379
+LISTEN_ADDR = os.environ.get("MCMOD_LISTEN") or "127.0.0.1"
+LISTEN_PORT = int(os.environ.get("MCMOD_PORT") or "8899")
+REDIS_HOST = os.environ.get("MCMOD_REDIS_HOST") or "127.0.0.1"
+REDIS_PORT = int(os.environ.get("MCMOD_REDIS_PORT") or "6379")
+# Redis 只听回环不等于安全：本机任意进程都能连上写键，一旦被别的被攻破的
+# 服务利用，缓存和 MCMOD_SEED 就是免费的横向移动入口，所以要求 AUTH。
+REDIS_PASS_FILE = os.environ.get("MCMOD_REDIS_PASS_FILE") or "/etc/mcmod-search/redis.pass"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 MAX_PAGES = 3
 MAX_NAMES = 8
+MAX_QUERY_CHARS = 80
 ANCHOR_RE = re.compile(r"/class/(\d+)\.html\"")
 CJK_RE = re.compile(u"[\u4e00-\u9fff]")
 
 
+def load_redis_pass():
+    val = (os.environ.get("MCMOD_REDIS_PASS") or "").strip()
+    if val:
+        return val
+    try:
+        with open(REDIS_PASS_FILE) as f:
+            return f.read().strip()
+    except (IOError, OSError):
+        return ""
+
+
+REDIS_PASS = load_redis_pass()
+
+
+def _frame(*parts):
+    out = [b"*" + _b(len(parts)) + b"\r\n"]
+    for p in parts:
+        body = _b(p)
+        out.append(b"$" + _b(len(body)) + b"\r\n" + body + b"\r\n")
+    return b"".join(out)
+
+
 class MiniRedis(object):
-    """python2 零依赖 RESP 客户端（仅本机 127.0.0.1，无鉴权）。
+    """零依赖 RESP 客户端（仅本机 127.0.0.1，可选 AUTH）。
     连接失败一律返回 None，服务回退磁盘缓存——Redis 只做加速与持久化，
-    不是可用性依赖。"""
+    不是可用性依赖。密码错误属配置故障，首次即熔断不再重连刷屏。"""
 
     def __init__(self):
+        self.sock = None
+        self.file = None
+        self.dead = False
+
+    def _reset(self):
+        if self.sock:
+            try:
+                self.sock.close()
+            except Exception:
+                pass
         self.sock = None
         self.file = None
 
     def _connect(self):
         try:
             s = socket.create_connection((REDIS_HOST, REDIS_PORT), timeout=2)
-            self.sock = s
-            self.file = s.makefile("rb")
-            return s
         except Exception:
-            self.sock = None
-            self.file = None
+            # redis 没起来属可恢复故障，留给下次请求重试
+            self._reset()
             return None
+        self.sock = s
+        self.file = s.makefile("rb")
+        if REDIS_PASS:
+            try:
+                s.sendall(_frame("AUTH", REDIS_PASS))
+                ok = _t(self._read_reply()) == "OK"
+            except Exception:
+                ok = False
+            if not ok:
+                # 密码不对是配置错误，重连只会刷屏，直接熔断走磁盘缓存
+                self._reset()
+                self.dead = True
+                sys.stderr.write("mcmod-proxy: redis AUTH 被拒，改用磁盘缓存\n")
+                return None
+        return s
 
     def cmd(self, *parts):
+        if self.dead:
+            return None
         for _attempt in (0, 1):
             if not self.sock and not self._connect():
                 return None
             try:
-                out = "*" + str(len(parts)) + "\r\n"
-                for p in parts:
-                    if isinstance(p, unicode):
-                        p = p.encode("utf-8")
-                    elif not isinstance(p, str):
-                        p = str(p)
-                    out += "$" + str(len(p)) + "\r\n" + p + "\r\n"
-                self.sock.sendall(out)
+                self.sock.sendall(_frame(*parts))
                 return self._read_reply()
             except Exception:
-                try:
-                    self.sock.close()
-                except Exception:
-                    pass
-                self.sock = None
-                self.file = None
+                self._reset()
         return None
 
     def _read_reply(self):
@@ -95,20 +174,19 @@ class MiniRedis(object):
         if not line:
             raise RuntimeError("empty reply")
         t, rest = line[:1], line[1:-2]
-        if t == "$":
-            n = int(rest)
+        if t == b"$":
+            n = int(_t(rest))
             if n == -1:
                 return None
-            data = f.read(n + 2)[:-2]
-            return data.decode("utf-8", "replace")
-        if t == "+":
-            return rest
-        if t == "-":
-            raise RuntimeError(rest)
-        if t == ":":
-            return int(rest)
-        if t == "*":
-            n = int(rest)
+            return _t(f.read(n + 2)[:-2])
+        if t == b"+":
+            return _t(rest)
+        if t == b"-":
+            raise RuntimeError(_t(rest))
+        if t == b":":
+            return int(_t(rest))
+        if t == b"*":
+            n = int(_t(rest))
             if n == -1:
                 return []
             return [self._read_reply() for _ in range(n)]
@@ -150,15 +228,16 @@ KINDS = ("mod", "modpack", "resourcepack", "datapack", "shader")
 
 
 def load_seed():
-    """种子条目 [中文, 英文] 或 [中文, 英文, 类型]，类型缺省 mod。"""
+    """种子条目 [中文, 英文] 或 [中文, 英文, 类型]，类型缺省 mod。
+    一律按 UTF-8 读字节：python3 在 C/GBK locale 下用默认编码打开会崩。"""
     try:
-        with open(SEED_FILE) as f:
-            data = json.load(f)
+        with open(SEED_FILE, "rb") as f:
+            data = json.loads(_t(f.read()))
         out = []
         for e in data.get("entries", []):
             if len(e) >= 2:
                 kind = e[2] if len(e) > 2 else u"mod"
-                out.append((e[0], e[1], kind))
+                out.append((_t(e[0]), _t(e[1]), _t(kind)))
         return out
     except Exception:
         return []
@@ -168,10 +247,15 @@ SEED = load_seed()
 
 
 def cache_path(name):
-    if isinstance(name, unicode):
-        name = name.encode("utf-8")
-    safe = "".join(c if c.isalnum() else "_%x" % ord(c) for c in name[:96])
-    return os.path.join(CACHE_DIR, safe + ".json")
+    """缓存键 → 文件名：按 UTF-8 字节把非「字母数字下划线」转义成 _<hex>，
+    两种解释器下得到同一路径（python3 直接迭代 str 会把 CJK 当成字母）。"""
+    out = []
+    for c in bytearray(_b(name))[:96]:
+        if 48 <= c <= 57 or 65 <= c <= 90 or 97 <= c <= 122 or c == 95:
+            out.append(chr(c))
+        else:
+            out.append("_%x" % c)
+    return os.path.join(CACHE_DIR, "".join(out) + ".json")
 
 
 def seed_matches(query, kind):
@@ -195,9 +279,9 @@ def get_cookie():
     if val and val.strip():
         return val.strip()
     try:
-        with open(COOKIE_FILE) as f:
-            return f.read().strip()
-    except IOError:
+        with open(COOKIE_FILE, "rb") as f:
+            return _t(f.read()).strip()
+    except (IOError, OSError):
         return ""
 
 
@@ -205,28 +289,30 @@ def save_cookie(seed):
     if seed:
         redis_set("mcmseed", seed)
         try:
-            with open(COOKIE_FILE, "w") as f:
-                f.write(seed)
-        except IOError:
+            with open(COOKIE_FILE, "wb") as f:
+                f.write(_b(seed))
+        except (IOError, OSError):
             pass
 
 
 def fetch_search(key, page, seed):
-    # key 可能是 unicode，urlencode 需要 utf-8 字节串
-    if isinstance(key, unicode):
-        key = key.encode("utf-8")
-    url = "https://search.mcmod.cn/s?" + urllib.urlencode(
-        {"key": key, "site": "all", "filter": "0", "page": page})
+    url = "https://search.mcmod.cn/s?" + urlencode(
+        {"key": _wire(key), "site": "all", "filter": "0", "page": _wire(page)})
     headers = {"User-Agent": UA, "Referer": "https://www.mcmod.cn/"}
     if seed:
-        headers["Cookie"] = "MCMOD_SEED=" + seed
+        headers["Cookie"] = "MCMOD_SEED=" + _wire(seed)
     try:
-        resp = urllib2.urlopen(urllib2.Request(url, headers=headers), timeout=15)
+        resp = urlopen(Request(url, headers=headers), timeout=15)
     except Exception:
         return "", seed
-    body = resp.read().decode("utf-8", "replace")
+    body = _t(resp.read())
     new_seed = seed
-    for line in resp.headers.headers:
+    try:
+        cookies = resp.headers.get_all("Set-Cookie") or []
+    except Exception:
+        cookies = getattr(resp.headers, "headers", None) or []
+    for line in cookies:
+        line = _t(line)
         if "MCMOD_SEED=" in line:
             new_seed = line.split("MCMOD_SEED=")[1].split(";")[0].strip()
     return body, new_seed
@@ -313,8 +399,8 @@ def resolve(query, kind):
     try:
         st = os.stat(path)
         if time.time() - st.st_mtime < TTL:
-            with open(path) as f:
-                data = json.load(f)
+            with open(path, "rb") as f:
+                data = json.loads(_t(f.read()))
             pairs = [(p[0], p[1], p[2] if len(p) > 2 else u"mod")
                      for p in data.get("pairs", [])]
             if pairs:
@@ -348,9 +434,9 @@ def resolve(query, kind):
                    "pairs": [[cn, en, entry_kind] for cn, en, entry_kind in merged]}
         redis_setex("r:" + key, TTL, json.dumps(payload, ensure_ascii=False))
         try:
-            with open(path, "w") as f:
-                json.dump(payload, f)
-        except IOError:
+            with open(path, "wb") as f:
+                f.write(_b(json.dumps(payload)))
+        except (IOError, OSError):
             pass
     return source, merged
 
@@ -360,13 +446,15 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         qs = parse_qs(parsed.query)
         if parsed.path.startswith("/resolve"):
-            query = (qs.get("q") or [""])[0].strip()
-            if isinstance(query, str):
-                query = query.decode("utf-8", "replace")
+            query = _t((qs.get("q") or [""])[0]).strip()
             if not query:
                 self.respond_json(400, {"error": "missing q"})
                 return
-            kind = ((qs.get("kind") or ["mod"])[0] or "mod").strip().lower()
+            if len(query) > MAX_QUERY_CHARS:
+                # 每个新词都会落一份缓存并可能触发外网抓取，超长串只会用来灌盘
+                self.respond_json(400, {"error": "query too long"})
+                return
+            kind = _t((qs.get("kind") or ["mod"])[0] or "mod").strip().lower()
             if kind not in KINDS:
                 kind = "mod"
             source, pairs = resolve(query, kind)
@@ -379,13 +467,15 @@ class Handler(BaseHTTPRequestHandler):
                           for cn, en, entry_kind in pairs],
             })
             return
-        key = (qs.get("key") or [""])[0]
-        page = (qs.get("page") or ["1"])[0] or "1"
-        if not key:
+        key = _t((qs.get("key") or [""])[0])
+        page = _t((qs.get("page") or ["1"])[0] or "1")
+        if not key or len(key) > MAX_QUERY_CHARS:
             self.send_response(400)
             self.end_headers()
-            self.wfile.write(b"missing key")
+            self.wfile.write(b"bad key")
             return
+        if not page.isdigit():
+            page = "1"
         html, seed = fetch_search(key, page, get_cookie())
         save_cookie(seed)
         if "class/" in html:
@@ -416,4 +506,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    HTTPServer(("127.0.0.1", 8899), Handler).serve_forever()
+    sys.stderr.write(
+        "mcmod-proxy: py%d 监听 %s:%d，redis %s:%d%s，种子 %d 条\n" % (
+            3 if PY3 else 2, LISTEN_ADDR, LISTEN_PORT, REDIS_HOST, REDIS_PORT,
+            "（已鉴权）" if REDIS_PASS else "（无密码）", len(SEED)))
+    sys.stderr.flush()
+    HTTPServer((LISTEN_ADDR, LISTEN_PORT), Handler).serve_forever()

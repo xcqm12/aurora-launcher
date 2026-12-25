@@ -13,6 +13,7 @@ mod packs;
 mod playlists;
 mod update;
 mod yggdrasil;
+mod worlds;
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -119,6 +120,26 @@ pub(crate) struct AppSettings {
     /// 界面主题：dark（默认）| light | system（跟随系统深浅色）。
     #[serde(default)]
     pub(crate) ui_theme: String,
+    /// 每次启动前给 saves/ 下的世界自动留快照。
+    #[serde(default = "default_true")]
+    pub(crate) world_backup_enabled: bool,
+    /// 每个世界保留的快照份数。
+    #[serde(default = "default_world_keep")]
+    pub(crate) world_backup_keep: u32,
+    /// 超过该体积的世界跳过自动快照（仍可手动备份）。
+    #[serde(default = "default_world_max_mb")]
+    pub(crate) world_backup_max_mb: u32,
+    /// 检测到崩档时自动回退到最近快照。
+    #[serde(default = "default_true")]
+    pub(crate) world_rollback_auto: bool,
+}
+
+fn default_world_keep() -> u32 {
+    8
+}
+
+fn default_world_max_mb() -> u32 {
+    1024
 }
 
 fn default_true() -> bool {
@@ -168,6 +189,10 @@ impl Default for AppSettings {
             window_height: 480,
             window_fullscreen: false,
             ui_theme: String::new(),
+            world_backup_enabled: true,
+            world_backup_keep: 8,
+            world_backup_max_mb: 1024,
+            world_rollback_auto: true,
         }
     }
 }
@@ -4518,6 +4543,10 @@ fn save_settings(app: tauri::AppHandle, settings: AppSettings) -> Result<(), Str
         window_height: settings.window_height.clamp(100, 4320),
         window_fullscreen: settings.window_fullscreen,
         ui_theme: normalize_ui_theme(&settings.ui_theme),
+        world_backup_enabled: settings.world_backup_enabled,
+        world_backup_keep: settings.world_backup_keep.clamp(1, 50),
+        world_backup_max_mb: settings.world_backup_max_mb.clamp(16, 262_144),
+        world_rollback_auto: settings.world_rollback_auto,
     };
     // 先把带新 data_dir 指针的引导配置写回默认位置，使 data_dir() 立即
     // 指向新目录；然后把旧目录里的数据复制过去（保留原件作备份）。
@@ -6536,6 +6565,26 @@ async fn launch_instance_inner(
             return Err(error);
         }
     };
+    // 启动前先把坏档修掉，再为每个世界留一份快照（指纹未变则跳过）。
+    if settings.world_backup_enabled {
+        state.push_log(&instance_id, "[Aurora] 正在检查存档并准备回退点…");
+        let guard_app = app.clone();
+        let guard_dir = instance_dir.clone();
+        let guard_id = instance_id.clone();
+        let keep = settings.world_backup_keep;
+        let max_mb = settings.world_backup_max_mb;
+        let auto = settings.world_rollback_auto;
+        let guard_report = tauri::async_runtime::spawn_blocking(move || {
+            worlds::pre_launch_guard(&guard_dir, keep as usize, max_mb, auto)
+        })
+        .await
+        .map_err(|e| format!("存档快照任务失败：{e}"))?;
+        if guard_report.is_empty() {
+            state.push_log(&instance_id, "[Aurora] 存档正常，回退点已是最新");
+        } else {
+            worlds::notify(&guard_app, &guard_id, &guard_report);
+        }
+    }
     state.push_log(&instance_id, "[Aurora] 启动 Java 进程");
     let token = state.next_run_token();
     let started_at = now_unix_seconds();
@@ -6586,6 +6635,10 @@ async fn launch_instance_inner(
     let exit_state = state.clone();
     let exit_app = app.clone();
     let exit_id = instance_id.clone();
+    let world_dir = instance_dir.clone();
+    let world_backup_enabled = settings.world_backup_enabled;
+    let world_rollback_auto = settings.world_rollback_auto;
+    let world_keep = settings.world_backup_keep;
     let on_exit = Arc::new(move |code: Option<i32>| {
         let run = {
             match exit_state.runs.lock() {
@@ -6654,6 +6707,24 @@ async fn launch_instance_inner(
             );
         }
         emit_game_exit(&exit_app, &exit_state, &exit_id, code, startup_crash);
+        // 崩档检测放在退出事件之后，避免压缩/回退拖住界面。
+        // 启动崩溃由模组回退流程接管（它会立即重启），这里只处理“进了世界才坏”的情况。
+        if world_backup_enabled && !startup_crash {
+            let watch_app = exit_app.clone();
+            let watch_id = exit_id.clone();
+            let watch_dir = world_dir.clone();
+            let watch_logs = logs.clone();
+            std::thread::spawn(move || {
+                let restores = worlds::recover_after_session(
+                    &watch_dir,
+                    started_at,
+                    &watch_logs,
+                    world_keep as usize,
+                    world_rollback_auto,
+                );
+                worlds::notify_restores(&watch_app, &watch_id, &restores);
+            });
+        }
     });
     let launch_time = SystemTime::now();
     let log_path = instance_dir.join("logs").join("latest.log");
@@ -8351,6 +8422,11 @@ pub fn run() {
             content::instance_save_export,
             content::instance_image_preview,
             content::instance_save_open,
+            worlds::instance_world_backups,
+            worlds::instance_world_backup_now,
+            worlds::instance_world_restore,
+            worlds::instance_world_repair,
+            worlds::instance_world_backup_delete,
             content::instance_server_list,
             content::instance_server_set,
             content::instance_config_list,

@@ -155,6 +155,10 @@ export type AppSettings = {
   window_height?: number;
   window_fullscreen?: boolean;
   ui_theme?: string;
+  world_backup_enabled?: boolean;
+  world_backup_keep?: number;
+  world_backup_max_mb?: number;
+  world_rollback_auto?: boolean;
 };
 export type ProxyTest = { ok: boolean; status: number; latency_ms: number; message: string };
 export type SakuraBackground = { data_url: string; cached: boolean };
@@ -314,6 +318,31 @@ export type ModBackupInfo = {
 export type ModRollbackResult = {
   restored: string[];
   removed: string[];
+  warnings: string[];
+};
+
+export type WorldSnapshot = {
+  world: string;
+  id: string;
+  created_at: number;
+  files: number;
+  bytes: number;
+  trigger: string;
+};
+
+export type WorldRestoreReport = {
+  world: string;
+  snapshot_id: string;
+  snapshot_at: number;
+  quarantined: string;
+  files: number;
+  reason: string;
+};
+
+export type WorldRollbackEvent = {
+  instance_id: string;
+  message: string;
+  actions: { world: string; kind: string; detail: string }[];
   warnings: string[];
 };
 
@@ -550,6 +579,16 @@ export const api = {
     invoke<ModBackupInfo[]>("instance_mod_backups", { instanceId }),
   modRollback: (instanceId: string, backupIds: string[]) =>
     invoke<ModRollbackResult>("instance_mod_rollback", { instanceId, backupIds }),
+  worldBackups: (instanceId: string) =>
+    invoke<WorldSnapshot[]>("instance_world_backups", { instanceId }),
+  worldBackupNow: (instanceId: string, world: string) =>
+    invoke<WorldSnapshot>("instance_world_backup_now", { instanceId, world }),
+  worldRestore: (instanceId: string, world: string, backupId: string) =>
+    invoke<WorldRestoreReport>("instance_world_restore", { instanceId, world, backupId }),
+  worldRepair: (instanceId: string, world: string) =>
+    invoke<string>("instance_world_repair", { instanceId, world }),
+  worldBackupDelete: (instanceId: string, world: string, backupId: string) =>
+    invoke<void>("instance_world_backup_delete", { instanceId, world, backupId }),
   exportWorld: (instanceId: string, name: string, path: string) =>
     invoke<string>("instance_save_export", { instanceId, name, path }),
   pickSaveExport: (defaultName: string) =>

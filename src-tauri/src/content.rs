@@ -366,7 +366,7 @@ fn as_long(value: &NbtValue) -> Option<i64> {
 }
 
 /// 从 level.dat 提取 LevelName 与 LastPlayed。
-fn read_level_dat(path: &Path) -> Option<(String, Option<u64>)> {
+pub(crate) fn read_level_dat(path: &Path) -> Option<(String, Option<u64>)> {
     let root = parse_nbt(&read_gzip_or_raw(path).ok()?).ok()?;
     let compound = match &root {
         NbtValue::Compound(fields) => fields,

@@ -2173,6 +2173,15 @@ button:disabled {
   background: var(--panel);
 }
 
+.content-block {
+  display: grid;
+  gap: 6px;
+}
+
+.content-block .backup-panel {
+  margin-bottom: 0;
+}
+
 .content-row.disabled .content-name {
   color: var(--muted-2);
   text-decoration: line-through;

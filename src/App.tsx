@@ -84,6 +84,8 @@ import {
   MpStatus,
   LoaderProgressPayload,
   AiSettingsView,
+  WorldRollbackEvent,
+  WorldSnapshot,
 } from "./api";
 
 type View = "home" | "browse" | "instances" | "loaders" | "settings" | "changelog" | "music";
@@ -299,6 +301,15 @@ function App() {
     const unlisten = listen<{ instance_id: string; message: string }>("mod-auto-rollback", (event) => {
       publishModUpdateReport(event.payload.instance_id, null);
       setNotice(`检测到游戏启动崩溃，已自动回退模组并重新启动：${event.payload.message}`);
+    });
+    return () => {
+      void unlisten.then((fn) => fn());
+    };
+  }, []);
+
+  useEffect(() => {
+    const unlisten = listen<WorldRollbackEvent>("world-rollback", (event) => {
+      setNotice(`存档保护：${event.payload.message}`);
     });
     return () => {
       void unlisten.then((fn) => fn());
@@ -3238,10 +3249,17 @@ function SavesPanel({
 }) {
   const [items, setItems] = useState<ContentItem[] | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  const [snapshots, setSnapshots] = useState<WorldSnapshot[]>([]);
+  const [expanded, setExpanded] = useState<string | null>(null);
 
   const reload = async () => {
     try {
-      setItems(await api.contentList(instanceId, "save"));
+      const [worlds, points] = await Promise.all([
+        api.contentList(instanceId, "save"),
+        api.worldBackups(instanceId).catch(() => [] as WorldSnapshot[]),
+      ]);
+      setItems(worlds);
+      setSnapshots(points);
     } catch (error) {
       setItems([]);
       onNotice(String(error));
@@ -3279,6 +3297,53 @@ function SavesPanel({
       if (!path) return;
       const detail = await api.exportWorld(instanceId, item.name, path);
       onNotice(`已备份到 ${path}（${detail}）`);
+    });
+
+  // 快照失败要提示，但不能把面板卡住：统一走 run() 收口。
+  const run = (key: string, action: () => Promise<void>) =>
+    void withBusy(setBusy, key, action).catch((error) => onNotice(String(error)));
+
+  const snapshot = (item: ContentItem) =>
+    run(`snap:${item.name}`, async () => {
+      const point = await api.worldBackupNow(instanceId, item.name);
+      await reload();
+      setExpanded(item.name);
+      onNotice(
+        `已为「${item.level_name || item.name}」建立回退点：${point.files} 个文件 / ${formatSize(point.bytes)}`,
+      );
+    });
+
+  const repair = (item: ContentItem) =>
+    run(`repair:${item.name}`, async () => {
+      const detail = await api.worldRepair(instanceId, item.name);
+      await reload();
+      onNotice(detail);
+    });
+
+  const restore = (item: ContentItem, point: WorldSnapshot) =>
+    run(`restore:${point.id}`, async () => {
+      if (
+        !window.confirm(
+          `把世界「${item.level_name || item.name}」回退到 ${formatUnix(point.created_at)} 的回退点？\n` +
+            "当前进度不会删除，会作为损坏副本留在 world-backups/_corrupt/ 里，可手动取回。\n\n继续？",
+        )
+      )
+        return;
+      const result = await api.worldRestore(instanceId, item.name, point.id);
+      await reload();
+      onChanged();
+      onNotice(
+        `已回退「${result.world}」到 ${formatUnix(result.snapshot_at)} 的回退点（${result.files} 个文件）；` +
+          `原目录保留在 ${result.quarantined}`,
+      );
+    });
+
+  const dropPoint = (point: WorldSnapshot) =>
+    run(`drop:${point.id}`, async () => {
+      if (!window.confirm(`删除这个回退点？${formatUnix(point.created_at)} · ${formatSize(point.bytes)}`)) return;
+      await api.worldBackupDelete(instanceId, point.world, point.id);
+      await reload();
+      onNotice("回退点已删除");
     });
 
   const [dragging, setDragging] = useState(false);
@@ -3347,7 +3412,13 @@ function SavesPanel({
         </div>
       )}
       <div className="content-toolbar">
-        <span className="content-hint">存档 · {items?.length ?? "…"} 个世界 · 位于 saves/</span>
+        <span className="content-hint">
+          存档 · {items?.length ?? "…"} 个世界 · 位于 saves/
+          {snapshots.length > 0 &&
+            ` · ${snapshots.length} 个回退点 · 覆盖约 ${formatSize(
+              snapshots.reduce((total, point) => total + point.bytes, 0),
+            )} 世界数据`}
+        </span>
         <div className="manager-actions">
           <button className="ghost-button" onClick={() => void importWorld()} disabled={busy === "import"}>
             {busy === "import" ? <LoaderCircle className="spin" size={15} /> : <Download size={15} />} 导入 / 还原备份
@@ -3367,39 +3438,149 @@ function SavesPanel({
         <div className="content-empty">暂无存档，可点「导入 / 还原备份」放入世界 zip</div>
       ) : (
         <div className="content-list">
-          {items.map((item) => (
-            <div className="content-row" key={item.name}>
-              <div className="content-main">
-                <span className="content-name" title={item.name}>
-                  {item.level_name || item.name}
-                </span>
-                <span className="content-meta">
-                  {item.level_name && item.level_name !== item.name ? `目录 ${item.name} · ` : ""}
-                  {formatSize(item.size)} · 最后游玩 {formatUnix(item.last_played ?? item.modified)}
-                </span>
+          {items.map((item) => {
+            const points = snapshots.filter((point) => point.world === item.name);
+            const open = expanded === item.name;
+            return (
+              <div className="content-block" key={item.name}>
+                <div className="content-row">
+                  <div className="content-main">
+                    <span className="content-name" title={item.name}>
+                      {item.level_name || item.name}
+                    </span>
+                    <span className="content-meta">
+                      {item.level_name && item.level_name !== item.name ? `目录 ${item.name} · ` : ""}
+                      {formatSize(item.size)} · 最后游玩 {formatUnix(item.last_played ?? item.modified)}
+                    </span>
+                  </div>
+                  <div className="content-actions">
+                    <button
+                      className="ghost-button small"
+                      onClick={() => snapshot(item)}
+                      disabled={busy !== null}
+                      title="立即把该世界压缩到 world-backups/，随时可回退"
+                    >
+                      {busy === `snap:${item.name}` ? (
+                        <LoaderCircle className="spin" size={14} />
+                      ) : (
+                        <ShieldCheck size={14} />
+                      )}{" "}
+                      存回退点
+                    </button>
+                    <button
+                      className={`ghost-button small ${open ? "active" : ""}`}
+                      onClick={() => setExpanded(open ? null : item.name)}
+                      title="查看/回退该世界的历史快照"
+                    >
+                      <History size={14} /> 回退点 {points.length}
+                    </button>
+                    <button
+                      className="ghost-button small"
+                      onClick={() => repair(item)}
+                      disabled={busy !== null}
+                      title="level.dat 读不出来时，用同目录的 level.dat_old 回填，不丢进度"
+                    >
+                      {busy === `repair:${item.name}` ? (
+                        <LoaderCircle className="spin" size={14} />
+                      ) : (
+                        <Wrench size={14} />
+                      )}{" "}
+                      修复
+                    </button>
+                    <button
+                      className="ghost-button small"
+                      onClick={() => void backup(item)}
+                      disabled={busy === `backup:${item.name}`}
+                    >
+                      {busy === `backup:${item.name}` ? (
+                        <LoaderCircle className="spin" size={14} />
+                      ) : (
+                        <Download size={14} />
+                      )}{" "}
+                      导出
+                    </button>
+                    <button className="ghost-button small" onClick={() => void api.saveOpen(instanceId, item.name)}>
+                      <FolderOpen size={14} /> 打开
+                    </button>
+                    <button className="danger-button small" onClick={() => void remove(item)} disabled={busy === item.name}>
+                      <Trash2 size={14} /> 删除
+                    </button>
+                  </div>
+                </div>
+                {open && (
+                  <div className="backup-panel">
+                    <div className="update-panel-head">
+                      <div className="backup-panel-title">
+                        <History size={16} />
+                        <span>
+                          回退点
+                          <small> · 共 {points.length} 份，位于 world-backups/，不影响游戏读取</small>
+                        </span>
+                      </div>
+                      <div className="manager-actions">
+                        <button
+                          className="primary-button small"
+                          onClick={() => snapshot(item)}
+                          disabled={busy !== null}
+                        >
+                          {busy === `snap:${item.name}` ? (
+                            <LoaderCircle className="spin" size={14} />
+                          ) : (
+                            <ShieldCheck size={14} />
+                          )}{" "}
+                          新建回退点
+                        </button>
+                      </div>
+                    </div>
+                    {points.length === 0 ? (
+                      <div className="update-status">
+                        还没有回退点。开启「存档保护」后每次启动前会自动快照，也可现在手动建一个。
+                      </div>
+                    ) : (
+                      <div className="update-list">
+                        {points.map((point) => (
+                          <div className="update-item backup-item" key={point.id}>
+                            <div className="update-main">
+                              <span className="update-name">
+                                {formatUnix(point.created_at)}
+                                <em className="update-pill">
+                                  {point.trigger === "manual" ? "手动" : "启动前"}
+                                </em>
+                              </span>
+                              <span className="update-meta">
+                                {point.files} 个文件 · {formatSize(point.bytes)}
+                              </span>
+                            </div>
+                            <div className="content-actions">
+                              <button
+                                className="ghost-button small"
+                                onClick={() => restore(item, point)}
+                                disabled={busy !== null}
+                              >
+                                {busy === `restore:${point.id}` ? (
+                                  <LoaderCircle className="spin" size={14} />
+                                ) : (
+                                  <RotateCcw size={14} />
+                                )}{" "}
+                                回退
+                              </button>
+                              <button
+                                className="danger-button small"
+                                onClick={() => dropPoint(point)}
+                                disabled={busy !== null}
+                              >
+                                <Trash2 size={14} /> 删除
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
-              <div className="content-actions">
-                <button
-                  className="ghost-button small"
-                  onClick={() => void backup(item)}
-                  disabled={busy === `backup:${item.name}`}
-                >
-                  {busy === `backup:${item.name}` ? (
-                    <LoaderCircle className="spin" size={14} />
-                  ) : (
-                    <Download size={14} />
-                  )}{" "}
-                  备份
-                </button>
-                <button className="ghost-button small" onClick={() => void api.saveOpen(instanceId, item.name)}>
-                  <FolderOpen size={14} /> 打开
-                </button>
-                <button className="danger-button small" onClick={() => void remove(item)} disabled={busy === item.name}>
-                  <Trash2 size={14} /> 删除
-                </button>
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </div>
@@ -4395,6 +4576,10 @@ function SettingsPage({
   const [windowWidth, setWindowWidth] = useState(String(settings.window_width || 854));
   const [windowHeight, setWindowHeight] = useState(String(settings.window_height || 480));
   const [windowFullscreen, setWindowFullscreen] = useState(settings.window_fullscreen || false);
+  const [worldBackup, setWorldBackup] = useState(settings.world_backup_enabled !== false);
+  const [worldKeep, setWorldKeep] = useState(String(settings.world_backup_keep ?? 8));
+  const [worldMaxMb, setWorldMaxMb] = useState(String(settings.world_backup_max_mb ?? 1024));
+  const [worldAutoRollback, setWorldAutoRollback] = useState(settings.world_rollback_auto !== false);
   const [accounts, setAccounts] = useState<AccountView[]>([]);
   const [offlineName, setOfflineName] = useState("");
   const [deviceCode, setDeviceCode] = useState<DeviceCode | null>(null);
@@ -4644,6 +4829,10 @@ function SettingsPage({
       window_width: Math.min(7680, Math.max(100, Number(windowWidth) || 854)),
       window_height: Math.min(4320, Math.max(100, Number(windowHeight) || 480)),
       window_fullscreen: windowFullscreen,
+      world_backup_enabled: worldBackup,
+      world_backup_keep: Math.min(50, Math.max(1, Number(worldKeep) || 8)),
+      world_backup_max_mb: Math.min(262_144, Math.max(16, Number(worldMaxMb) || 1024)),
+      world_rollback_auto: worldAutoRollback,
     });
     onNotice("启动与性能设置已保存");
   };
@@ -5443,6 +5632,50 @@ function SettingsPage({
                   {windowFullscreen ? "全屏：开" : "全屏：关"}
                 </button>
               </div>
+            </label>
+          </>
+        )}
+        <div className="toggle-row">
+          <label className="toggle">
+            <input
+              type="checkbox"
+              checked={worldBackup}
+              onChange={(event) => setWorldBackup(event.target.checked)}
+            />
+            <span>存档保护：启动前自动快照世界，进世界后读档失败自动回退</span>
+          </label>
+        </div>
+        {worldBackup && (
+          <>
+            <div className="toggle-row">
+              <label className="toggle">
+                <input
+                  type="checkbox"
+                  checked={worldAutoRollback}
+                  onChange={(event) => setWorldAutoRollback(event.target.checked)}
+                />
+                <span>发现存档损坏时自动回退（关闭则只在日志里提醒，去 实例 → 存档 手动回退）</span>
+              </label>
+            </div>
+            <label className="field-label">
+              每个世界保留的回退点数量
+              <input
+                type="number"
+                min={1}
+                max={50}
+                value={worldKeep}
+                onChange={(event) => setWorldKeep(event.target.value)}
+              />
+            </label>
+            <label className="field-label">
+              单个世界超过此大小则跳过自动快照（MB，手动「存回退点」不受限制）
+              <input
+                type="number"
+                min={16}
+                max={262144}
+                value={worldMaxMb}
+                onChange={(event) => setWorldMaxMb(event.target.value)}
+              />
             </label>
           </>
         )}

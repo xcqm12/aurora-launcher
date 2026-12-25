@@ -7,6 +7,7 @@
 //!
 //! 数据是增强而非依赖：下载失败或超期只影响精准匹配，普通搜索不受影响。
 
+use base64::Engine;
 use flate2::read::GzDecoder;
 use std::{
     collections::{HashMap, HashSet},
@@ -30,6 +31,14 @@ const MODDB_URLS: [&str; 5] = [
     "https://cdn.jsdelivr.net/gh/xcqm12/aurora-launcher@main/moddb/moddb.json.gz",
     "https://github.com/xcqm12/aurora-launcher/releases/download/v0.7.2/moddb.json.gz",
 ];
+/// 数据库签名公钥（ECDSA P-256 / SHA-256，SPKI DER 的 base64）。私钥只在构建机
+/// 45 的 `/root/moddb-sign.key`，`sync-mcmod-db.py` 用 `openssl dgst -sign` 生成
+/// 同名 `.sig` 随库发布。TLS 已经能挡中间人，但挡不住服务端被入侵或 CA 误签；
+/// 这份库决定「中文名 → 下载哪个模组」，签名让用户拿到的是我们真正发布的版本。
+const MODDB_SIGN_PUBKEY_B64: &str =
+    "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEliy6HZHJhBn3OGWfgFVLU1/5DMHCiz50Rs4gIKR66W0HjKlwdKRqZjMO/tdbiQy5Mb4SAtByRyMFALQookvjGw==";
+/// `.sig` 体积上限（DER 编码的 P-256 签名约 72 字节，留足余量挡住灌包）。
+const MODDB_MAX_SIG: usize = 4096;
 /// 解压后体积上限：库本身约 4 MB，留足余量又能挡住 gzip 炸弹。
 const MODDB_MAX_DECOMPRESSED: u64 = 64 * 1024 * 1024;
 /// 下载体积上限（压缩态）。
@@ -166,28 +175,114 @@ fn file_age_secs(path: &std::path::Path) -> u64 {
     unix_now().saturating_sub(modified)
 }
 
-async fn download_db(app: &tauri::AppHandle) -> Result<Vec<u8>, String> {
+/// SPKI DER → 未压缩 EC 点（`0x04 || X || Y`）；ring 的 ECDSA 验签只接受这个形式。
+fn ec_point_from_spki(spki: &[u8]) -> Option<&[u8]> {
+    let point = spki.get(spki.len().checked_sub(65)?..)?;
+    (point.first() == Some(&0x04)).then_some(point)
+}
+
+/// 用指定公钥（base64 SPKI）校验 payload 的 ECDSA-P256-SHA256 签名（DER）。
+fn verify_with_key(pubkey_b64: &str, payload: &[u8], sig_der: &[u8]) -> bool {
+    let Ok(spki) = base64::engine::general_purpose::STANDARD.decode(pubkey_b64) else {
+        return false;
+    };
+    let Some(point) = ec_point_from_spki(&spki) else {
+        return false;
+    };
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_ASN1, point)
+        .verify(payload, sig_der)
+        .is_ok()
+}
+
+fn verify_moddb_signature(payload: &[u8], sig_der: &[u8]) -> bool {
+    verify_with_key(MODDB_SIGN_PUBKEY_B64, payload, sig_der)
+}
+
+/// 取 `<url>.sig`。源上没有签名文件返回 `Ok(None)`（发布范围只覆盖自建站点，
+/// jsdelivr / GitHub 快照源本来就没有），有但体积离谱视为异常。
+async fn fetch_signature(client: &reqwest::Client, url: &str) -> Result<Option<Vec<u8>>, String> {
+    let resp = match client
+        .get(format!("{url}.sig"))
+        .header("User-Agent", launcher_user_agent())
+        .send()
+        .await
+    {
+        Ok(resp) => resp,
+        Err(e) => return Err(e.to_string()),
+    };
+    if !resp.status().is_success() {
+        return Ok(None);
+    }
+    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    if bytes.is_empty() || bytes.len() > MODDB_MAX_SIG {
+        return Err(format!("签名体积异常（{} 字节）", bytes.len()));
+    }
+    Ok(Some(bytes.to_vec()))
+}
+
+/// 依次尝试候选源，返回（gzip 数据，是否通过签名校验）。
+///
+/// 拿到 `.sig` 但校验不过 → 直接跳过该源：内容被人改过，宁可不用。
+/// 全都没有签名时才用无签名兜底（旧快照源、签名尚未铺到的镜像），
+/// 否则新增的校验会把兜底链路整个打掉。
+async fn download_db(app: &tauri::AppHandle) -> Result<(Vec<u8>, bool), String> {
     let client = http_client(app)?;
     let mut last_error = String::new();
+    let mut unsigned: Option<Vec<u8>> = None;
     for url in MODDB_URLS {
         let attempt = client
             .get(url)
             .header("User-Agent", launcher_user_agent())
             .send()
             .await;
-        match attempt {
+        let bytes = match attempt {
             Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-                Ok(bytes) if (16..=MODDB_MAX_DOWNLOAD as usize).contains(&bytes.len()) => {
-                    return Ok(bytes.to_vec())
+                Ok(b) if (16..=MODDB_MAX_DOWNLOAD as usize).contains(&b.len()) => b.to_vec(),
+                Ok(_) => {
+                    last_error = format!("{url}：响应体积不合规");
+                    continue;
                 }
-                Ok(_) => last_error = format!("{url}：响应体积不合规"),
-                Err(e) => last_error = format!("{url}：{e}"),
+                Err(e) => {
+                    last_error = format!("{url}：{e}");
+                    continue;
+                }
             },
-            Ok(resp) => last_error = format!("{url}：HTTP {}", resp.status().as_u16()),
-            Err(e) => last_error = format!("{url}：{e}"),
+            Ok(resp) => {
+                last_error = format!("{url}：HTTP {}", resp.status().as_u16());
+                continue;
+            }
+            Err(e) => {
+                last_error = format!("{url}：{e}");
+                continue;
+            }
+        };
+        match fetch_signature(&client, url).await {
+            Ok(Some(sig)) => {
+                if verify_moddb_signature(&bytes, &sig) {
+                    return Ok((bytes, true));
+                }
+                last_error = format!("{url}：签名校验失败，内容可能被篡改");
+            }
+            Ok(None) => {
+                if unsigned.is_none() {
+                    unsigned = Some(bytes);
+                }
+                last_error = format!("{url}：未发布签名");
+            }
+            // 取签名失败按「无签名」处理：攻击者能让 `.sig` 请求失败，也就能
+            // 让它返回 404，两者的兜底强度一样；在这里断掉反而会把可用数据丢掉。
+            Err(e) => {
+                if unsigned.is_none() {
+                    unsigned = Some(bytes);
+                }
+                last_error = format!("{url}：签名获取失败（{e}）");
+            }
         }
     }
-    Err(last_error)
+    match unsigned {
+        Some(bytes) => Ok((bytes, false)),
+        None => Err(last_error),
+    }
 }
 
 /// 取数据库（内存缓存 → 本地文件 → 网络刷新）。任何失败返回 None，
@@ -216,7 +311,7 @@ pub(crate) async fn moddb_entries(app: &tauri::AppHandle) -> Option<std::sync::A
     }
 
     // 超期、缺失或 schema 过旧：下载刷新；失败则退回本地旧文件。
-    if let Ok(bytes) = download_db(app).await {
+    if let Ok((bytes, _verified)) = download_db(app).await {
         if let Ok(db) = decode_db(&bytes) {
             let _ = std::fs::write(&path, &bytes);
             let db = std::sync::Arc::new(db);
@@ -778,6 +873,82 @@ mod moddb_tests {
         }
     }
 
+
+    /// 一次性测试密钥对应的 SPKI 公钥（`build/moddb-sign/test-sign.pem`，
+    /// 与发布私钥无关，仅用于固定「签名字节 → 验签结果」的契约）。
+    const TEST_PUBKEY_B64: &str =
+        "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEF9Js2qKAZJ8gRGcYf0ImMqCCbCa1DurKQeHU6pb3Zm37BU1pqrVLZqhCF59lLadMhGKggmW7iKMt8Ehi+Afyew==";
+    const TEST_PAYLOAD: &[u8] = b"aurora-moddb-test-payload-v1";
+    /// `openssl dgst -sha256 -sign` 产出（OpenSSL 3.5.9 与 45 上的 1.0.2k 各一份）。
+    /// 固定进来的意义：ring 只吃 ASN.1 DER，而发布侧就是命令行 openssl；这两份
+    /// 字节能过，说明线上 `.sig` 能过，不必等真实发布才发现格式对不上。
+    const TEST_SIG_OPENSSL3: &str = "MEUCIAINtAaCvDUdhjEN8BtcYW6AqlMzkcNxcotOkpw/1toKAiEA0ZaKMfwG99LWthSHxCYoVAwH/5Mvyly3WzkXlD6alHE=";
+    const TEST_SIG_OPENSSL102: &str = "MEUCIQDOYJ9GJmDd675U2mx8LrI1aQR/HDozVa0Fg2rL8ulzgAIgO0ICl5i1m2pabBduMqmGKDhn500cPtDCZO1+3bqNozs=";
+
+    fn b64(s: &str) -> Vec<u8> {
+        base64::engine::general_purpose::STANDARD.decode(s).unwrap()
+    }
+
+    #[test]
+    fn openssl_der_signatures_verify() {
+        for (tag, sig) in [
+            ("openssl 3.5.9", TEST_SIG_OPENSSL3),
+            ("openssl 1.0.2k", TEST_SIG_OPENSSL102),
+        ] {
+            assert!(
+                verify_with_key(TEST_PUBKEY_B64, TEST_PAYLOAD, &b64(sig)),
+                "{tag} 产出的 DER 签名应被接受"
+            );
+        }
+    }
+
+    #[test]
+    fn tampered_content_and_foreign_key_are_rejected() {
+        let sig = b64(TEST_SIG_OPENSSL3);
+        // 改一个字节（比如把模组指向别的 wiki id）→ 验签必须失败
+        let mut edited = TEST_PAYLOAD.to_vec();
+        edited.push(b'2');
+        assert!(!verify_with_key(TEST_PUBKEY_B64, &edited, &sig));
+        // 换公钥（别人的库冒充我们的）→ 失败
+        assert!(!verify_with_key(MODDB_SIGN_PUBKEY_B64, TEST_PAYLOAD, &sig));
+        // 截断 / 空签名（灌包与异常响应）→ 失败而不是 panic
+        assert!(!verify_with_key(TEST_PUBKEY_B64, TEST_PAYLOAD, &sig[..sig.len() / 2]));
+        assert!(!verify_with_key(TEST_PUBKEY_B64, TEST_PAYLOAD, &[]));
+        // 公钥本身坏了 → 失败而不是 panic
+        assert!(!verify_with_key("not base64!", TEST_PAYLOAD, &sig));
+    }
+
+    #[test]
+    fn embedded_release_pubkey_is_a_valid_p256_point() {
+        // 发布公钥写错一个字符会让所有源退化成「无签名兜底」，静默失去意义，
+        // 所以这里硬性要求它能解析成 65 字节未压缩点。
+        let spki = b64(MODDB_SIGN_PUBKEY_B64);
+        let point = ec_point_from_spki(&spki).expect("MODDB_SIGN_PUBKEY_B64 不是合法 SPKI 尾部");
+        assert_eq!(point.len(), 65);
+        assert_eq!(point[0], 0x04);
+    }
+
+    /// 用线上真实发布的一对文件跑一遍内置公钥验签（默认 ignore，不联网）：
+    /// ```text
+    /// curl -o /tmp/db.gz https://mc.qlm.org.cn/moddb.json.gz
+    /// curl -o /tmp/db.sig https://mc.qlm.org.cn/moddb.json.gz.sig
+    /// MODDB_SIG_FIXTURE=/tmp/db.gz MODDB_SIG_FILE=/tmp/db.sig \
+    ///   cargo test --offline --lib -- --ignored moddb
+    /// ```
+    /// 单元测试用的是固定样本，这里确认的是「发布机 openssl 现在产出的东西
+    /// 能被现在编译进去的公钥接受」——换密钥或换签名算法后跑一次即可。
+    #[test]
+    #[ignore = "需要 MODDB_SIG_FIXTURE / MODDB_SIG_FILE 指向线上下载的文件"]
+    fn published_signature_verifies() {
+        let payload = std::fs::read(std::env::var("MODDB_SIG_FIXTURE").unwrap()).unwrap();
+        let sig = std::fs::read(std::env::var("MODDB_SIG_FILE").unwrap()).unwrap();
+        assert!(
+            verify_moddb_signature(&payload, &sig),
+            "线上签名无法用内置公钥验证（{} 字节 payload / {} 字节 sig）",
+            payload.len(),
+            sig.len()
+        );
+    }
 
     #[test]
     fn parse_mcmod_search_html_extracts_cn_en() {

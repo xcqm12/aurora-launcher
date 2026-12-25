@@ -19,7 +19,16 @@
 
 页面缓存在 --cache 目录（默认脚本同级 .syncdb），默认 20 小时有效
 （配合每日定时器真正每天刷新）；加 --refresh 强制重抓。失败页超过 2%
-时放弃写入，保留旧库。
+时放弃写入，保留旧库；条目总数低于 5000 同样视为异常不写入。抓到
+mcmod.cn 的封禁提示页（HTTP 200 + 「已被系统封禁」）直接退出，不空跑
+剩下上千页——45 就是 2026-12-08 被 ban 后每天在日志里刷 "short response"。
+
+同时用 `openssl dgst -sha256 -sign` 生成 `<out>.sig`（ECDSA P-256/SHA-256）。
+启动器 `src-tauri/src/moddb.rs` 内置对应公钥，验签不过的源会被跳过；私钥只在
+发布机（45 的 /root/moddb-sign.key，0600），仓库里没有。缺私钥或签名失败只
+警告、不影响库本身发布（宁可暂时退回无签名也不要停更）。镜像
+（aurora.qlm.org.cn/download、mcdles.us.ci/download）要连 `.sig` 一起同步，
+镜像缺签名只是退回无签名，不会报错。
 """
 import argparse
 import gzip
@@ -27,17 +36,24 @@ import html as html_mod
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 BASE = "https://www.mcmod.cn"
+# 不带自报家门的后缀：站方防火墙把「UA异常」列为封禁原因之一，之前那个
+# "... AuroraLauncher-moddb-sync" 尾巴正好撞在枪口上（45 于 2026-12-08 被封）。
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 AuroraLauncher-moddb-sync")
+      "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+# mcmod.cn 的封禁提示页（HTTP 200，正文几十字节）。
+BAN_MARK = "已被系统封禁"
 CACHE_TTL = 20 * 3600
-DELAY = 0.25
-WORKERS = 2
+# 全库约 1082 页，单线程 0.6s 间隔 ≈ 1 req/s，跑完约半小时。比原先的
+# 2 线程 × 0.25s（≈ 4 req/s）慢，但那正是触发封禁的速率。
+DELAY = 0.6
+WORKERS = 1
 ENTRY_RE = re.compile(
     r'<p class="name"><a href="/(?:class|modpack)/(\d+)\.html"[^>]*>(.*?)</a></p>\s*'
     r'<p class="ename"><a[^>]*>(.*?)</a></p>',
@@ -68,7 +84,7 @@ def fetch(url, cache_path, refresh, attempts=3):
         if time.time() - os.path.getmtime(cache_path) < CACHE_TTL:
             with open(cache_path, encoding="utf-8", errors="replace") as f:
                 text = f.read()
-            if len(text) > 1000:
+            if len(text) > 1000 and BAN_MARK not in text:
                 return text
     last = None
     for attempt in range(attempts):
@@ -76,12 +92,20 @@ def fetch(url, cache_path, refresh, attempts=3):
             req = urllib.request.Request(url, headers={"User-Agent": UA})
             with urllib.request.urlopen(req, timeout=25) as resp:
                 text = resp.read().decode("utf-8", "replace")
+            if BAN_MARK in text:
+                # 封禁页是 200 + 短正文。不立刻停手的话，剩下上千页每页都要
+                # 重试三轮，日志里只留下一串 "short response"，看不出是被封了。
+                print("本机 IP 已被 mcmod.cn 防火墙封禁（%s）；"
+                      "换出口 IP 或向站方申请解封后重试。" % url, file=sys.stderr)
+                sys.exit(3)
             if len(text) > 1000:
                 with open(cache_path, "w", encoding="utf-8") as f:
                     f.write(text)
                 time.sleep(DELAY)
                 return text
             last = "short response"
+        except SystemExit:
+            raise
         except Exception as exc:  # noqa: BLE001 - 网络抖动重试
             last = str(exc)
             time.sleep(1.5 * (attempt + 1))
@@ -155,12 +179,45 @@ def crawl(kind, list_url, cache_dir, refresh, max_pages, workers):
     return list(entries.values())
 
 
+def sign_db(path, key):
+    """给产物附 ECDSA P-256 / SHA-256 签名（`<path>.sig`）。
+
+    启动器 `src-tauri/src/moddb.rs` 内置对应公钥，验签不过的源会被跳过，
+    所以签名挡住的是「TLS 之外」的篡改：服务端被入侵、CA 误签、镜像被人换包。
+    私钥只在发布机上（45 的 /root/moddb-sign.key，0600），不进仓库。
+    签名失败只警告——库本身照常发布，宁可暂时退回无签名也不要停更。
+    """
+    if not os.path.exists(key):
+        print("警告：签名私钥 %s 不存在，本次不生成 .sig" % key, file=sys.stderr)
+        return False
+    tmp = path + ".sig.tmp"
+    try:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        rc = subprocess.call(["openssl", "dgst", "-sha256", "-sign", key,
+                              "-out", tmp, path])
+        if rc != 0 or not os.path.exists(tmp):
+            raise OSError("openssl 退出码 %s" % rc)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path + ".sig")
+    except Exception as exc:  # noqa: BLE001 - 签名失败不该阻断发布
+        print("警告：签名失败（%s），本次不生成 .sig" % exc, file=sys.stderr)
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        return False
+    print("签名：%s（%d 字节）" % (path + ".sig", os.path.getsize(path + ".sig")))
+    return True
+
+
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", default=os.path.join(here, "..", "build", "moddb.json.gz"))
     parser.add_argument("--cache", default=os.path.join(here, ".syncdb"))
     parser.add_argument("--refresh", action="store_true")
+    parser.add_argument("--key", default="/root/moddb-sign.key",
+                        help="ECDSA 私钥路径（openssl dgst -sign）")
+    parser.add_argument("--no-sign", action="store_true")
     parser.add_argument("--mod-max-pages", type=int, default=0)
     parser.add_argument("--pack-max-pages", type=int, default=0)
     parser.add_argument("--workers", type=int, default=WORKERS)
@@ -175,6 +232,11 @@ def main():
     for kind, list_url in SOURCES:
         entries.extend(crawl(kind, list_url, args.cache, args.refresh,
                              limits[kind], args.workers))
+
+    # 正常量级：模组 3.3 万 + 整合包 1.5 千。掉到几千以下说明页面结构变了
+    # 或整批拿的是拦截页，这种库发出去会让精准搜索大面积失效，不如保留旧库。
+    if len(entries) < 5000:
+        sys.exit("条目数异常（%d），放弃写入" % len(entries))
 
     entries.sort(key=lambda e: (e[3] != "mod", e[0]))
     payload = {

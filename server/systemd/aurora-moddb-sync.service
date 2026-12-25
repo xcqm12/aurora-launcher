@@ -8,5 +8,7 @@ Type=oneshot
 Nice=10
 IOSchedulingClass=idle
 ExecStart=/usr/bin/python3 /usr/local/bin/sync-mcmod-db.py --out /www/wwwroot/mc.qlm.org.cn/moddb.json.gz --cache /var/cache/aurora-moddb
-ExecStartPost=/bin/chown www:www /www/wwwroot/mc.qlm.org.cn/moddb.json.gz
+# .sig 是启动器验签用的（src-tauri/src/moddb.rs 内置公钥），缺签名只会退回
+# 无源校验，但权限不对会让 nginx 直接 403，所以和库本体一起 chown。
+ExecStartPost=/bin/chown www:www /www/wwwroot/mc.qlm.org.cn/moddb.json.gz /www/wwwroot/mc.qlm.org.cn/moddb.json.gz.sig
 TimeoutStartSec=7200

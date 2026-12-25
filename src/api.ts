@@ -159,6 +159,7 @@ export type AppSettings = {
   world_backup_keep?: number;
   world_backup_max_mb?: number;
   world_rollback_auto?: boolean;
+  runtime_mode?: string;
 };
 export type ProxyTest = { ok: boolean; status: number; latency_ms: number; message: string };
 export type SakuraBackground = { data_url: string; cached: boolean };
@@ -345,6 +346,35 @@ export type WorldRollbackEvent = {
   actions: { world: string; kind: string; detail: string }[];
   warnings: string[];
 };
+
+export type RuntimeInfo = {
+  component: string;
+  version: string;
+  major: number;
+  files: number;
+  bytes: number;
+  java: string;
+  working: boolean;
+};
+
+export type RuntimeOverview = {
+  os_key: string;
+  supported: boolean;
+  mode: string;
+  root: string;
+  total_bytes: number;
+  installed: RuntimeInfo[];
+  options: {
+    component: string;
+    label: string;
+    major: number;
+    installed: boolean;
+    bytes: number;
+    working: boolean;
+  }[];
+};
+
+export type RuntimeProgressEvent = { component: string; line: string };
 
 export type ServerEntry = {
   name: string;
@@ -589,6 +619,11 @@ export const api = {
     invoke<string>("instance_world_repair", { instanceId, world }),
   worldBackupDelete: (instanceId: string, world: string, backupId: string) =>
     invoke<void>("instance_world_backup_delete", { instanceId, world, backupId }),
+  runtimeStatus: () => invoke<RuntimeOverview>("runtime_status"),
+  runtimeInstall: (component: string) =>
+    invoke<RuntimeInfo>("runtime_install", { component }),
+  runtimeRemove: (component: string) =>
+    invoke<number>("runtime_remove", { component }),
   exportWorld: (instanceId: string, name: string, path: string) =>
     invoke<string>("instance_save_export", { instanceId, name, path }),
   pickSaveExport: (defaultName: string) =>

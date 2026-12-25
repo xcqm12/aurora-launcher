@@ -85,6 +85,8 @@ import {
   LoaderProgressPayload,
   AiSettingsView,
   WorldRollbackEvent,
+  RuntimeOverview,
+  RuntimeProgressEvent,
   WorldSnapshot,
 } from "./api";
 
@@ -4580,6 +4582,10 @@ function SettingsPage({
   const [worldKeep, setWorldKeep] = useState(String(settings.world_backup_keep ?? 8));
   const [worldMaxMb, setWorldMaxMb] = useState(String(settings.world_backup_max_mb ?? 1024));
   const [worldAutoRollback, setWorldAutoRollback] = useState(settings.world_rollback_auto !== false);
+  const [runtimeMode, setRuntimeMode] = useState(settings.runtime_mode || "auto");
+  const [runtimeOverview, setRuntimeOverview] = useState<RuntimeOverview | null>(null);
+  const [runtimeBusy, setRuntimeBusy] = useState("");
+  const [runtimeLine, setRuntimeLine] = useState("");
   const [accounts, setAccounts] = useState<AccountView[]>([]);
   const [offlineName, setOfflineName] = useState("");
   const [deviceCode, setDeviceCode] = useState<DeviceCode | null>(null);
@@ -4748,7 +4754,63 @@ function SettingsPage({
     setWindowHeight(String(settings.window_height || 480));
     setWindowFullscreen(settings.window_fullscreen || false);
     setMsClientId(settings.ms_client_id);
+    setRuntimeMode(settings.runtime_mode || "auto");
   }, [settings]);
+
+  useEffect(() => {
+    void api
+      .runtimeStatus()
+      .then(setRuntimeOverview)
+      .catch(() => setRuntimeOverview(null));
+  }, []);
+
+  useEffect(() => {
+    const unlisten = listen<RuntimeProgressEvent>("runtime-progress", (event) => {
+      setRuntimeLine(event.payload.line);
+    });
+    return () => {
+      void unlisten.then((fn) => fn());
+    };
+  }, []);
+
+  const loadRuntimeOverview = async () => {
+    try {
+      setRuntimeOverview(await api.runtimeStatus());
+    } catch (error) {
+      onNotice(String(error));
+    }
+  };
+
+  const installRuntime = async (component: string) => {
+    setRuntimeBusy(component);
+    setRuntimeLine("正在准备内置运行时…");
+    try {
+      const info = await api.runtimeInstall(component);
+      onNotice(`内置运行时（Java ${info.major}）已就绪，共 ${info.files} 个文件`);
+      await loadRuntimeOverview();
+    } catch (error) {
+      onNotice(String(error));
+    } finally {
+      setRuntimeBusy("");
+      setRuntimeLine("");
+    }
+  };
+
+  const removeRuntime = async (component: string) => {
+    if (!window.confirm("确定删除该内置运行时？删除后启动器会回退到系统 Java（没有可用 Java 时将无法启动）。")) {
+      return;
+    }
+    setRuntimeBusy(component);
+    try {
+      const freed = await api.runtimeRemove(component);
+      onNotice(`已释放 ${formatSize(freed)} 内置运行时空间`);
+      await loadRuntimeOverview();
+    } catch (error) {
+      onNotice(String(error));
+    } finally {
+      setRuntimeBusy("");
+    }
+  };
 
   useEffect(() => {
     void loadAccounts();
@@ -4833,8 +4895,13 @@ function SettingsPage({
       world_backup_keep: Math.min(50, Math.max(1, Number(worldKeep) || 8)),
       world_backup_max_mb: Math.min(262_144, Math.max(16, Number(worldMaxMb) || 1024)),
       world_rollback_auto: worldAutoRollback,
+      runtime_mode: runtimeMode,
     });
     onNotice("启动与性能设置已保存");
+    void api
+      .runtimeStatus()
+      .then(setRuntimeOverview)
+      .catch(() => setRuntimeOverview(null));
   };
 
   const saveMsClient = async () => {
@@ -5677,6 +5744,88 @@ function SettingsPage({
                 onChange={(event) => setWorldMaxMb(event.target.value)}
               />
             </label>
+          </>
+        )}
+        <div className="list-heading">
+          <span>内置 Java 运行时</span>
+          {runtimeOverview && (
+            <span className="chip">已缓存 {formatSize(runtimeOverview.total_bytes)}</span>
+          )}
+        </div>
+        <label className="field-label">
+          内置策略（Mojang 官方 jlink 精简 runtime，与原版启动器同源，仅本机缓存）
+          <select value={runtimeMode} onChange={(event) => setRuntimeMode(event.target.value)}>
+            <option value="auto">自动：系统没有合适 Java 时才下载（推荐）</option>
+            <option value="managed">内置优先：始终用自带 runtime，忽略系统 Java</option>
+            <option value="off">关闭：只用本机已安装的 Java</option>
+          </select>
+        </label>
+        {runtimeOverview && !runtimeOverview.supported && (
+          <div className="inline-note">
+            当前平台（{runtimeOverview.os_key || "未知"}）没有官方 runtime 索引，仍按系统 Java 启动。
+          </div>
+        )}
+        {runtimeOverview && (
+          <>
+            <div className="chip-row">
+              {runtimeOverview.options.map((option) => (
+                <button
+                  key={option.component}
+                  className="ghost-button small"
+                  disabled={
+                    !runtimeOverview.supported ||
+                    runtimeBusy !== "" ||
+                    (option.installed && option.working) ||
+                    runtimeMode === "off"
+                  }
+                  onClick={() => void installRuntime(option.component)}
+                >
+                  {runtimeBusy === option.component ? (
+                    <LoaderCircle className="spin" size={14} />
+                  ) : option.installed && option.working ? (
+                    <ShieldCheck size={14} />
+                  ) : (
+                    <Download size={14} />
+                  )}{" "}
+                  {option.installed
+                    ? `${option.label}（Java ${option.major}）${option.working ? "已就绪" : "需重装"}`
+                    : `下载 ${option.label}（Java ${option.major}）`}
+                </button>
+              ))}
+            </div>
+            {runtimeBusy && runtimeLine && <div className="inline-note">{runtimeLine}</div>}
+            {runtimeOverview.installed.length > 0 ? (
+              <div className="update-list">
+                {runtimeOverview.installed.map((info) => (
+                  <div className="update-item backup-item" key={`${info.component}-${info.version}`}>
+                    <div className="update-main">
+                      <span className="update-name">
+                        Java {info.major} · {info.component}
+                        <em className="update-pill">{info.working ? "可用" : "自检失败"}</em>
+                      </span>
+                      <span className="update-meta">
+                        {info.version} · {info.files} 个文件 · {formatSize(info.bytes)}
+                      </span>
+                      <span className="update-meta">{info.java}</span>
+                    </div>
+                    <div className="content-actions">
+                      <button
+                        className="danger-button small"
+                        disabled={runtimeBusy !== ""}
+                        onClick={() => void removeRuntime(info.component)}
+                      >
+                        <Trash2 size={14} /> 删除
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="inline-note">
+                还没有缓存内置运行时。下载一次即长期复用（「清除游戏缓存」不会删除），之后即使换机器或系统里没装
+                Java，也能直接启动对应版本。
+              </div>
+            )}
           </>
         )}
         <div className="settings-actions">

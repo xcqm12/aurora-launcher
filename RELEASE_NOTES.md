@@ -1,3 +1,8 @@
+# Aurora Launcher v0.7.5.2
+
+- **内置 Java 运行时**——按 Mojang 官方 `javaRuntime` 清单（原版启动器同一条 `all.json` → 每平台 `manifest.json` → 逐文件 SHA-1）下载并缓存官方精简 runtime 到 `<数据目录>/runtime/<平台>/<组件>-<版本>/`，机器上没装 Java、或装的版本不匹配也能启动；1.21.1 取 `java-runtime-delta`（Java 21，401 个文件 / 86 MiB，跳过只有 javac 才需要的 `lib/ct.sym`），不引入任何第三方 JDK。设置 → 启动与性能 三档策略：**自动**（系统 Java 不满足要求时才下载，默认）/ **内置优先**（始终用自带 runtime）/ **关闭**（只用系统 Java）；实例里手动指定过 Java 时不抢方向盘，内置下载或自检失败就退回原来的「请安装 Java 17/21」提示，不会把启动卡死。缓存目录不在「清除游戏缓存」的清理目标里，下载一次长期复用；设置页列出版本、文件数、占用与 `java -version` 自检结果，可按组件单个删除。Linux 下按清单的 `executable` 补可执行位，macOS / windows-arm64 同样在平台表内。实测：完整下载 86 MiB → 逐文件校验 → `openjdk 21.0.13.1 LTS` 可运行 → 二次调用直接走缓存不再联网。
+- **修并行下载临时文件撞名**——`.aurora.part` 之前用 `with_extension` 生成，`bin/java.exe` 与 `bin/java.dll` 这种同主名文件会写进同一个临时文件：先完成的一方 rename 走，另一方报 `os error 2`，更糟的是两路字节流交织会让 DLL 落盘损坏（`Unable to load native library`）。临时名改为保留原后缀（`java.exe.aurora.part`）。
+
 # Aurora Launcher v0.7.5.1
 
 - **存档自动备份**——每个实例的存档快照写入 `<实例>/world-backups/<世界>/<时间>.zip`（放在 `saves/` 之外，游戏和世界列表都看不到，也不会被误当成存档）。启动 Java 进程之前先跑一遍保护：修坏档、再为每个世界补一份快照；按「文件数 + 总大小 + 最新修改时间」算指纹，没变化就不重复压缩。默认每个世界保留 8 份、快照总量超过 4 GB 时从最旧的开始清理，单个世界大于设定阈值（默认 1024 MB）跳过自动快照，这些都能在 设置 → 启动与性能 里改。

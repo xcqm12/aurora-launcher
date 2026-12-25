@@ -44,6 +44,10 @@ pub struct LaunchContext {
     pub jvm_gc: String,
     pub extra_jvm_args: String,
     pub extra_game_args: String,
+    /// 内置 Java 运行时的缓存根目录（`<data>/runtime`），None 表示只用系统 Java。
+    pub runtime_root: Option<PathBuf>,
+    /// 运行时策略：auto | managed | off。
+    pub runtime_mode: String,
     /// 默认窗口尺寸与全屏（替换旧硬编码 854×480）。
     pub window_width: u32,
     pub window_height: u32,
@@ -161,6 +165,8 @@ struct VersionDownloads {
 struct JavaVersion {
     #[serde(rename = "majorVersion")]
     major_version: u32,
+    /// Mojang 的运行时组件名（java-runtime-delta 等），决定内置运行时取哪一份 JRE。
+    component: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -197,11 +203,11 @@ struct AssetObject {
     size: u64,
 }
 
-struct DownloadItem {
-    url: String,
-    path: PathBuf,
-    sha1: Option<String>,
-    size: u64,
+pub(crate) struct DownloadItem {
+    pub(crate) url: String,
+    pub(crate) path: PathBuf,
+    pub(crate) sha1: Option<String>,
+    pub(crate) size: u64,
 }
 
 fn merge_child(mut parent: VersionJson, child: VersionJson) -> VersionJson {
@@ -677,6 +683,17 @@ async fn download_streaming(
     Err(last_error)
 }
 
+/// 下载中的临时文件名。必须保留原始后缀：`with_extension` 会把 `bin/java.exe`
+/// 和 `bin/java.dll` 都映射成 `bin/java.aurora.part`，并行下载时先完成的一方
+/// rename 走临时文件，另一方就报 os error 2（内置运行时清单里正好有这 5 对同名文件）。
+fn part_path(target: &Path) -> PathBuf {
+    let name = target
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+    target.with_file_name(format!("{name}.aurora.part"))
+}
+
 async fn try_download_stream(
     client: &reqwest::Client,
     url: &str,
@@ -696,11 +713,11 @@ async fn try_download_stream(
             DownloadFail::Retryable(message)
         });
     }
-    let part_path = item.path.with_extension("aurora.part");
+    let part = part_path(&item.path);
     if let Some(parent) = item.path.parent() {
         fs::create_dir_all(parent).map_err(DownloadFail::from)?;
     }
-    let mut file = File::create(&part_path).map_err(|error| {
+    let mut file = File::create(&part).map_err(|error| {
         DownloadFail::Retryable(format!("写入失败：{error}"))
     })?;
     let mut hasher = Sha1::new();
@@ -720,17 +737,17 @@ async fn try_download_stream(
     }
     drop(file);
     if item.size > 0 && downloaded != item.size {
-        let _ = fs::remove_file(&part_path);
+        let _ = fs::remove_file(&part);
         return Err(DownloadFail::Retryable("文件大小校验失败".into()));
     }
     if let Some(expected) = &item.sha1 {
         let actual = hex::encode(hasher.finalize());
         if actual != expected.to_lowercase() {
-            let _ = fs::remove_file(&part_path);
+            let _ = fs::remove_file(&part);
             return Err(DownloadFail::Retryable("SHA-1 校验失败".into()));
         }
     }
-    fs::rename(&part_path, &item.path)
+    fs::rename(&part, &item.path)
         .map_err(|error| DownloadFail::Terminal(format!("写入失败：{error}")))?;
     Ok(())
 }
@@ -813,7 +830,7 @@ async fn download_one(
     ))
 }
 
-async fn download_all(
+pub(crate) async fn download_all(
     client: &reqwest::Client,
     items: Vec<DownloadItem>,
     source: &str,
@@ -912,7 +929,7 @@ fn extract_natives(
     Ok(())
 }
 
-fn java_major(path: &Path) -> Option<u32> {
+pub(crate) fn java_major(path: &Path) -> Option<u32> {
     let mut command = Command::new(path);
     command.arg("-version");
     hide_console(&mut command);
@@ -1297,7 +1314,69 @@ pub async fn prepare(
         .java
         .as_ref()
         .map(|path| path.to_string_lossy().to_string());
-    let java_path = find_java(java_preferred.as_deref(), required_java)?;
+    // 版本 JSON 的 javaVersion.component 决定取哪一份官方运行时；缺失时
+    // 按主版本猜（老版本的 JSON 里没写组件名）。
+    let runtime_component = version
+        .java_version
+        .as_ref()
+        .and_then(|value| value.component.clone())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| crate::runtime::component_for_major(required_java).to_string());
+    let mode = crate::runtime::normalize_runtime_mode(&ctx.runtime_mode);
+    // 用户在实例里手动指定过 Java 时不抢方向盘，其余情况才按策略走内置运行时。
+    let mut preferred = java_preferred.clone();
+    if java_preferred.is_none() && mode == crate::runtime::RuntimeMode::Managed {
+        if let Some(root) = ctx.runtime_root.as_deref() {
+            match crate::runtime::ensure_java(
+                root,
+                &ctx.proxy,
+                &effective_source,
+                &runtime_component,
+                required_java,
+                report,
+            )
+            .await
+            {
+                Ok(java) => preferred = Some(java.to_string_lossy().to_string()),
+                Err(error) => report(&format!("内置运行时不可用（{error}），改用系统 Java…")),
+            }
+        }
+    }
+    let java_path = match find_java(preferred.as_deref(), required_java) {
+        Ok(path) => path,
+        Err(error) => {
+            let Some(root) = ctx.runtime_root.as_deref() else {
+                return Err(error);
+            };
+            if java_preferred.is_some() || mode == crate::runtime::RuntimeMode::Off {
+                return Err(error);
+            }
+            report(&format!(
+                "系统 Java 不满足要求（{error}），尝试下载内置运行时 {runtime_component}…"
+            ));
+            let java = match crate::runtime::ensure_java(
+                root,
+                &ctx.proxy,
+                &effective_source,
+                &runtime_component,
+                required_java,
+                report,
+            )
+            .await
+            {
+                Ok(java) => java,
+                // 内置运行时下载失败（无网、镜像抽风、被安全软件拦截等）时，
+                // 退回原来的提示，让用户看到「装 Java 17/21」这条可操作的路。
+                Err(fallback) => {
+                    report(&format!("内置运行时不可用（{fallback}）"));
+                    return Err(error);
+                }
+            };
+            find_java(Some(&java.to_string_lossy()), required_java).map_err(|_| {
+                format!("内置运行时已下载但未能通过 Java {required_java} 校验，请在设置里改用系统 Java")
+            })?
+        }
+    };
     report(&format!(
         "使用 Java {}：{}",
         required_java,
@@ -1822,6 +1901,23 @@ pub async fn smoke(ctx: &LaunchContext, seconds: u64) -> Result<String, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn part_paths_stay_unique_per_target() {
+        // 官方运行时清单里 java.exe / java.dll 这类同主名文件会并行下载，
+        // 临时名若替换掉原后缀就会撞车（先完成的一方 rename 走，另一方 error 2）。
+        let dir = PathBuf::from("runtime/bin");
+        let exe = part_path(&dir.join("java.exe"));
+        let dll = part_path(&dir.join("java.dll"));
+        assert_ne!(exe, dll);
+        assert_eq!(exe.file_name().unwrap().to_string_lossy(), "java.exe.aurora.part");
+        assert_eq!(dll.file_name().unwrap().to_string_lossy(), "java.dll.aurora.part");
+        // 无后缀文件也要有稳定临时名。
+        assert_eq!(
+            part_path(&PathBuf::from("objects/cd/cd1234")).file_name().unwrap().to_string_lossy(),
+            "cd1234.aurora.part"
+        );
+    }
 
     #[test]
     fn gc_presets_follow_settings_and_java() {

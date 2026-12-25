@@ -11,6 +11,7 @@ mod music;
 mod multiplayer;
 mod packs;
 mod playlists;
+mod runtime;
 mod update;
 mod yggdrasil;
 mod worlds;
@@ -132,6 +133,13 @@ pub(crate) struct AppSettings {
     /// 检测到崩档时自动回退到最近快照。
     #[serde(default = "default_true")]
     pub(crate) world_rollback_auto: bool,
+    /// 内置 Java 运行时策略：auto（缺 Java 时自动下载，默认）| managed（始终优先内置）| off（只用系统 Java）。
+    #[serde(default = "default_runtime_mode")]
+    pub(crate) runtime_mode: String,
+}
+
+fn default_runtime_mode() -> String {
+    "auto".into()
 }
 
 fn default_world_keep() -> u32 {
@@ -193,6 +201,7 @@ impl Default for AppSettings {
             world_backup_keep: 8,
             world_backup_max_mb: 1024,
             world_rollback_auto: true,
+            runtime_mode: "auto".into(),
         }
     }
 }
@@ -358,7 +367,7 @@ pub(crate) fn write_settings(app: &tauri::AppHandle, settings: &AppSettings) -> 
     fs::rename(tmp, path).map_err(|e| e.to_string())
 }
 
-fn normalized_proxy(value: &str) -> Result<String, String> {
+pub(crate) fn normalized_proxy(value: &str) -> Result<String, String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Ok(String::new());
@@ -4547,6 +4556,10 @@ fn save_settings(app: tauri::AppHandle, settings: AppSettings) -> Result<(), Str
         world_backup_keep: settings.world_backup_keep.clamp(1, 50),
         world_backup_max_mb: settings.world_backup_max_mb.clamp(16, 262_144),
         world_rollback_auto: settings.world_rollback_auto,
+        runtime_mode: runtime::runtime_mode_value(runtime::normalize_runtime_mode(
+            &settings.runtime_mode,
+        ))
+        .to_string(),
     };
     // 先把带新 data_dir 指针的引导配置写回默认位置，使 data_dir() 立即
     // 指向新目录；然后把旧目录里的数据复制过去（保留原件作备份）。
@@ -6542,6 +6555,8 @@ async fn launch_instance_inner(
         window_width: settings.window_width.clamp(100, 7680),
         window_height: settings.window_height.clamp(100, 4320),
         fullscreen: settings.window_fullscreen,
+        runtime_root: Some(data_dir(&app)?.join("runtime")),
+        runtime_mode: settings.runtime_mode.clone(),
     };
     state.set_status(&instance_id, "preparing");
     state.push_log(&instance_id, "[Aurora] 开始准备启动文件");
@@ -7088,6 +7103,8 @@ pub fn smoke_launch(
         window_width: 854,
         window_height: 480,
         fullscreen: false,
+        runtime_root: None,
+        runtime_mode: "auto".into(),
     };
     let result = tauri::async_runtime::block_on(launch::smoke(&context, seconds));
     result
@@ -8423,6 +8440,9 @@ pub fn run() {
             content::instance_image_preview,
             content::instance_save_open,
             worlds::instance_world_backups,
+            runtime::runtime_status,
+            runtime::runtime_install,
+            runtime::runtime_remove,
             worlds::instance_world_backup_now,
             worlds::instance_world_restore,
             worlds::instance_world_repair,

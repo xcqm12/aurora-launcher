@@ -41,7 +41,7 @@ MC百科中文名解析代理服务是 Aurora 启动器搜索模组时的运行�
 
 Redis 已要求鉴权：密码优先来自环境变量 `MCMOD_REDIS_PASS`，否则读取配置文件目录中的 `/etc/mcmod-search/redis.pass`（该文件权限应为 root:mcmod，模式 0640）。没有密码时回退为无密码老行为。鉴权失败会进入熔断状态，不再反复重连刷屏，并把诊断信息写入 `sys.stderr`。
 
-服务的主解释器是 Python 3，但 shebang 与代码分支仍保持对 Python 2.7 的兼容，以便旧版镜像回滚时能用 `python2` 拉起同一份进程逻辑。所有 RESP 报文都以字节长度拼接，并以 UTF-8 读写文件和表单参数。
+服务只以 Python 3 运行（shebang 是 `#!/usr/bin/env python3`，45 上的 systemd 也写死 `/usr/bin/python3`），但脚本保留了 `sys.version_info` 分支（`PY3` 常量及其 `else` 路径），所以整份进程逻辑在只有 2.7 的旧镜像上仍可手动用 `python2` 拉起。所有 RESP 报文都以字节长度拼接，并以 UTF-8 读写文件和表单参数。
 
 ## 项目结构
 

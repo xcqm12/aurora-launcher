@@ -173,11 +173,13 @@ flowchart TD
 
 `write_atomic` 的实现约定是：**先写同名的 `.aurora.part` 文件，再 `rename` 覆盖目标**。`rename` 前文件不可见，避免读半截数据。
 
-在启动管线的 `try_download_stream` 中，临时文件命名为 `item.path.with_extension("aurora.part")`，即 `<target>.aurora.part`；校验通过后执行 `fs::rename(&part_path, &item.path)` 使其可见。这是「无半成品落盘」的关键保证。
+在启动管线的 `try_download_stream` 中，临时文件由 `part_path()` 生成：**保留原后缀再追加**，即 `bin/java.exe` → `bin/java.exe.aurora.part`；校验通过后执行 `fs::rename(&part, &item.path)` 使其可见。这是「无半成品落盘」的关键保证。
+
+命名不能图省事用 `path.with_extension("aurora.part")`。`with_extension` 会**替换**掉原后缀，于是同一目录下同主名不同后缀的文件（`bin/java.exe` 与 `bin/java.dll`）映射到同一个临时名：`download_all` 是并发的，先完成的一方把临时文件 rename 走了，另一方就在 `fs::rename` 处拿到 `os error 2`；更坏的情况是两路字节流往同一个句柄路径交替写入，落盘的 DLL 内容损坏，Java 报 `Unable to load native library`。这个坑是内置运行时清单（含 5 对同主名文件）踩出来的，见 [runtime.rs](file://src-tauri/src/runtime.rs)；回归用例是 `launch.rs` 的 `part_paths_stay_unique_per_target`。资源管线 `try_download_resource` 的断点续传仍以 `<target>.aurora.part` 为约定，那边是单目标串行写入，不存在同名竞争。
 
 **本节来源**
-- [lib.rs:1996-2000](file://src-tauri/src/lib.rs#L1996-L2000)
-- [launch.rs:700-730](file://src-tauri/src/launch.rs#L700-L730)
+- [lib.rs:2163-2167](file://src-tauri/src/lib.rs#L2163-L2167)
+- [launch.rs:686-754](file://src-tauri/src/launch.rs#L686-L754)
 
 ## 架构总览
 
@@ -227,9 +229,9 @@ sequenceDiagram
 
 1. 发起 `GET` 请求；
 2. 状态码非 2xx 时区分：`4xx` 标记为 **Terminal**（终止重试），其他为 **Retryable**；
-3. 以 `item.path.with_extension("aurora.part")` 打开临时文件；
+3. 以 `part_path(&item.path)`（`<原文件名>.aurora.part`，保留原后缀）打开临时文件，必要时先 `create_dir_all(parent)`；
 4. 创建 `Sha1::new()`，逐块调用 `hasher.update(&chunk)` 并同时写入文件；
-5. 流结束后检查 `size` 与 `sha1`，任一不符则 `fs::remove_file(&part_path)` 删除残片并返回 `Retryable`；
+5. 流结束后检查 `size` 与 `sha1`，任一不符则 `fs::remove_file(&part)` 删除残片并返回 `Retryable`；
 6. 全部通过后 `fs::rename` 原子落盘。
 
 `download_streaming` 在外层包裹三层尝试，每次之间执行 `600ms × attempt` 的线性退避；`DownloadFail::Retryable` 会收集错误信息并在穷尽后向上返回。

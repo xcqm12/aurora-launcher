@@ -850,9 +850,12 @@ mod tests {
 
     #[test]
     fn marker_roundtrip_and_listing() {
+        // 删除路径固定走当前平台目录（`remove_component` 不接 os 参数），
+        // 所以用例里的 os 键也必须跟着宿主平台走，否则 Linux CI 上找不到目录。
+        let os = current_os_key().expect("受支持平台上应能取到 os 键");
         let root = std::env::temp_dir().join(format!("aurora-runtime-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        let dir = component_dir(&root, "windows-x64", "java-runtime-gamma", "17.0.21.1-1");
+        let dir = component_dir(&root, os, "java-runtime-gamma", "17.0.21.1-1");
         fs::create_dir_all(dir.join("bin")).unwrap();
         let java = dir.join("bin").join(java_bin_name());
         fs::write(&java, "fake").unwrap();
@@ -866,13 +869,13 @@ mod tests {
             installed_at: 1_700_000_000,
         };
         write_marker(&dir, &marker).unwrap();
-        let (found, found_marker) = installed_dir(&root, "windows-x64", "java-runtime-gamma").unwrap();
+        let (found, found_marker) = installed_dir(&root, os, "java-runtime-gamma").unwrap();
         assert_eq!(found, dir);
         assert_eq!(found_marker.major, 17);
         assert_eq!(found_marker.files, 402);
         // 标记损坏/缺 java 时不被认成已安装，但仍能删掉残留目录。
         fs::write(marker_path(&dir), "{ not json").unwrap();
-        assert!(installed_dir(&root, "windows-x64", "java-runtime-gamma").is_none());
+        assert!(installed_dir(&root, os, "java-runtime-gamma").is_none());
         assert_eq!(list_installed(&root).len(), 0);
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let freed = runtime

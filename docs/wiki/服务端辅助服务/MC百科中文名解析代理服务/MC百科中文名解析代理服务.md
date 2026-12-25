@@ -1,13 +1,15 @@
 # MC百科中文名解析代理服务
 
-<cite>
+
 **本文档引用的文件**
-- [scripts/mcmod-search-proxy.py](file://scripts/mcmod-search-proxy.py)
-- [scripts/build-mcmod-db.py](file://scripts/build-mcmod-db.py)
-- [scripts/sync-mcmod-db.py](file://scripts/sync-mcmod-db.py)
-- [scripts/mcmod-name-seed.json](file://scripts/mcmod-name-seed.json)
-- [scripts/mcmod-search.service](file://scripts/mcmod-search.service)
-</cite>
+
+- [scripts/mcmod-search-proxy.py](../../scripts/mcmod-search-proxy.py)
+- [scripts/build-mcmod-db.py](../../scripts/build-mcmod-db.py)
+- [scripts/sync-mcmod-db.py](../../scripts/sync-mcmod-db.py)
+- [scripts/mcmod-name-seed.json](../../scripts/mcmod-name-seed.json)
+- [scripts/mcmod-search.service](../../scripts/mcmod-search.service)
+
+
 
 ## 目录
 1. [简介](#简介)
@@ -30,12 +32,12 @@ MC百科中文名解析代理服务是 Aurora 启动器搜索模组时的运行�
 
 1. **种子库快速命中**：本地维护一份 `mcmod-name-seed.json`，收录知名模组、整合包、材质包等常见条目的中英文映射，用于稳定命中长尾中文词根。
 2. **MC百科实时回填**：当种子库不足时，按页抓取 MC百科搜索结果页，提取带英文名的条目做精准反查。
-   ⚠ 45.205.23.64 的出口 IP 自 2026-12-08 起被 MC百科防火墙封禁。封禁页仍是
-   HTTP 200（约 640 字节，含「已被系统封禁」），而 `fetch_search()` 不判断内容，
-   直接把正文交给 `parse_names()` 解析——页面上没有结果锚点，于是返回 0 条，
-   长尾查询只剩种子命中、`source` 落为 `none`（抓取脚本 `sync-mcmod-db.py` 才
-   会显式识别封禁标记并退出）。恢复方式是把出口换到未被封禁的机器（中文名库的
-   抓取已经改到 154.222.28.228 上跑）。
+   ⚠ 该回填在 45.205.23.64 上目前是失效的：这台机器的出口 IP 自 2026-12-08 起被
+   MC百科防火墙封禁。封禁页仍是 HTTP 200（约 640 字节，含「已被系统封禁」），而
+   `fetch_search()` 不判断正文，直接把返回体交给 `parse_names()` 解析——页面上没有
+   结果锚点，于是解析出 0 条，长尾查询只剩种子命中、`source` 落为 `none`（抓取脚本
+   `sync-mcmod-db.py` 才会显式识别封禁标记并退出）。中文名库的抓取已改到未被封禁的
+   154.222.28.228 上跑，`/resolve` 若要恢复实时回填同样需要换出口。
 
 在可用性与性能方面，服务同时使用 Redis 与磁盘缓存：Redis 作为主层承担加速和持久化职责，连接失败一律静默降级到本地 JSON 文件缓存，不阻断请求；同时 Cookie `MCMOD_SEED` 会双写 Redis 与本地文件，保证服务重启后登录态不丢失。为避免单个慢邻居拖垮整个进程，`MiniRedis._connect` 使用了显式的 `timeout=2`：连接建立最多等待 2 秒，一旦超时就复位套接字并走磁盘分支，下一次请求还会重新尝试。
 
@@ -83,9 +85,10 @@ graph TB
 ```
 
 **图表来源**
-- [scripts/mcmod-search-proxy.py:1-40](file://scripts/mcmod-search-proxy.py#L1-L40)
-- [scripts/mcmod-search-proxy.py:350-414](file://scripts/mcmod-search-proxy.py#L350-L414)
-- [scripts/mcmod-search.service:1-27](file://scripts/mcmod-search.service#L1-L27)
+
+- [scripts/mcmod-search-proxy.py:1-40](../../scripts/mcmod-search-proxy.py#L1-L40)
+- [scripts/mcmod-search-proxy.py:350-414](../../scripts/mcmod-search-proxy.py#L350-L414)
+- [scripts/mcmod-search.service:1-27](../../scripts/mcmod-search.service#L1-L27)
 
 ## 核心组件
 
@@ -101,8 +104,9 @@ graph TB
 该端口不是对外直暴露的监听面，而是由 nginx 统一转发。若操作系统无法绑定地址和端口，启动即失败并由 systemd 自动重启。进程启动时会打印当前解释器版本、绑定地址与 Redis 是否启用鉴权，便于判断实际运行环境。
 
 **节内引用**
-- [scripts/mcmod-search-proxy.py:415-419](file://scripts/mcmod-search-proxy.py#L415-L419)
-- [scripts/mcmod-search-proxy.py:59-74](file://scripts/mcmod-search-proxy.py#L59-L74)
+
+- [scripts/mcmod-search-proxy.py:415-419](../../scripts/mcmod-search-proxy.py#L415-L419)
+- [scripts/mcmod-search-proxy.py:59-74](../../scripts/mcmod-search-proxy.py#L59-L74)
 
 ### HTTP 接口
 
@@ -139,8 +143,9 @@ graph TB
 响应内容类型为 `text/html; charset=utf-8`。当上游返回的页面不含 `/class/` 片段时，服务会返回一个最小 HTML 占位体，而不是向客户端透串异常信息。会话 Cookie `MCMOD_SEED` 会通过响应头保持给调用方。
 
 **节内引用**
-- [scripts/mcmod-search-proxy.py:350-414](file://scripts/mcmod-search-proxy.py#L350-L414)
-- [scripts/mcmod-search-proxy.py:237-340](file://scripts/mcmod-search-proxy.py#L237-L340)
+
+- [scripts/mcmod-search-proxy.py:350-414](../../scripts/mcmod-search-proxy.py#L350-L414)
+- [scripts/mcmod-search-proxy.py:237-340](../../scripts/mcmod-search-proxy.py#L237-L340)
 
 ### 数据存储与访问
 
@@ -178,11 +183,13 @@ flowchart TD
 ```
 
 **图表来源**
-- [scripts/mcmod-search-proxy.py:43-117](file://scripts/mcmod-search-proxy.py#L43-L117)
-- [scripts/mcmod-search-proxy.py:95-117](file://scripts/mcmod-search-proxy.py#L95-L117)
+
+- [scripts/mcmod-search-proxy.py:43-117](../../scripts/mcmod-search-proxy.py#L43-L117)
+- [scripts/mcmod-search-proxy.py:95-117](../../scripts/mcmod-search-proxy.py#L95-L117)
 
 **节内引用**
-- [scripts/mcmod-search-proxy.py:43-138](file://scripts/mcmod-search-proxy.py#L43-L138)
+
+- [scripts/mcmod-search-proxy.py:43-138](../../scripts/mcmod-search-proxy.py#L43-L138)
 
 #### 磁盘缓存
 
@@ -195,8 +202,9 @@ flowchart TD
 TTL 为 24 小时。读缓存时先用 `os.stat` 检查修改时间，再读取并解析 JSON。
 
 **节内引用**
-- [scripts/mcmod-search-proxy.py:75-78](file://scripts/mcmod-search-proxy.py#L75-L78)
-- [scripts/mcmod-search-proxy.py:148-155](file://scripts/mcmod-search-proxy.py#L148-L155)
+
+- [scripts/mcmod-search-proxy.py:75-78](../../scripts/mcmod-search-proxy.py#L75-L78)
+- [scripts/mcmod-search-proxy.py:148-155](../../scripts/mcmod-search-proxy.py#L148-L155)
 
 #### Cookie 持久化
 
@@ -205,7 +213,8 @@ Cookie 键名在 Redis 侧为 `mcmseed`，本地文件名为 `MCMOD_SEED`，文�
 这个顺序意味着：**最近一次的在线写入会覆盖磁盘旧值，从而避免 Redis 恢复后读到陈旧会话。**
 
 **节内引用**
-- [scripts/mcmod-search-proxy.py:157-184](file://scripts/mcmod-search-proxy.py#L157-L184)
+
+- [scripts/mcmod-search-proxy.py:157-184](../../scripts/mcmod-search-proxy.py#L157-L184)
 
 ### 数据源与匹配策略
 
@@ -226,9 +235,10 @@ Cookie 键名在 Redis 侧为 `mcmseed`，本地文件名为 `MCMOD_SEED`，文�
 当 `kind` 不为空时，只保留类型相同的条目。
 
 **节内引用**
-- [scripts/mcmod-search-proxy.py:120-147](file://scripts/mcmod-search-proxy.py#L120-L147)
-- [scripts/mcmod-search-proxy.py:166-173](file://scripts/mcmod-search-proxy.py#L166-L173)
-- [scripts/mcmod-name-seed.json:1-10](file://scripts/mcmod-name-seed.json#L1-L10)
+
+- [scripts/mcmod-search-proxy.py:120-147](../../scripts/mcmod-search-proxy.py#L120-L147)
+- [scripts/mcmod-search-proxy.py:166-173](../../scripts/mcmod-search-proxy.py#L166-L173)
+- [scripts/mcmod-name-seed.json:1-10](../../scripts/mcmod-name-seed.json#L1-L10)
 
 #### MC百科搜索页回填
 
@@ -255,8 +265,9 @@ Cookie 键名在 Redis 侧为 `mcmseed`，本地文件名为 `MCMOD_SEED`，文�
 返回后还会按“结尾优先 → 前缀优先 → 其他”排序，并加入长度作为次排序关键字，使更接近完整名称的词条排得更靠前。
 
 **节内引用**
-- [scripts/mcmod-search-proxy.py:27-30](file://scripts/mcmod-search-proxy.py#L27-L30)
-- [scripts/mcmod-search-proxy.py:186-235](file://scripts/mcmod-search-proxy.py#L186-L235)
+
+- [scripts/mcmod-search-proxy.py:27-30](../../scripts/mcmod-search-proxy.py#L27-L30)
+- [scripts/mcmod-search-proxy.py:186-235](../../scripts/mcmod-search-proxy.py#L186-L235)
 
 ### 主匹配流程 resolve
 
@@ -286,7 +297,8 @@ flowchart TD
 ```
 
 **图表来源**
-- [scripts/mcmod-search-proxy.py:237-290](file://scripts/mcmod-search-proxy.py#L237-L290)
+
+- [scripts/mcmod-search-proxy.py:237-290](../../scripts/mcmod-search-proxy.py#L237-L290)
 
 关键点：
 
@@ -296,7 +308,8 @@ flowchart TD
 - 未产生结果时仍然返回 `source` 为 `none`，让调用端区分“无结果”和“缓存不存在”。
 
 **节内引用**
-- [scripts/mcmod-search-proxy.py:237-290](file://scripts/mcmod-search-proxy.py#L237-L290)
+
+- [scripts/mcmod-search-proxy.py:237-290](../../scripts/mcmod-search-proxy.py#L237-L290)
 
 ## 架构总览
 
@@ -345,8 +358,9 @@ graph LR
 ```
 
 **图表来源**
-- [scripts/mcmod-search-proxy.py:17-30](file://scripts/mcmod-search-proxy.py#L17-L30)
-- [scripts/mcmod-search-proxy.py:237-419](file://scripts/mcmod-search-proxy.py#L237-L419)
+
+- [scripts/mcmod-search-proxy.py:17-30](../../scripts/mcmod-search-proxy.py#L17-L30)
+- [scripts/mcmod-search-proxy.py:237-419](../../scripts/mcmod-search-proxy.py#L237-L419)
 
 ## 详细组件分析
 
@@ -393,11 +407,13 @@ sequenceDiagram
 ```
 
 **图表来源**
-- [scripts/mcmod-search-proxy.py:350-414](file://scripts/mcmod-search-proxy.py#L350-L414)
-- [scripts/mcmod-search-proxy.py:237-290](file://scripts/mcmod-search-proxy.py#L237-L290)
+
+- [scripts/mcmod-search-proxy.py:350-414](../../scripts/mcmod-search-proxy.py#L350-L414)
+- [scripts/mcmod-search-proxy.py:237-290](../../scripts/mcmod-search-proxy.py#L237-L290)
 
 **节内引用**
-- [scripts/mcmod-search-proxy.py:350-414](file://scripts/mcmod-search-proxy.py#L350-L414)
+
+- [scripts/mcmod-search-proxy.py:350-414](../../scripts/mcmod-search-proxy.py#L350-L414)
 
 ### Cookie 维持流程
 
@@ -421,11 +437,13 @@ stateDiagram-v2
 ```
 
 **图表来源**
-- [scripts/mcmod-search-proxy.py:157-184](file://scripts/mcmod-search-proxy.py#L157-L184)
-- [scripts/mcmod-search-proxy.py:237-290](file://scripts/mcmod-search-proxy.py#L237-L290)
+
+- [scripts/mcmod-search-proxy.py:157-184](../../scripts/mcmod-search-proxy.py#L157-L184)
+- [scripts/mcmod-search-proxy.py:237-290](../../scripts/mcmod-search-proxy.py#L237-L290)
 
 **节内引用**
-- [scripts/mcmod-search-proxy.py:157-184](file://scripts/mcmod-search-proxy.py#L157-L184)
+
+- [scripts/mcmod-search-proxy.py:157-184](../../scripts/mcmod-search-proxy.py#L157-L184)
 
 ### 双层缓存失效机制
 
@@ -442,9 +460,10 @@ stateDiagram-v2
 要主动清除某次查询的命中，可按查询词构造磁盘文件名删除；Redis 侧只能由管理员在 CLI 上 `DEL r:<kind>:<query>`，或者整体 flush。注意 `KEYS r:*` 在大数据库可能造成阻塞，建议按需限定。
 
 **节内引用**
-- [scripts/mcmod-search-proxy.py:120-138](file://scripts/mcmod-search-proxy.py#L120-L138)
-- [scripts/mcmod-search-proxy.py:148-155](file://scripts/mcmod-search-proxy.py#L148-L155)
-- [scripts/mcmod-search-proxy.py:260-273](file://scripts/mcmod-search-proxy.py#L260-L273)
+
+- [scripts/mcmod-search-proxy.py:120-138](../../scripts/mcmod-search-proxy.py#L120-L138)
+- [scripts/mcmod-search-proxy.py:148-155](../../scripts/mcmod-search-proxy.py#L148-L155)
+- [scripts/mcmod-search-proxy.py:260-273](../../scripts/mcmod-search-proxy.py#L260-L273)
 
 ### 配套数据构建脚本
 
@@ -465,8 +484,9 @@ stateDiagram-v2
 两种脚本都遵循相似原则：网络抖动重试、页面数量从第一页推断、标题中的 `[标签]` 前缀会被剔除、不包含中日韩字符的标题不参与索引。
 
 **节内引用**
-- [scripts/build-mcmod-db.py:1-127](file://scripts/build-mcmod-db.py#L1-L127)
-- [scripts/sync-mcmod-db.py:1-200](file://scripts/sync-mcmod-db.py#L1-L200)
+
+- [scripts/build-mcmod-db.py:1-127](../../scripts/build-mcmod-db.py#L1-L127)
+- [scripts/sync-mcmod-db.py:1-200](../../scripts/sync-mcmod-db.py#L1-L200)
 
 ## 依赖关系分析
 
@@ -493,10 +513,11 @@ graph TB
 ```
 
 **图表来源**
-- [scripts/mcmod-search.service:1-27](file://scripts/mcmod-search.service#L1-L27)
-- [scripts/mcmod-search-proxy.py:1-30](file://scripts/mcmod-search-proxy.py#L1-L30)
-- [scripts/build-mcmod-db.py:1-40](file://scripts/build-mcmod-db.py#L1-L40)
-- [scripts/sync-mcmod-db.py:1-30](file://scripts/sync-mcmod-db.py#L1-L30)
+
+- [scripts/mcmod-search.service:1-27](../../scripts/mcmod-search.service#L1-L27)
+- [scripts/mcmod-search-proxy.py:1-30](../../scripts/mcmod-search-proxy.py#L1-L30)
+- [scripts/build-mcmod-db.py:1-40](../../scripts/build-mcmod-db.py#L1-L40)
+- [scripts/sync-mcmod-db.py:1-30](../../scripts/sync-mcmod-db.py#L1-L30)
 
 耦合关系可以归纳为：
 
@@ -506,8 +527,9 @@ graph TB
 - `Proxy` 不引入 HTTP 框架、ORM 或爬虫框架，全部逻辑基于标准库，降低运行时依赖风险。
 
 **节内引用**
-- [scripts/mcmod-search-proxy.py:20-32](file://scripts/mcmod-search-proxy.py#L20-L32)
-- [scripts/mcmod-search-proxy.py:43-117](file://scripts/mcmod-search-proxy.py#L43-L117)
+
+- [scripts/mcmod-search-proxy.py:20-32](../../scripts/mcmod-search-proxy.py#L20-L32)
+- [scripts/mcmod-search-proxy.py:43-117](../../scripts/mcmod-search-proxy.py#L43-L117)
 
 ## 性能与限流
 
@@ -529,9 +551,10 @@ graph TB
 进程还受到 systemd 的 `MemoryLimit=256M` 约束，配合 `NoNewPrivileges=yes`、`PrivateTmp=yes`、`PrivateDevices=yes` 与 `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`，把潜在的攻击面和资源占用限制在无特权的隔离上下文内。
 
 **节内引用**
-- [scripts/mcmod-search-proxy.py:95-117](file://scripts/mcmod-search-proxy.py#L95-L117)
-- [scripts/mcmod-search-proxy.py:23-30](file://scripts/mcmod-search-proxy.py#L23-L30)
-- [scripts/mcmod-search.service:1-27](file://scripts/mcmod-search.service#L1-L27)
+
+- [scripts/mcmod-search-proxy.py:95-117](../../scripts/mcmod-search-proxy.py#L95-L117)
+- [scripts/mcmod-search-proxy.py:23-30](../../scripts/mcmod-search-proxy.py#L23-L30)
+- [scripts/mcmod-search.service:1-27](../../scripts/mcmod-search.service#L1-L27)
 
 ## 部署与运维
 
@@ -555,7 +578,8 @@ systemd 单元现在以独立用户 `User=mcmod`、`Group=mcmod` 运行，不再
 启用并开机自启后，可用 `systemctl status mcmod-search` 查看运行状态，用 `journalctl -u mcmod-search` 查看标准错误日志。
 
 **节内引用**
-- [scripts/mcmod-search.service:1-27](file://scripts/mcmod-search.service#L1-L27)
+
+- [scripts/mcmod-search.service:1-27](../../scripts/mcmod-search.service#L1-L27)
 
 ### 环境变量与可配置项
 
@@ -573,7 +597,8 @@ systemd 单元现在以独立用户 `User=mcmod`、`Group=mcmod` 运行，不再
 密码加载优先读取 `MCMOD_REDIS_PASS`，为空时再读取 `REDIS_PASS_FILE` 指定的文件；IO 异常视为空值，走无密码的老行为。这样做的好处是调试或紧急切换时可以绕过配置文件，而不改磁盘状态。
 
 **节内引用**
-- [scripts/mcmod-search-proxy.py:59-94](file://scripts/mcmod-search-proxy.py#L59-L94)
+
+- [scripts/mcmod-search-proxy.py:59-94](../../scripts/mcmod-search-proxy.py#L59-L94)
 
 ### nginx 反代
 
@@ -589,7 +614,8 @@ systemd 单元现在以独立用户 `User=mcmod`、`Group=mcmod` 运行，不再
 3. 响应头已设置跨域开放，如果生产环境有额外网关，请在该网关层补充鉴权与限流。
 
 **节内引用**
-- [server/mcdles-proxy-locations.conf:1-60](file://server/mcdles-proxy-locations.conf#L1-L60)
+
+- [server/mcdles-proxy-locations.conf:1-60](../../server/mcdles-proxy-locations.conf#L1-L60)
 
 ### 数据准备
 
@@ -599,8 +625,9 @@ systemd 单元现在以独立用户 `User=mcmod`、`Group=mcmod` 运行，不再
 4. 若启用 Redis 鉴权，请提前创建密码文件并按 root:mcmod 0640 授权，避免其他用户读到 `MCMOD_SEED` 登录凭证。
 
 **节内引用**
-- [scripts/mcmod-search-proxy.py:140-145](file://scripts/mcmod-search-proxy.py#L140-L145)
-- [scripts/sync-mcmod-db.py:180-202](file://scripts/sync-mcmod-db.py#L180-L202)
+
+- [scripts/mcmod-search-proxy.py:140-145](../../scripts/mcmod-search-proxy.py#L140-L145)
+- [scripts/sync-mcmod-db.py:180-202](../../scripts/sync-mcmod-db.py#L180-202)
 
 ## 故障排查
 
@@ -622,12 +649,13 @@ systemd 单元现在以独立用户 `User=mcmod`、`Group=mcmod` 运行，不再
 日志本身只是格式化后的普通文本，由 `log_message` 写成 `mcmod-proxy:` 前缀后输出到标准错误。因此 `journalctl -u mcmod-search` 即可完整看到请求详情。服务启动时会打印解释器版本、监听地址、Redis 主机端口与是否已启用鉴权，种子条目数也会一并输出。若希望长期留存，建议由 systemd `StandardError=journal` 配合 logrotate，或把服务改为 stdout 输出并交由 journald 统一管理。
 
 **节内引用**
-- [scripts/mcmod-search-proxy.py:406-414](file://scripts/mcmod-search-proxy.py#L406-L414)
-- [scripts/mcmod-search-proxy.py:495-513](file://scripts/mcmod-search-proxy.py#L495-L513)
+
+- [scripts/mcmod-search-proxy.py:406-414](../../scripts/mcmod-search-proxy.py#L406-L414)
+- [scripts/mcmod-search-proxy.py:495-513](../../scripts/mcmod-search-proxy.py#L495-L513)
 
 ## 结论
 
-MC百科中文名解析代理服务是一个边界清晰、依赖极简的 Python 运行时桥接层。它用种子库提供确定性短链命中，用 MC百科搜索页补全长尾场景，并用 Redis 与磁盘的双层缓存平衡速度与可用性问题。设计上明确把 Redis 定位为加速与持久化工件，因此单机运行、副本重建甚至 Redis 宕机都不会导致服务整体不可用；`_connect` 中的 2 秒超时进一步避免了慢邻居拖死服务器；新增的 AUTH 鉴权还能防止被攻击者横向利用本机缓存会话。
+MC百科中文名解析代理服务是一个边界清晰、依赖极简的 Python 运行时桥接层。它用种子库提供确定性短链命中，用 MC百科搜索页补全长尾场景（45 出口被封禁期间这层只剩种子命中），并用 Redis 与磁盘的双层缓存平衡速度与可用性问题。设计上明确把 Redis 定位为加速与持久化工件，因此单机运行、副本重建甚至 Redis 宕机都不会导致服务整体不可用；`_connect` 中的 2 秒超时进一步避免了慢邻居拖死服务器；新增的 AUTH 鉴权还能防止被攻击者横向利用本机缓存会话。
 
 当前运维重点有三项基础保障：nginx 层并发限流、MC百科站点的访问成功率，以及 Redis 与本地缓存目录的可靠性。配合独立的 `mcmod` 用户、受限地址族和内存上限，整套运行上下文把特权面压到了完成这一职责所需的最低水平。
 
@@ -717,7 +745,8 @@ journalctl -u mcmod-search -f
 服务退出码异常时会记录标准错误，包括 urllib、socket、gzip 与 AUTH 相关异常。日志格式以 `mcmod-proxy:` 开头，便于 grep 筛选；服务启动行的最后部分会写明当前使用的解释器、监听地址与 Redis 鉴权状态。
 
 **节内引用**
-- [scripts/mcmod-search-proxy.py:237-290](file://scripts/mcmod-search-proxy.py#L237-L290)
-- [scripts/mcmod-search-proxy.py:350-414](file://scripts/mcmod-search-proxy.py#L350-L414)
-- [scripts/mcmod-search-proxy.py:495-513](file://scripts/mcmod-search-proxy.py#L495-L513)
-- [scripts/mcmod-search.service:1-27](file://scripts/mcmod-search.service#L1-L27)
+
+- [scripts/mcmod-search-proxy.py:237-290](../../scripts/mcmod-search-proxy.py#L237-L290)
+- [scripts/mcmod-search-proxy.py:350-414](../../scripts/mcmod-search-proxy.py#L350-L414)
+- [scripts/mcmod-search-proxy.py:495-513](../../scripts/mcmod-search-proxy.py#L495-L513)
+- [scripts/mcmod-search.service:1-27](../../scripts/mcmod-search.service#L1-L27)

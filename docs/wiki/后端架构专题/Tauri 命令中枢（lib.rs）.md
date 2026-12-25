@@ -12,7 +12,7 @@
 - [changelog.rs](../../src-tauri/src/changelog.rs)
 - [content.rs](../../src-tauri/src/content.rs)
 - [launch.rs](../../src-tauri/src/launch.rs)
-- [lyrics.rs](../../src-tauri/src/lyrics.rs)
+- [lyrics.rs](../../src/tauri/src/lyrics.rs)
 - [moddb.rs](../../src-tauri/src/moddb.rs)
 - [music.rs](../../src-tauri/src/music.rs)
 - [multiplayer.rs](../../src-tauri/src/multiplayer.rs)
@@ -109,7 +109,7 @@ graph TB
 
 | 模块 | 职责边界 | 在 lib.rs 中的典型引用形式 |
 | --- | --- | --- |
-| `ai` | AI 伙伴服务（DeepSeek / 智谱 GLM 对话、动作解析、三端 Companion 模组安装）的状态管理、JVM 参数注入、配置视图 | `ai::AiSettingsView`、`ai::get_settings_view`、`ai::save_settings`、`ai::test_chat`、`ai::install_companion`、`ai::ensure_server` |
+| `ai` | AI 伴侣服务（DeepSeek 对话）的状态管理、JVM 参数注入、配置视图 | `ai::AiSettingsView`、`ai::get_settings_view`、`ai::save_settings`、`ai::test_chat`、`ai::install_companion`、`ai::ensure_server` |
 | `auth` | 账户生命周期（离线账户、活跃账户切换、删除）、Minecraft Online 设备码登录 | `auth::AccountView`、`auth::DeviceCode`、`auth::PollResult`、`auth::ClientIdCheck`、`auth::launch_account` |
 | `cache` | 带过期时间的内存缓存（`cache_lookup` / `cache_store`） | 内部复用，供下载与版本查询使用 |
 | `changelog` | 应用更新日志内容返回 | `changelog::app_changelog` |
@@ -220,17 +220,27 @@ graph TB
 
 这些结构均以 `pub(crate)` 或 `pub` 暴露，作为跨 IPC 传输的**公共契约**。
 
-#### 其他辅助结构
+### 模组升级与回退相关数据结构
 
-- `VersionEntry` / `VersionManifest`：Minecraft 版本清单。
-- `ResourceFile` / `ResourceVersion` / `CurseForgeFile`：资源文件元数据（含 `hashes` 为 `serde_json::Value` 以容忍上游字段变动）。
-- `VersionDependency`：版本依赖声明（仅保留 `project_id`、`dependency_type`），`precise` 与 `dependency_type` 均用 `#[serde(default)]` 兼容缺失字段。
-- `ResourceProgress`：下载进度推送。
-- `DiscoverItem` / `DiscoverPage` / `DependencyInfo`：资源发现与依赖摘要。
-- `SakuraBackground`：樱花背景图片项。
-- `ProxyTest`：代理连通性测试结果。
-- `LaunchState`：**启动期共享状态**，含 `logs`、`status`、`pids` 三个 `Arc<Mutex<HashMap<...>>>`。
-- `GameLogPayload` / `GameExitPayload`：日志与退出事件的推送载荷。
+自 v0.7.29 起，`lib.rs` 新增了一整套「模组版本检查 — 备份替换 — 回退恢复」的数据契约，它们集中定义在模组升级段（`// ===================== 模组升级（按实例检查更新、备份后替换） =====================` 区块之后）：
+
+| 结构体 | 可见性 | 字段 | 语义 |
+| --- | --- | --- | --- |
+| `ModUpgradeDep` | 私有 | `project_id`, `title` | 升级时缺失的必需前置（目前用于 Modrinth 源），仅记录目标项目 id 与标题占位 |
+| `ModUpdateEntry` | 私有 | `names`, `enabled`, `source`, `project_id`, `title`, `current_version`, `latest_version`, `latest_version_id`, `filename`, `size`, `downloadable`, `dependencies` | 一条可升级模组：同一模组的重复副本合并进 `names`；`source` 取值 `"modrinth"` / `"curseforge"`；`downloadable` 经 `is_allowed_curseforge_download_url` 判定 |
+| `ModUpdateReport` | 私有 | `updates`, `up_to_date`, `not_found`, `errors` | 一次 `instance_mod_update_check` 的完整报告：`updates` 为可升级项，`up_to_date` 为已保持最新的数量，`not_found` 为未在上游命中的文件名，`errors` 为逐源的失败原因 |
+| `ModUpgradeResult` | 私有 | `installed`, `backup_dir`, `warnings` | 升级结果：`installed` 为最终落盘的文件名，`backup_dir` 为生成的 `mod-upgrade-*` 备份目录，`warnings` 为删除旧文件或写清单等辅助操作的失败项 |
+| `ModUpgradeManifest` | 私有 | `version`, `created_at`, `source`, `project_id`, `old_files`, `new_files`, `added_dependencies`, `rolled_back` | 存放在 `mods/backup/<id>/mod-upgrade-manifest.json` 的升级清单，描述本次升级前保留了哪些旧文件、替换/新增了哪些文件、补充了哪些前置、是否已被回退 |
+| `ModBackupInfo` | 私有（借 `Serialize` 暴露给前端） | `id`, `created_at`, `legacy`, `rolled_back`, `old_files`, `new_files`, `added_dependencies`, `total_bytes` | 一条可回退的模组升级备份；无清单的旧备份由 modId / 文件名自动识别对应新文件，此时 `legacy = true` |
+| `ModRollbackResult` | 私有（借 `Serialize` 暴露给前端） | `restored`, `removed`, `warnings` | 单次回退结果：`restored` 成功复原的旧文件列表，`removed` 移除的新版本文件列表，`warnings` 失败或跳过项说明 |
+
+`ModBackupInfo.id` 遵循 `mod-upgrade-<unix-stamp>` 命名规范，由 `chrono_like_stamp()` 生成的 Unix 秒时间戳组成；当同一秒出现多次时递增后缀形成 `mod-upgrade-<stamp>-1`、`mod-upgrade-<stamp>-2`（见 `backup_upgrade_files` 的 `while backup_dir.exists() { seq += 1; ... }` 循环）。`parse_backup_stamp(id)` 负责逆向解析出时间戳，回退时据此做升序排序（先回退最新的一次升级）。
+
+`ModUpgradeManifest` 的 `version` 字段预留为方案版本号（当前 `#[serde(default)]` 默认为 0），`created_at` 来自 `now_unix_seconds()`，`rolled_back` 在回退时被置为 `true`，前端据此在备份列表中隐藏或标注不可用项。`old_files` 与 `new_files` 都经过 `is_mod_file_name` 过滤，仅保留 `.jar` / `.jar.disabled` 这类顶层模组文件，`added_dependencies` 则记录本次升级额外引入的前置依赖。
+
+`describe_mod_backup(mods_dir, backup_dir, id)` 是「有清单」与「无清单」两种历史形态的统一入口：有清单时直接从 `mod-upgrade-manifest.json` 还原字段并回落到备份目录实际存在的 `actual` 文件集合；无清单时把整个备份目录视为 `old_files`，再通过 `infer_counterpart_files` 根据文件名启发式推断当前 `mods/` 中的新版本对应文件，从而让老备份仍可回退。`list_mod_backups` 只会列出符合 `mod-upgrade-` 前缀、规范化后仍在 `backup/` 下、且至少包含一项 `old_files` 或 `new_files` 的备份，最后按 `created_at` 降序排列。
+
+上述所有结构体均在 `tauri::generate_handler!` 之外、靠近 `instance_mod_backups` / `instance_mod_rollback` 的位置集中定义，随命令一起通过 `#[tauri::command]` 属性暴露给前端 `invoke('instance-mod-backups', {...})` 与 `invoke('instance-mod-rollback', {...})` 调用。
 
 ### 加载器相关命令契约
 
@@ -264,11 +274,33 @@ graph TB
 
 关于「运行时拒绝修改加载器」的保护逻辑：当前 `install_loader` 会直接调用 `loaders::install`，**并未在进入命令时检查实例是否正在运行**。`loaders.rs` 内部通过全局互斥 `INSTALL_IN_FLIGHT: OnceLock<Mutex<HashSet<String>>>` 保证同一 `instance_id` 不会被两个安装器并发写盘，这是防止「同一实例重复安装」的防护；但「运行中的实例禁止切换/安装」这一保护在当前实现中**不存在**，需要后续在命令层补充对运行态的检查。
 
+### 模组升级检查与回退命令契约
+
+自 v0.7.29 起，`lib.rs` 新增了三个与模组版本管理相关的命令，全部注册在 `run()` 的 `tauri::generate_handler![...]` 块末尾附近（`instance_mod_update_check` 与 `instance_mod_upgrade` 相邻，其后紧跟 `instance_mod_backups`、`instance_mod_rollback`）：
+
+| 命令 | 参数 | 返回值 | 用途 |
+| --- | --- | --- | --- |
+| `instance_mod_update_check` | `instance_id` | `Result<ModUpdateReport, String>` | **只读**扫描 `mods/`，按 Modrinth（SHA-512 反查）与 CurseForge（指纹反查）双源比对最新版本，返回 `updates` / `up_to_date` / `not_found` / `errors` |
+| `instance_mod_backups` | `instance_id` | `Result<Vec<ModBackupInfo>, String>` | 列出 `mods/backup/mod-upgrade-*` 下的升级备份（只读，运行中也可查看） |
+| `instance_mod_rollback` | `instance_id`, `backup_ids` | `Result<ModRollbackResult, String>` | 恢复到选中的升级备份：恢复旧文件并移除对应新版本文件；若实例正在运行则返回错误 |
+
+其中 `instance_mod_update_check` 内部调用不依赖 `AppHandle` 的 `mod_update_check_core(&client, cf_key, mods_dir, mc_version, loader_id)`，这使得同一个核心逻辑可以在命令行或单元测试中被复用——测试用例中便使用临时目录直调它以断言 `fetch_curseforge_files` 的行为。
+
+`mod_update_check_core` 的双源工作流程如下：
+
+1. **收集本地文件**：`list_installed_mod_files(mods_dir)` 列举 `mods/` 顶层的 `.jar` 与 `.jar.disabled`，子目录跳过。
+2. **Modrinth 分支**：对所有 jar 计算 SHA-512 摘要，一次性调 `modrinth_lookup_by_hashes` 拿到 `{project_id, id, version_number, version_type, date_published}` 映射，再按 `project_id` 分组并调 `fetch_modrinth_projects` 取标题、`fetch_modrinth_versions` 取候选版本，通过 `pick_modrinth_target(...)` 挑出目标版本；缺失的 required 前置被记录进 `dependencies`。
+3. **前置补齐**：把所有待升级项的 `project_id` 去重后再次 `fetch_modrinth_projects`，填入 `title`；同时用文件名启发式 `mod_name_matches_project(slug, title)` 剔除**已经在本地 `mods/` 里存在**的前置，避免重复提示用户安装。
+4. **CurseForge 分支**：对 jar 调用 `curseforge_fingerprint_file` 生成 32bit 指纹，调 `curseforge_fingerprint_lookup` 拿到 `mod_id` 映射；若某文件同时被 Modrinth 命中则**优先保留 Modrinth 结论**（同一文件双源命中去重）。随后 `fetch_curseforge_mod_names` 取展示名，`fetch_curseforge_files` 取候选，`pick_curseforge_target(...)` 选出目标，并通过 `is_allowed_curseforge_download_url` 判定 `downloadable`。
+5. **汇总**：统计已命中的 `matched_names`，`up_to_date` 为命中但未在 `updated_names` 中的数量；只要有一个源成功就把它归入 `not_found`。
+
+值得注意的是，这两个命令都不会修改 `mods/`：检查只算哈希、查源站；真正替换文件的升级命令要求先关闭游戏。
+
 ### 命令注册约定
 
 `lib.rs` 通过两种方式暴露命令：
 
-1. **显式注册**：在 `run()` 的 `tauri::generate_handler![...]` 宏列表中逐一列出函数名。这是项目中绝大多数命令的做法，例如 `list_instances`、`create_instance`、`launch_instance`、`get_launch_status` 等。加载器四命令（`list_loaders`、`loader_versions`、`download_loader_installer`、`install_loader`）同样集中注册在此处。
+1. **显式注册**：在 `run()` 的 `tauri::generate_handler![...]` 宏列表中逐一列出函数名。这是项目中绝大多数命令的做法，例如 `list_instances`、`create_instance`、`launch_instance`、`get_launch_status` 等。加载器四命令（`list_loaders`、`loader_versions`、`download_loader_installer`、`install_loader`）同样集中注册在此处，模组升级三命令（`instance_mod_update_check`、`instance_mod_upgrade`、`instance_mod_backups`、`instance_mod_rollback`）也注册在该区域。
 2. **自动发现机制**：若使用 Tauri 2 的命令路由替代 `invoke_handler`，`#[tauri::command]` 属性标注的函数会被自动发现并注册；但在当前仓库中，所有命令都集中在 `generate_handler!` 中。
 
 命名规范方面，Tauri 会将 snake_case 的 Rust 函数名转换为 kebab-case 的命令名，例如 Rust 侧的 `add_offline_account` 会映射为前端的 `add-offline-account`。`lib.rs` 中命令函数的签名高度一致：
@@ -320,7 +352,8 @@ graph TB
 - **网络错误**：`reqwest` 请求失败时，使用 `friendly_download_error` 等函数生成可读提示，或在请求后立即把 status 拼成 `{name} 返回 HTTP {code}` 形式的错误串。
 - **JSON 反序列化失败**：`serde_json::from_str` 失败时用 `map_err(|e| e.to_string())` 透传，或在关键路径上降级为默认值（如 `read_settings` 的 `unwrap_or_default()`）。
 - **业务校验失败**：如 `normalized_proxy` 中非法代理地址返回 `"代理地址必须是完整 URL"`；加载器命令中的错误则更具体，例如 `download_loader_installer` 返回 `"安装器地址无效"`、`"安装器只允许 HTTPS"`、`"安装器来源不在官方白名单内"`、`"无法确定安装器文件名"`、`"安装器超过 512 MiB 安全上限"`；`loader_versions` 返回 `{name} 版本请求失败`、`{name} 返回 HTTP {}`。
-- **超时**：安装器子进程 900 秒未完成时返回 `"安装器超时（{} 秒未完成，已终止），日志：..."`。
+- **超时**：安装器子进程 900 秒未完成时返回 `"安装器超时（{} 秒未完成，已终止)，日志：..."`。
+- **模组升级相关错误**：`instance_mod_rollback` 在实例运行中返回 `"实例正在运行，请先关闭游戏再回退模组"`；空备份列表返回 `"未选择要回退的备份"`；黑名单形参（`/`、`\`、`.`、`..`）返回 `"备份名称无效：<id>"`；`backup_upgrade_files` 若无任何可备份文件返回 `"没有可备份的旧文件"`；`remove_old_mod_files` 把删除失败项累积进 `warnings` 而非抛错。
 
 需要注意的是，**错误信息不会落入日志文件**，因为它们只是 `String` 字面量，仅在 Promise reject 时被前端展示。这一点在排查问题时容易造成困惑。
 
@@ -364,6 +397,10 @@ graph TB
 | `install_curseforge_file` / `download_curseforge_file` | 本地 | `installCurseforgeFile(...)`, `downloadCurseforgeFile(...)` |
 | `install_modrinth_file` / `download_modrinth_file` | 本地 | `installModrinthFile(...)`, `downloadModrinthFile(...)` |
 | `modrinth_versions` | 本地 | `modrinthVersions(...)` |
+| `instance_mod_update_check` | 本地（`mod_update_check_core`） | `instance_mod_update_check(...)` |
+| `instance_mod_upgrade` | 本地（`mod_upgrade_core`） | `instance_mod_upgrade(...)` |
+| `instance_mod_backups` | 本地（`list_mod_backups`） | `instance_mod_backups(...)` |
+| `instance_mod_rollback` | 本地（`mod_rollback_core`） | `instance_mod_rollback(...)` |
 | `get_launch_status` / `get_instance_log` | 本地 | `getLaunchStatus(...)`, `getInstanceLog(...)` |
 | `launch_instance` | launch | `launchInstance(...)` |
 | `kill_instance` | 本地 | `killInstance(...)` |
@@ -404,6 +441,43 @@ sequenceDiagram
     MOD-->>CMD: LoaderInstallResult {version_id, installer, log}
     CMD-->>FE: Ok(result)
     MOD->>FE: emit("loader-progress", LoaderProgress)
+```
+
+下图是模组升级检查（只读）与回退（写盘）两条链路的交互：
+
+```mermaid
+sequenceDiagram
+    participant FE as "前端 (api.ts)"
+    participant CMD as "instance_mod_* 命令"
+    participant CORE as "mod_update_check_core / mod_rollback_core"
+    participant FS as "mods/ 与 mods/backup/"
+    participant MR as "Modrinth API"
+    participant CF as "CurseForge API"
+
+    FE->>CMD: invoke("instance_mod_update_check", {instance_id})
+    CMD->>CORE: mod_update_check_core(client, cf_key, mods_dir, mc_version, loader_id)
+    CORE->>FS: list_installed_mod_files → .jar/.jar.disabled
+    CORE->>FS: hex_digest_file → SHA-512 摘要
+    CORE->>MR: lookup_by_hashes(hashes)
+    MR-->>CORE: project_id/version_map
+    CORE->>MR: fetch_modrinth_versions(project_id, mc_version, loader)
+    MR-->>CORE: versions
+    CORE->>CF: fingerprint_lookup(fingerprints)
+    CF-->>CORE: mod_id_map
+    CORE->>CF: fetch_curseforge_files(mod_id, mc_version, loader_type)
+    CF-->>CORE: files
+    CORE-->>CMD: ModUpdateReport {updates, up_to_date, not_found, errors}
+    CMD-->>FE: Ok(report)
+
+    Note over FE,CMd: 回退分支
+    FE->>CMD: invoke("instance_mod_rollback", {instance_id, backup_ids})
+    CMD->>CMD: 若 launch_status_is_running 则 Err(...)
+    CMD->>CORE: mod_rollback_core(mods_dir, backup_ids)
+    CORE->>FS: describe_mod_backup → old_files/new_files
+    CORE->>FS: copy backup→mods, remove new *.jar
+    CORE->>FS: write mod-upgrade-manifest.json (rolled_back=true)
+    CORE-->>CMD: ModRollbackResult {restored, removed, warnings}
+    CMD-->>FE: Ok(result)
 ```
 
 ## 组件详细分析
@@ -492,6 +566,8 @@ graph LR
 - **日志上限**：`LaunchState.push_log` 每个实例最多保留 2000 行日志，防止内存无限增长。
 - **安装器并行保护**：`INSTALL_IN_FLIGHT` 同一 `instance_id` 互斥，避免两个安装器同时写同一实例目录。
 - **安装库预置**：`predownload_instainer_libraries` 会把 `install_profile.json` 声明的全部库经镜像候选预先下好，让官方安装器跳过已知文件，从而规避其内置下载器无重试的缺陷。
+- **模组更新检查的批量查询**：`mod_update_check_core` 先把全部 jar 的 SHA-512 汇总为一次 `lookup_by_hashes` 调用，并把所有前置 `project_id` 去重后一次 `fetch_modrinth_projects` 补齐标题，显著减少往返次数；同时通过 `hashes_by_name` 字典把哈希反查从 O(n²) 降到 O(1)。
+- **备份扫描开销可控**：`list_mod_backups` 在 `backup/` 下做一次 `read_dir`，对每个备份目录做一次 `read_dir`，且跳过 `mod-upgrade-manifest.json` 与非模组文件；空备份（无任何旧/新文件）直接被丢弃，避免无意义的 RPC 开销。
 
 ## 故障排查指南
 
@@ -509,14 +585,21 @@ graph LR
 | 安装器被拒绝 | URL 不是 HTTPS 或 host 不在白名单 | 检查 `download_loader_installer` 返回的错误串 |
 | 安装卡在 900 秒 | 官方安装器内部网络卡死 | 查看 `loader-progress` 最后阶段与返回日志尾部 |
 | 加载器版本为空 | 上游元数据格式变化或网络不可达 | 检查 `loader_versions` 返回的 note 与 status 错误串 |
+| 模组更新检查报告 full of `not_found` | jar 的 SHA-512 或 CurseForge 指纹与上游不一致 | 检查 jar 是否被其他工具改过（后缀、时间戳、ZIP 头 CRC） |
+| 模组更新检查报 `Modrinth：...` | hash 反查 API 失败 | 检查 `errors` 数组中的错误详情，或改用 `modrinth_dependency_summaries` 单独测试 |
+| 模组更新检查报 `CurseForge：...` | 指纹反查缺 API Key | 检查 `CURSEFORGE_API_KEY` 环境与 `set_curseforge_key` 是否正确 |
+| 升级备份为空列表 | `backup/` 下没有 `mod-upgrade-*` 目录，或清单/文件都被清理 | 确认 `backup_upgrade_files` 是否成功创建了备份目录 |
+| 回退报「备份名称无效」 | 传入的 `backup_ids` 含 `/`、`\`、`.`、`..` 或不以 `mod-upgrade-` 开头 | 检查前端是否自行拼接了路径片段 |
+| 回退报「未选择要回退的备份」 | 前端传了空 `backup_ids` | 勾选至少一条备份再发起 |
+| 回退成功后部分旧文件仍残留 | `remove_old_mod_files` 遇到权限问题被记录进 `warnings` | 检查 `warnings` 字段中的失败文件名 |
 
-值得注意的是，`read_settings` 与 `write_settings` 采用「先写 tmp 文件再原子 rename」的策略，这样即使写入中途崩溃也不会损坏配置文件。`write_instance_meta` 也采用了相同模式。
+值得注意的是，`read_settings` 与 `write_settings` 采用「先写 tmp 文件再原子 rename」的策略，这样即使写入中途崩溃也不会损坏配置文件。`write_instance_meta` 也采用了相同模式。模组升级清单同样通过 `write_upgrade_manifest` 写入 `mod-upgrade-manifest.json`，失败时返回带有 `写入升级清单失败：...` 前缀的字符串。
 
 ## 结论
 
 `src-tauri/src/lib.rs` 承担了 Aurora Launcher 后端的两项核心职责：
 
-1. **数据契约层**：集中定义了 `AppInfo`、`Instance`、`AppSettings`、`JavaRuntime`、`SearchResult`、`LoaderInfo`、`LoaderCatalog`、`ContentSummary`、`ContentItem` 以及 `Account`/`AccountView`/`LaunchAccount`/`DeviceCode` 等跨 IPC 传输的结构体，并通过 `#[serde(default = ...)]` 与 `Default` trait 的双保险保证向后兼容。
-2. **命令分发中心**：以 `tauri::generate_handler![...]` 为唯一注册点，把所有命令统一收敛，再把参数下沉到各 `.rs` 业务模块执行。`list_loaders`、`loader_versions`、`download_loader_installer`、`install_loader` 这四个加载器命令构成了「枚举加载器 → 拉取版本清单 → 校验并下载安装器 → 调度安装器子进程」的完整链路，其中安装环节由 `loaders.rs` 负责，并借助 `emit("loader-progress")` 向前端推送细粒度进度。这种「薄外壳 + 厚内核」的划分让 `lib.rs` 保持稳定，新功能只需扩展独立模块。
+1. **数据契约层**：集中定义了 `AppInfo`、`Instance`、`AppSettings`、`JavaRuntime`、`SearchResult`、`LoaderInfo`、`LoaderCatalog`、`ContentSummary`、`ContentItem` 以及 `Account`/`AccountView`/`LaunchAccount`/`DeviceCode` 等跨 IPC 传输的结构体，并通过 `#[serde(default = ...)]` 与 `Default` trait 的双保险保证向后兼容。**自 v0.7.29 起又新增了模组升级与回退的一组契约**——`ModUpgradeManifest`（升级清单，含 `version`、`created_at`、`source`、`project_id`、`old_files`、`new_files`、`added_dependencies`、`rolled_back`）、`ModBackupInfo`（可回退备份，含 `legacy` 标志与 `total_bytes` 体积）、`ModRollbackResult`（回退结果 `restored` / `removed` / `warnings`），以及 `ModUpdateEntry`、`ModUpdateReport`、`ModUpgradeResult`、`ModUpgradeDep` 等检查与升级过程数据，全部以 `#[derive(Serialize, Clone)]` 暴露给前端，`ModUpgradeManifest` 额外实现 `Deserialize` 以便从 `mod-upgrade-manifest.json` 回填。
+2. **命令分发中心**：以 `tauri::generate_handler![...]` 为唯一注册点，把所有命令统一收敛，再把参数下沉到各 `.rs` 业务模块执行。`list_loaders`、`loader_versions`、`download_loader_installer`、`install_loader` 这四个加载器命令构成了「枚举加载器 → 拉取版本清单 → 校验并下载安装器 → 调度安装器子进程」的完整链路，其中安装环节由 `loaders.rs` 负责，并借助 `emit("loader-progress")` 向前端推送细粒度进度。**模组升级相关命令**（`instance_mod_update_check`、`instance_mod_upgrade`、`instance_mod_backups`、`instance_mod_rollback`）则构成另一条「只读检查 → 备份后替换 → 回退恢复」的独立链路，核心逻辑被抽到不依赖 `AppHandle` 的 `mod_update_check_core` / `mod_rollback_core` 中，从而可以被命令行与单元测试复用。这种「薄外壳 + 厚内核」的划分让 `lib.rs` 保持稳定，新功能只需扩展独立模块。
 
-对于初学者而言，理解「浏览器沙箱 → Tauri Command → Rust 特权 → 返回结构化数据」这一单向通道是正确使用启动器的前提；对于高级开发者而言，牢记 `cargo` 编译期校验（`Serialize` 必须、命令必须注册）与 `Default`/`serde(default)` 双默认值的一致性、加载器命令的 `id`/`kind` 契约一致性，可以避免大量隐蔽的运行时错误。
+对于初学者而言，理解「浏览器沙箱 → Tauri Command → Rust 特权 → 返回结构化数据」这一单向通道是正确使用启动器的前提；对于高级开发者而言，牢记 `cargo` 编译期校验（`Serialize` 必须、命令必须注册）与 `Default`/`serde(default)` 双默认值的一致性、加载器命令的 `id`/`kind` 契约一致性、以及 `mod-upgrade-*` 备份命名与 `ModUpgradeManifest` 字段含义的稳定性，可以避免大量隐蔽的运行时错误。

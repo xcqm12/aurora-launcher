@@ -26,14 +26,18 @@
 
 ## 简介
 
-MC百科中文名解析代理服务是 Aurora 启动器搜索模组时的运行时数据后端，负责把用户输入的中文关键词翻译成 Modrinth / Minecraft Wiki 可识别的英文名，并返回包含中文名的结果集。服务以纯 Python HTTP 服务器形式运行，监听 `127.0.0.1:8899`，由外部 nginx 通过 `/resolve` 与 `/search` 两个路径反代。
+MC百科中文名解析代理服务是 Aurora 启动器搜索模组时的运行时数据后端，负责把用户输入的中文关键词翻译成 Modrinth / Minecraft Wiki 可识别的英文名，并返回包含中文名的结果集。服务以纯 Python HTTP 服务器形式运行，默认监听 `127.0.0.1:8899`，由外部 nginx 通过 `/resolve` 与 `/search` 两个路径反代。
 
 服务的核心价值在于两层补偿：
 
 1. **种子库快速命中**：本地维护一份 `mcmod-name-seed.json`，收录知名模组、整合包、材质包等常见条目的中英文映射，用于稳定命中长尾中文词根。
 2. **MC百科实时回填**：当种子库不足时，按页抓取 MC百科搜索结果页，提取带英文名的条目做精准反查。
 
-在可用性与性能方面，服务同时使用 Redis 与磁盘缓存：Redis 作为主层承担加速和持久化职责，连接失败一律静默降级到本地 JSON 文件缓存，不阻断请求；同时 Cookie `MCMOD_SEED` 会双写 Redis 与本地文件，保证服务重启后登录态不丢失。
+在可用性与性能方面，服务同时使用 Redis 与磁盘缓存：Redis 作为主层承担加速和持久化职责，连接失败一律静默降级到本地 JSON 文件缓存，不阻断请求；同时 Cookie `MCMOD_SEED` 会双写 Redis 与本地文件，保证服务重启后登录态不丢失。为避免单个慢邻居拖垮整个进程，`MiniRedis._connect` 使用了显式的 `timeout=2`：连接建立最多等待 2 秒，一旦超时就复位套接字并走磁盘分支，下一次请求还会重新尝试。
+
+Redis 已要求鉴权：密码优先来自环境变量 `MCMOD_REDIS_PASS`，否则读取配置文件目录中的 `/etc/mcmod-search/redis.pass`（该文件权限应为 root:mcmod，模式 0640）。没有密码时回退为无密码老行为。鉴权失败会进入熔断状态，不再反复重连刷屏，并把诊断信息写入 `sys.stderr`。
+
+服务的主解释器是 Python 3，但 shebang 与代码分支仍保持对 Python 2.7 的兼容，以便旧版镜像回滚时能用 `python2` 拉起同一份进程逻辑。所有 RESP 报文都以字节长度拼接，并以 UTF-8 读写文件和表单参数。
 
 ## 项目结构
 
@@ -41,10 +45,10 @@ MC百科中文名解析代理服务是 Aurora 启动器搜索模组时的运行�
 
 | 文件 | 角色 | 关键说明 |
 |---|---|---|
-| `mcmod-search-proxy.py` | HTTP 运行时服务 | 监听 `127.0.0.1:8899`，实现 `/resolve` 与 `/search`，管理 Redis、磁盘、Cookie、种子库、搜索解析 |
+| `mcmod-search-proxy.py` | HTTP 运行时服务 | 监听 `MCMOD_LISTEN:MCMOD_PORT`（默认 `127.0.0.1:8899`），实现 `/resolve` 与 `/search`，管理 Redis、磁盘、Cookie、种子库、搜索解析 |
 | `mcmod-name-seed.json` | 静态别名数据源 | `entries` 数组中每项为 `[中文名, 英文名]` 或 `[中文名, 英文名, 类型]` |
-| `mcmod-search.service` | systemd 单元 | 以 `python2` 启动代理服务，`Restart=always` |
-| `build-mcmod-db.py` | 历史构建脚本 | 旧版仅处理模组分类 `24`，输出 schema v1（已弃用） |
+| `mcmod-search.service` | systemd 单元 | 以独立 `User=mcmod` 运行 python3，`Restart=always`，限制地址族与内存上限 |
+| `build-mcmod-db.py` | 历史构建脚本 | 仅处理模组分类 `24`，输出 schema v1（已弃用） |
 | `sync-mcmod-db.py` | 正式同步脚本 | 拉取模组全库与整合包列表，输出 schema v2 压缩文件 |
 
 ```mermaid
@@ -77,20 +81,26 @@ graph TB
 **图表来源**
 
 - [scripts/mcmod-search-proxy.py:1-40](../../scripts/mcmod-search-proxy.py#L1-L40)
-- [scripts/mcmod-search-proxy.py:350-419](../../scripts/mcmod-search-proxy.py#L350-L419)
-- [scripts/mcmod-search.service:1-11](../../scripts/mcmod-search.service#L1-L11)
-
-本节不直接分析具体代码行，故不附节内引用。
+- [scripts/mcmod-search-proxy.py:350-414](../../scripts/mcmod-search-proxy.py#L350-L414)
+- [scripts/mcmod-search.service:1-27](../../scripts/mcmod-search.service#L1-L27)
 
 ## 核心组件
 
-### 入口点与绑定端口
+### 入口点与监听地址端口
 
-进程通过 `__main__` 创建 HTTPServer 实例，绑定回环地址与固定端口。该端口不是对外直暴露的监听面，而是由 nginx 统一转发。若操作系统无法绑定已占用端口，启动即失败并由 systemd 自动重启。
+`__main__` 通过 `LISTEN_ADDR` 与 `LISTEN_PORT` 创建 HTTPServer 实例，默认绑定 `127.0.0.1:8899`。这些值可由环境变量覆盖：
+
+| 环境变量 | 默认值 | 作用 |
+|---|---|---|
+| `MCMOD_LISTEN` | `127.0.0.1` | HTTP 监听地址 |
+| `MCMOD_PORT` | `8899` | HTTP 监听端口 |
+
+该端口不是对外直暴露的监听面，而是由 nginx 统一转发。若操作系统无法绑定地址和端口，启动即失败并由 systemd 自动重启。进程启动时会打印当前解释器版本、绑定地址与 Redis 是否启用鉴权，便于判断实际运行环境。
 
 **节内引用**
 
 - [scripts/mcmod-search-proxy.py:415-419](../../scripts/mcmod-search-proxy.py#L415-L419)
+- [scripts/mcmod-search-proxy.py:59-74](../../scripts/mcmod-search-proxy.py#L59-L74)
 
 ### HTTP 接口
 
@@ -113,7 +123,7 @@ graph TB
 | `names` | 字符串数组 | 候选英文名列表 |
 | `pairs` | 对象数组 | `{ cn, en, kind }` 键值对 |
 
-服务端对返回值先拼接内部三元组，再投影到外部字段，保证即使底层数据结构变更也不会破坏兼容层。
+服务端先校验 `q` 的长度是否超过 `MAX_QUERY_CHARS`（80），超出直接拒绝，防止异常输入反复落盘和触发外网搜索；随后把内部三元组投影到外部四字段对象数组，保证即使底层数据结构变更也不会破坏兼容层。
 
 #### GET /search
 
@@ -124,12 +134,12 @@ graph TB
 | `key` | 必需 | — | 搜索关键词 |
 | `page` | 可选 | `1` | 翻页序号 |
 
-响应内容类型为 `text/html; charset=utf-8`。当上游返回的页面不含 `/class/` 片段时，服务会返回一个最小 HTML 占位体，而不是向客户端透传异常信息。会话 Cookie `MCMOD_SEED` 会通过响应头保持给调用方。
+响应内容类型为 `text/html; charset=utf-8`。当上游返回的页面不含 `/class/` 片段时，服务会返回一个最小 HTML 占位体，而不是向客户端透串异常信息。会话 Cookie `MCMOD_SEED` 会通过响应头保持给调用方。
 
 **节内引用**
 
-- [scripts/mcmod-search-proxy.py:350-390](../../scripts/mcmod-search-proxy.py#L350-L390)
-- [scripts/mcmod-search-proxy.py:406-414](../../scripts/mcmod-search-proxy.py#L406-L414)
+- [scripts/mcmod-search-proxy.py:350-414](../../scripts/mcmod-search-proxy.py#L350-L414)
+- [scripts/mcmod-search-proxy.py:237-340](../../scripts/mcmod-search-proxy.py#L237-L340)
 
 ### 数据存储与访问
 
@@ -137,52 +147,74 @@ graph TB
 
 `MiniRedis` 通过 Python socket 直接与本机 Redis 通信，发送 RESP 协议报文，不引入 redis-py 等第三方包。连接方式与行为要点：
 
-- 目标始终为 `127.0.0.1:6379`。
-- `_connect` 设置超时时间为 2 秒，建立失败把 `sock` 和 `file` 清空。
+- 目标由 `MCMOD_REDIS_HOST`、`MCMOD_REDIS_PORT` 决定，默认 `127.0.0.1:6379`。
+- `__init__` 显式初始化 `self.sock = None`、`self.file = None` 与 `self.dead = False`，配合 `_reset()` 在断线时把三者一并清空，因此无需额外 reset 方法即可安全复用连接槽。
+- `_connect` 使用 `socket.create_connection((REDIS_HOST, REDIS_PORT), timeout=2)` 建立 TCP 连接，超时固定 2 秒；建立失败会把 `sock` 和 `file` 清空并返回 `None`，下一次请求还会再尝试，避免慢邻居阻塞整个请求线程。
 - `cmd` 最多尝试两次：首次建立连接后发命令；发生任何异常都关闭套接字并把状态置空，第二次尝试重新连接。
 - 成功返回 Unicode 文本、整数、列表或 `None`。
 - 所有 `redis_get`、`redis_setex`、`redis_set` 都被外层 try-except 包裹，遇到异常一律返回 `None` 或忽略，不会向上抛出。
 
-这种设计让 Redis 成为纯粹的“更快缓存 + 更可靠持久化”，而不再是可用性依赖。
+鉴权分支发生在 `_connect` 阶段：若 `REDIS_PASS` 非空，则先发 `AUTH <password>`，收到 `OK` 才放行。密码错误或认证被拒时，会把连接重置、`self.dead = True`，并向 stderr 输出“改用磁盘缓存”的提示；此后所有 `cmd` 调用都会直接返回 `None`，不再反复发起网络 IO。这使 Redis 成为纯粹的“更快缓存 + 更可靠持久化”，而不再是可用性依赖。此外 `_read_reply` 对空回复会抛 `RuntimeError("empty reply")`，外层 `cmd` 捕获后会先 `_reset` 再重试，未命中时仍继续走 seed/search 流程。
+
+```mermaid
+flowchart TD
+    Start(["cmd(*parts)"]) --> DeadCheck{"dead 标志？"}
+    DeadCheck -->|是| ReturnNone["返回 None，不重试"]
+    DeadCheck -->|否| ConnectCheck{"已有 sock？"}
+    ConnectCheck -->|否| Connect["_connect<br/>create_connection timeout=2s"]
+    Connect --> ConnOk{"连接成功？"}
+    ConnOk -->|否| ResetSock["_reset 清空 sock/file"]
+    ResetSock --> ReturnNone
+    ConnOk -->|是| SendCmd["发送 RESP 命令"]
+    SendCmd --> ReadReply["_read_reply 解析"]
+    ReadReply --> Success["返回结果"]
+    ConnectCheck -->|是| SendCmd
+    SendCmd --> Err{"发送或读错？"}
+    Err -->|是| Reset["_reset 关闭连接"]
+    Reset --> Retry{"还有第 2 次尝试？"}
+    Retry -->|是| Connect
+    Retry -->|否| ReturnNone
+```
+
+**图表来源**
+
+- [scripts/mcmod-search-proxy.py:43-117](../../scripts/mcmod-search-proxy.py#L43-L117)
+- [scripts/mcmod-search-proxy.py:95-117](../../scripts/mcmod-search-proxy.py#L95-L117)
 
 **节内引用**
 
-- [scripts/mcmod-search-proxy.py:43-117](../../scripts/mcmod-search-proxy.py#L43-L117)
-- [scripts/mcmod-search-proxy.py:120-138](../../scripts/mcmod-search-proxy.py#L120-L138)
+- [scripts/mcmod-search-proxy.py:43-138](../../scripts/mcmod-search-proxy.py#L43-L138)
 
 #### 磁盘缓存
 
-磁盘目录为 `/var/cache/mcmod-search`，构造时优先 `os.makedirs`，仅当非“目录已存在”的错误才重新抛出。每个 key 经 `cache_path` 编码后生成 `.json` 文件名：
+磁盘目录由 `MCMOD_CACHE_DIR` 控制，默认 `/var/cache/mcmod-search`，构造时优先 `os.makedirs`，仅当非“目录已存在”的错误才重新抛出。每个 key 经 `cache_path` 编码后生成 `.json` 文件名：
 
-- 如果值是 unicode，则先转为 UTF-8 字节串；
-- 只保留前 96 个字符；
-- 字母数字字符原样保留，其余转换为 `_` 加十六进制数值的形式；
-- 最终拼接成 `/var/cache/mcmod-search/<safe>.json`。
+- 先把名称转为 UTF-8 字节串；
+- 前 96 个字符内保留数字、大小写字母和下划线，其余转换为下划线加十六进制数值的短标识；
+- 最终拼接成 `CACHE_DIR/<安全名>.json`。
 
 TTL 为 24 小时。读缓存时先用 `os.stat` 检查修改时间，再读取并解析 JSON。
 
 **节内引用**
 
-- [scripts/mcmod-search-proxy.py:20-26](../../scripts/mcmod-search-proxy.py#L20-L26)
-- [scripts/mcmod-search-proxy.py:140-145](../../scripts/mcmod-search-proxy.py#L140-L145)
+- [scripts/mcmod-search-proxy.py:75-78](../../scripts/mcmod-search-proxy.py#L75-L78)
 - [scripts/mcmod-search-proxy.py:148-155](../../scripts/mcmod-search-proxy.py#L148-L155)
 
 #### Cookie 持久化
 
-Cookie 键名在 Redis 侧为 `mcmseed`，本地文件名为 `MCMOD_SEED`。`get_cookie()` 先读 Redis，读到非空白值直接返回；否则回退读取本地文件。`save_cookie()` 总是写入 Redis，然后尽量覆盖本地文件，文件 IO 异常被静默吞掉。
+Cookie 键名在 Redis 侧为 `mcmseed`，本地文件名为 `MCMOD_SEED`，文件位于 `CACHE_DIR` 下。`get_cookie()` 先读 Redis，读到非空白值直接返回；否则回退读取本地文件。`save_cookie()` 总是写入 Redis，然后尽量覆盖本地文件，文件 IO 异常被静默吞掉。
 
 这个顺序意味着：**最近一次的在线写入会覆盖磁盘旧值，从而避免 Redis 恢复后读到陈旧会话。**
 
 **节内引用**
 
-- [scripts/mcmod-search-proxy.py:157-171](../../scripts/mcmod-search-proxy.py#L157-L171)
-- [scripts/mcmod-search-proxy.py:174-184](../../scripts/mcmod-search-proxy.py#L174-L184)
+- [scripts/mcmod-search-proxy.py:157-184](../../scripts/mcmod-search-proxy.py#L157-L184)
 
 ### 数据源与匹配策略
 
 #### 种子库
 
-`SEED` 模块级初始化时读取 `/usr/local/bin/mcmod-name-seed.json`。`load_seed()` 只关注 `entries` 数组：
+`SEED` 模块级初始化时按 UTF-8 字节打开 `SEED_FILE`，默认路径为 `/usr/local/bin/mcmod-name-seed.json`。`load_seed()` 只关注 `entries` 数组：
 
 - 每项至少要有 2 个元素；
 - 第 3 项是类型，缺省时为 `mod`；
@@ -198,7 +230,7 @@ Cookie 键名在 Redis 侧为 `mcmseed`，本地文件名为 `MCMOD_SEED`。`get
 
 **节内引用**
 
-- [scripts/mcmod-search-proxy.py:141-147](../../scripts/mcmod-search-proxy.py#L141-L147)
+- [scripts/mcmod-search-proxy.py:120-147](../../scripts/mcmod-search-proxy.py#L120-L147)
 - [scripts/mcmod-search-proxy.py:166-173](../../scripts/mcmod-search-proxy.py#L166-L173)
 - [scripts/mcmod-name-seed.json:1-10](../../scripts/mcmod-name-seed.json#L1-L10)
 
@@ -237,7 +269,7 @@ Cookie 键名在 Redis 侧为 `mcmseed`，本地文件名为 `MCMOD_SEED`。`get
 
 ```mermaid
 flowchart TD
-    Start(["进入 resolve"]) --> KeyGen["生成 Redis 键<br/>及磁盘缓存路径"]
+    Start(["进入 resolve"]) --> KeyGen["生成 Redis 键及磁盘缓存路径"]
     KeyGen --> TryRedis["查询 Redis r:kind:query"]
     TryRedis --> HitRedis{"命中且 pairs 非空？"}
     HitRedis -->|是| ReturnCached["直接返回 source 与 pairs"]
@@ -287,16 +319,16 @@ graph LR
     end
 
     subgraph "应用层"
-        Http["HTTPServer<br/>127.0.0.1:8899"]
+        Http["HTTPServer<br/>MCMOD_LISTEN:MCMOD_PORT"]
         GetResolve["GET /resolve"]
         GetSearch["GET /search"]
         ResolveFlow["resolve + seed + wiki"]
     end
 
     subgraph "存储层"
-        RedisNode["Redis 本机 6379"]
-        DiskCache["/var/cache/mcmod-search"]
-        SeedFile["/usr/local/bin/mcmod-name-seed.json"]
+        RedisNode["Redis HOST:PORT"]
+        DiskCache["MCMOD_CACHE_DIR"]
+        SeedFile["MCMOD_SEED_FILE"]
     end
 
     subgraph "上游站点"
@@ -331,8 +363,8 @@ graph LR
 `Handler.do_GET` 完成统一路由：
 
 - `/resolve` 分支抽取 `q`、校验非空，再用 `kind` 决定筛选范围；无效 `kind` 回退为 `mod`。
-- `/search` 分支抽取 `key` 与 `page`，`key` 为空时返回 400 和简单错误文本。
-- 成功结果由 `respond_json` 或 `respond_html` 写出，两者均设置 `Access-Control-Allow-Origin: *`。
+- `/search` 分支抽取 `key` 与 `page`，`key` 为空或超长时返回 400 和简单错误文本。
+- 成功结果由 `respond_json` 或 `respond_html` 写出，两者均设置正确的 `Content-Length`。
 - `log_message` 重写为标准错误输出，便于 systemd journal 捕获。
 
 ```mermaid
@@ -346,7 +378,7 @@ sequenceDiagram
     participant Wiki as "MC百科搜索页"
 
     Caller->>Nginx: "GET /resolve?q=背包"
-    Nginx->>Server: "转发到 127.0.0.1:8899"
+    Nginx->>Server: "转发到 MCMOD_LISTEN:MCMOD_PORT"
     Server->>Handler: "do_GET"
     Handler->>Resolve: "resolve(q, kind)"
     Resolve->>Store: "查询缓存"
@@ -400,8 +432,7 @@ stateDiagram-v2
 
 **图表来源**
 
-- [scripts/mcmod-search-proxy.py:157-171](../../scripts/mcmod-search-proxy.py#L157-L171)
-- [scripts/mcmod-search-proxy.py:174-184](../../scripts/mcmod-search-proxy.py#L174-L184)
+- [scripts/mcmod-search-proxy.py:157-184](../../scripts/mcmod-search-proxy.py#L157-L184)
 - [scripts/mcmod-search-proxy.py:237-290](../../scripts/mcmod-search-proxy.py#L237-L290)
 
 **节内引用**
@@ -412,7 +443,7 @@ stateDiagram-v2
 
 | 层级 | 键名规则 | 有效期 | 失败行为 |
 |---|---|---|---|
-| Redis | `r:kind:query` | 24 小时 | `cmd` 抛错返回 `None` |
+| Redis | `r:<kind>:<query>` | 24 小时 | `cmd` 抛错返回 `None`，鉴权失败进入 `dead` 熔断 |
 | 磁盘 | `/var/cache/mcmod-search/<安全文件名>.json` | 根据文件 mtime | `OSError` 或 JSON 解析失败则继续在线计算 |
 
 写入时：
@@ -420,7 +451,7 @@ stateDiagram-v2
 - `redis_setex` 使用过期键，不再需要独立清理任务；
 - 磁盘文件仅在生成过非空 `pairs` 时才写入。
 
-要主动清除某次查询的命中，可按查询词构造磁盘文件名删除；Redis 侧只能由管理员在 CLI 上 `DEL r:<kind>:<query>`，或者整体 flush。
+要主动清除某次查询的命中，可按查询词构造磁盘文件名删除；Redis 侧只能由管理员在 CLI 上 `DEL r:<kind>:<query>`，或者整体 flush。注意 `KEYS r:*` 在大数据库可能造成阻塞，建议按需限定。
 
 **节内引用**
 
@@ -442,7 +473,7 @@ stateDiagram-v2
 | 失败容忍 | 单页失败打印 stderr | 失败页超过最大阈值时放弃写入，保留旧库 |
 | 写入方式 | 直接写目标文件 | 写临时文件再原子替换 |
 | 页面缓存 | `.dbcache` | `--cache`，默认同级 `.syncdb`，TTL 20 小时 |
-| URL 分发 | 仅本仓库 `build/` | 文档目标描述其支持分发到多个下载 URL |
+| URL 分发 | 仅本仓库 `build/` | 输出 gzip JSON，供 AURORA_MODDB_URLS 下载 |
 
 两种脚本都遵循相似原则：网络抖动重试、页面数量从第一页推断、标题中的 `[标签]` 前缀会被剔除、不包含中日韩字符的标题不参与索引。
 
@@ -461,8 +492,8 @@ graph TB
     Builder["build-mcmod-db.py"]
     Syncer["sync-mcmod-db.py"]
     Nginx["nginx"]
-    Redis["Redis 6379"]
-    Local["/var/cache/mcmod-search"]
+    Redis["Redis HOST:PORT"]
+    Local["MCMOD_CACHE_DIR"]
     Wiki["search.mcmod.cn"]
 
     Service --> Proxy
@@ -477,16 +508,16 @@ graph TB
 
 **图表来源**
 
-- [scripts/mcmod-search.service:1-11](../../scripts/mcmod-search.service#L1-L11)
+- [scripts/mcmod-search.service:1-27](../../scripts/mcmod-search.service#L1-L27)
 - [scripts/mcmod-search-proxy.py:1-30](../../scripts/mcmod-search-proxy.py#L1-L30)
 - [scripts/build-mcmod-db.py:1-40](../../scripts/build-mcmod-db.py#L1-L40)
 - [scripts/sync-mcmod-db.py:1-30](../../scripts/sync-mcmod-db.py#L1-L30)
 
 耦合关系可以归纳为：
 
-- `Service` 依赖 `Proxy` 与系统 PATH 上的 python2。
+- `Service` 依赖 `Proxy` 与系统 PATH 上的 python3。
 - `Proxy` 依赖四类资源：本地静态种子、本机 Redis、文件系统、远端 MC百科站点。
-- `Builder` 与 `Syncer` 通过 JSON schema 间接与服务关联；服务侧并不在运行时解析 `build/moddb.json.gz`，而是由独立的 AURORA_MODDB_URLS 配置消费，这与本代理的分层定位不同。
+- `Builder` 与 `Syncer` 通过 JSON schema 间接与服务关联；服务侧并不在运行时解析 `build/moddb.json.gz`，而是由外部 AURORA_MODDB_URLS 配置消费，这与本代理的分层定位不同。
 - `Proxy` 不引入 HTTP 框架、ORM 或爬虫框架，全部逻辑基于标准库，降低运行时依赖风险。
 
 **节内引用**
@@ -503,48 +534,89 @@ graph TB
 | 上游请求次数上限 | `MAX_PAGES = 3` | 单次查询最多发起 3 次搜索页请求 |
 | 结果上限 | `MAX_NAMES = 8` | 减少下游处理与序列化的数据量 |
 | 种子命中短路 | `len(seed_hits) < MAX_NAMES` | 充足时跳过整段百科搜索 |
-| 超时保护 | Redis 2 秒、搜索请求 15 秒 | 避免慢邻居拖死整个服务器 |
-| Nginx 层限流 | 配置文件未包含在本仓库 | 应在此处限制并发与每秒请求数 |
+| 查询长度保护 | `MAX_QUERY_CHARS = 80` | 超长查询直接返回 400，避免灌盘 |
+| Redis 超时 | `_connect` 2 秒 | 避免慢邻居拖死整个服务器 |
+| 搜索超时 | `urlopen` 15 秒 | 上游不可达时快速失败 |
 | 结果去重 | `seen` 集合按英文名称转小写 | 避免同一模组重复进入候选 |
+| Nginx 层限流 | 配置文件未包含在本仓库 | 应在此处限制并发与每秒请求数 |
 
-由于服务单进程单线程，真实吞吐量主要由 nginx 并发、上游站点的响应时间和 Redis 延迟共同决定。若出现高延迟，建议优先检查三个瓶颈：MC百科的反爬限制、Redis 单机 IO、以及磁盘缓存路径的可写权限。
+由于服务单进程单线程，真实吞吐量主要由 nginx 并发、上游站点的响应时间和 Redis 延迟共同决定。若出现高延迟，建议优先检查三个瓶颈：MC百科的反爬限制、Redis 单机 IO、以及磁盘缓存路径的可写权限。`_connect` 中的 `timeout=2` 保证了即使 Redis 主机短暂挂起，请求也会在最多数秒内退回磁盘缓存分支，不会被单个慢邻居持续占用。
 
-本节给出通用指导，不直接分析具体行号，故不附节内引用。
+进程还受到 systemd 的 `MemoryLimit=256M` 约束，配合 `NoNewPrivileges=yes`、`PrivateTmp=yes`、`PrivateDevices=yes` 与 `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`，把潜在的攻击面和资源占用限制在无特权的隔离上下文内。
+
+**节内引用**
+
+- [scripts/mcmod-search-proxy.py:95-117](../../scripts/mcmod-search-proxy.py#L95-L117)
+- [scripts/mcmod-search-proxy.py:23-30](../../scripts/mcmod-search-proxy.py#L23-L30)
+- [scripts/mcmod-search.service:1-27](../../scripts/mcmod-search.service#L1-L27)
 
 ## 部署与运维
 
-### 进程管理
+### 进程管理与运行上下文
 
-systemd 单元要求 python2 位于 `/usr/bin/python2`，代理脚本通常放置于 `/usr/local/bin/mcmod-search-proxy.py`。关键属性：
+systemd 单元现在以独立用户 `User=mcmod`、`Group=mcmod` 运行，不再以 root 启动。ExecStart 指向 `/usr/bin/python3`，并通过 `Environment=MCMOD_REDIS_PASS_FILE=/etc/mcmod-search/redis.pass` 指定凭据位置。服务要求 redis.service 处于 Wanted 与 After 列表，以便按顺序启动；同时新增 `SyslogIdentifier=mcmod-search`，便于日志检索。
 
-- `After=network.target`：保证网络就绪后再启动；
-- `Restart=always`：崩溃或退出后自动拉起；
-- `RestartSec=3`：退避 3 秒再重启。
+| 指令 | 作用 |
+|---|---|
+| `User` / `Group` | 以 `mcmod` 专用账户运行，不再继承 root 权限 |
+| `NoNewPrivileges=yes` | 禁止提权 |
+| `PrivateTmp=yes` | 使用隔离的 tmpfs |
+| `PrivateDevices=yes` | 屏蔽设备节点 |
+| `RestrictAddressFamilies` | 只允许 INET、INET6、UNIX 三种地址族 |
+| `LimitNOFILE=4096` | 限制最大文件描述符数 |
+| `MemoryLimit=256M` | 限制进程内存上限 |
+| `After=redis.service` / `Wants=redis.service` | 确保 Redis 就绪 |
+| `Restart=always` | 崩溃或退出后自动拉起 |
+| `RestartSec=3` | 退避 3 秒再重启 |
 
 启用并开机自启后，可用 `systemctl status mcmod-search` 查看运行状态，用 `journalctl -u mcmod-search` 查看标准错误日志。
 
+**节内引用**
+
+- [scripts/mcmod-search.service:1-27](../../scripts/mcmod-search.service#L1-L27)
+
+### 环境变量与可配置项
+
+| 环境变量 | 默认值 | 作用 |
+|---|---|---|
+| `MCMOD_LISTEN` | `127.0.0.1` | HTTP 监听地址 |
+| `MCMOD_PORT` | `8899` | HTTP 监听端口 |
+| `MCMOD_REDIS_HOST` | `127.0.0.1` | Redis 主机 |
+| `MCMOD_REDIS_PORT` | `6379` | Redis 端口 |
+| `MCMOD_REDIS_PASS` | `""` | Redis AUTH 明文密码（直接传入） |
+| `MCMOD_REDIS_PASS_FILE` | `/etc/mcmod-search/redis.pass` | Redis AUTH 密码文件路径 |
+| `MCMOD_CACHE_DIR` | `/var/cache/mcmod-search` | 磁盘缓存与 Cookie 文件目录 |
+| `MCMOD_SEED_FILE` | `/usr/local/bin/mcmod-name-seed.json` | 种子库路径 |
+
+密码加载优先读取 `MCMOD_REDIS_PASS`，为空时再读取 `REDIS_PASS_FILE` 指定的文件；IO 异常视为空值，走无密码的老行为。这样做的好处是调试或紧急切换时可以绕过配置文件，而不改磁盘状态。
+
+**节内引用**
+
+- [scripts/mcmod-search-proxy.py:59-94](../../scripts/mcmod-search-proxy.py#L59-L94)
+
 ### nginx 反代
 
-外部 nginx 只需把请求转发到 `127.0.0.1:8899`。推荐配置两个 location 分支：
+外部 nginx 只需把请求转发到 `MCMOD_LISTEN:MCMOD_PORT`，默认仍是 `127.0.0.1:8899`。推荐配置两个 location 分支：
 
 - `/resolve/`：以精确或前缀匹配转发，适用于现代前端；
 - `/search/`：转发给旧客户端。
 
 需要注意三点：
 
-1. 代理仅监听回环地址，不得将 8899 端口直接暴露在公网。
+1. 代理默认监听回环地址，不得将端口直接暴露在公网。
 2. `/resolve` 和 `/search` 的路径前缀应在反向代理层去掉或按需拼接，避免调用方携带多余前缀。
 3. 响应头已设置跨域开放，如果生产环境有额外网关，请在该网关层补充鉴权与限流。
 
 **节内引用**
 
-- [scripts/mcmod-search.service:1-11](../../scripts/mcmod-search.service#L1-L11)
+- [server/mcdles-proxy-locations.conf:1-60](../../server/mcdles-proxy-locations.conf#L1-L60)
 
 ### 数据准备
 
-1. 把种子文件复制到 `/usr/local/bin/mcmod-name-seed.json`，确保 Python 用户可读。
-2. 确认 `/var/cache/mcmod-search` 目录存在，服务会在启动时尝试创建。
+1. 把种子文件复制到 `MCMOD_SEED_FILE`，确保 Python 用户可读。
+2. 确认 `MCMOD_CACHE_DIR` 目录存在，服务会在启动时尝试创建。
 3. 如有历史模组数据库，可由 `sync-mcmod-db.py` 重新生成，再通过外部部署环节分发到多个下载 URL。
+4. 若启用 Redis 鉴权，请提前创建密码文件并按 root:mcmod 0640 授权，避免其他用户读到 `MCMOD_SEED` 登录凭证。
 
 **节内引用**
 
@@ -555,26 +627,31 @@ systemd 单元要求 python2 位于 `/usr/bin/python2`，代理脚本通常放�
 
 | 现象 | 可能原因 | 排查步骤 |
 |---|---|---|
-| 服务不可启动 | python2 缺失或路径不对 | 执行 `/usr/bin/python2 --version`；核对 `ExecStart` |
-| 端口冲突 | 8899 已被占用 | 查询占用进程后调整端口或服务顺序 |
+| 服务不可启动 | python3 缺失或路径不对 | 执行 `/usr/bin/python3 --version`；核对 `ExecStart` |
+| 端口冲突 | 8899 或自定义端口已被占用 | 查询占用进程后调整端口或服务顺序 |
 | `/resolve` 返回 `missing q` | `q` 参数为空或被提前 URL 解码 | 检查 nginx rewrite 与前端传参 |
-| Redis 不可用但仍能返回旧结果 | 命中磁盘缓存 | 检查 `/var/cache/mcmod-search` 下文件 mtime |
+| `/resolve` 返回 `query too long` | `q` 超过 `MAX_QUERY_CHARS` | 缩短关键词，检查注入型长串 |
+| Redis 不可用但仍能返回旧结果 | 命中磁盘缓存 | 检查 `MCMOD_CACHE_DIR` 下文件 mtime |
 | Redis 不可用且结果为空 | 磁盘也 miss 且上游搜索失败 | 用 cURL 逐层验证，参见附录 |
-| Cookie 未保持 | `MCMOD_SEED` 所在目录不可写 | 检查 `/var/cache/mcmod-search` 权限 |
+| Redis AUTH 失败 | `MCMOD_REDIS_PASS` 或密码文件不正确 | 核对权限与内容，查看 stderr “改用磁盘缓存” |
+| 请求偶发延迟数十毫秒 | `_connect` 建链耗时 | 正常现象；若明显高于 2 秒则排查 Redis 主机 IO |
+| Cookie 未保持 | `MCMOD_CACHE_DIR` 所在目录不可写 | 检查 `mcmod` 用户写入权限 |
 | 搜索结果缺少英文 | 标题不符合 `(英文名)` 或含外链 | 观察上游 HTML 是否与预期 schema 一致 |
 | 日志过多 | 每次请求都写 stderr | 如需降噪，可在 handler 层按路径过滤 |
+| 进程频繁 OOM | 超 `MemoryLimit=256M` | 排查是否存在超大 `pairs` 或非 `mod` 类型的大词 |
 
-日志本身只是格式化后的普通文本，由 `log_message` 写成 `mcmod-proxy:` 前缀后输出到标准错误。因此 `journalctl -u mcmod-search` 即可完整看到请求详情。若希望长期留存，建议由 systemd `StandardError=journal` 配合 logrotate，或把服务改为 stdout 输出并交由 journald 统一管理。
+日志本身只是格式化后的普通文本，由 `log_message` 写成 `mcmod-proxy:` 前缀后输出到标准错误。因此 `journalctl -u mcmod-search` 即可完整看到请求详情。服务启动时会打印解释器版本、监听地址、Redis 主机端口与是否已启用鉴权，种子条目数也会一并输出。若希望长期留存，建议由 systemd `StandardError=journal` 配合 logrotate，或把服务改为 stdout 输出并交由 journald 统一管理。
 
 **节内引用**
 
 - [scripts/mcmod-search-proxy.py:406-414](../../scripts/mcmod-search-proxy.py#L406-L414)
+- [scripts/mcmod-search-proxy.py:495-513](../../scripts/mcmod-search-proxy.py#L495-L513)
 
 ## 结论
 
-MC百科中文名解析代理服务是一个边界清晰、依赖极简的 Python 运行时桥接层。它用种子库提供确定性短链命中，用 MC百科搜索页补全长尾场景，并用 Redis 与磁盘的双层缓存平衡速度与可用性问题。设计上明确把 Redis 定位为加速与持久化工件，因此单机运行、副本重建甚至 Redis 宕机都不会导致服务整体不可用。
+MC百科中文名解析代理服务是一个边界清晰、依赖极简的 Python 运行时桥接层。它用种子库提供确定性短链命中，用 MC百科搜索页补全长尾场景，并用 Redis 与磁盘的双层缓存平衡速度与可用性问题。设计上明确把 Redis 定位为加速与持久化工件，因此单机运行、副本重建甚至 Redis 宕机都不会导致服务整体不可用；`_connect` 中的 2 秒超时进一步避免了慢邻居拖死服务器；新增的 AUTH 鉴权还能防止被攻击者横向利用本机缓存会话。
 
-运维重点不在于复杂调度，而在于三项基础保障：nginx 层并发限流、MC百科站点的访问成功率、以及 Redis 与本地缓存目录的可靠性。
+当前运维重点有三项基础保障：nginx 层并发限流、MC百科站点的访问成功率，以及 Redis 与本地缓存目录的可靠性。配合独立的 `mcmod` 用户、受限地址族和内存上限，整套运行上下文把特权面压到了完成这一职责所需的最低水平。
 
 ## 附录：调用示例
 
@@ -608,13 +685,17 @@ curl -sS 'http://127.0.0.1:8899/resolve?q=%E4%BF%A1%E4%BB%B0%E6%9D%90%E8%B4%A8&k
 
 ### 未命中 Redis 且回退磁盘
 
-先停止 Redis 或直接改主机名，使 `MiniRedis._connect` 超时后全部命令返回 None，再请求已缓存过的关键词：
+先停止 Redis 或修改 `MCMOD_REDIS_HOST`，使 `MiniRedis._connect` 在 2 秒超时后返回 None，再请求已缓存过的关键词：
 
 ```bash
 curl -sS 'http://127.0.0.1:8899/resolve?q=%E8%8B%B9%E6%9E%9C%E7%9A%AE'
 ```
 
-若此前已经写盘，仍可得到 `pairs`；若完全没命过，则会再次发起网络搜索，但此时写入的 Redis 键也会被静默丢弃。
+若此前已经写盘，仍可得到 `pairs`；若完全没命过，则会再次发起网络搜索，但此时写入的 Redis 键也会被静默丢弃。由于每次请求都会独立尝试建链，进程不会因为 Redis 长时间不可用而阻塞。
+
+### Redis 鉴权失败后的熔断表现
+
+如果密码错误，`_connect` 会在首次失败后把 `dead` 设为真，之后不再重连。首次请求会打印一行“改用磁盘缓存”，后续所有 Redis 调用立即返回 `None`，请求走磁盘缓存分支。可通过 `journalctl -u mcmod-search` 观察该行日志来判定是否进入了熔断。
 
 ### 兼容旧客户端
 
@@ -629,7 +710,7 @@ curl -sS 'http://127.0.0.1:8899/search?key=%E8%83%8C%E5%8C%85&page=1'
 按查询词构造磁盘文件并删除：
 
 ```bash
-CACHE=/var/cache/mcmod-search
+CACHE=${MCMOD_CACHE_DIR:-/var/cache/mcmod-search}
 QUERY="背包"
 SAFE=$(printf '%s' "$QUERY" | sed -e 's/[^[:alnum:]]/_/g')
 rm -f "${CACHE}/${SAFE}.json"
@@ -655,10 +736,11 @@ journalctl -u mcmod-search --since today
 journalctl -u mcmod-search -f
 ```
 
-服务退出码异常时会记录标准错误，包括 urllib 与 socket 相关异常。日志格式以 `mcmod-proxy:` 开头，便于 grep 筛选。
+服务退出码异常时会记录标准错误，包括 urllib、socket、gzip 与 AUTH 相关异常。日志格式以 `mcmod-proxy:` 开头，便于 grep 筛选；服务启动行的最后部分会写明当前使用的解释器、监听地址与 Redis 鉴权状态。
 
 **节内引用**
 
 - [scripts/mcmod-search-proxy.py:237-290](../../scripts/mcmod-search-proxy.py#L237-L290)
 - [scripts/mcmod-search-proxy.py:350-414](../../scripts/mcmod-search-proxy.py#L350-L414)
-- [scripts/mcmod-search.service:1-11](../../scripts/mcmod-search.service#L1-L11)
+- [scripts/mcmod-search-proxy.py:495-513](../../scripts/mcmod-search-proxy.py#L495-L513)
+- [scripts/mcmod-search.service:1-27](../../scripts/mcmod-search.service#L1-L27)

@@ -1,9 +1,9 @@
 # 知识卡导出索引文件
 schema_version: 1
 locale: zh-CN
-commit: e99abaec16710d32f98a359da7e5c2486b7c24a0
+commit: 838744a6cb90ede0668ec79277b46ea25deedfea
 branch: main
-exported_at: "2026-12-17T12:26:56Z"
+exported_at: "2026-12-25T05:20:41Z"
 modules:
     build_scripts:
         dir_name: Aurora 构建与运维辅助脚本集
@@ -50,8 +50,8 @@ modules:
         depends_on: []
         related_to: []
     companion_mods/companion_forge:
-        dir_name: Aurora Companion Forge 客户端集成
-        title: Aurora Companion Forge 客户端集成
+        dir_name: Aurora Companion Forge 端集成（含服务端实体与 Xiaoqi 跟随）
+        title: Aurora Companion Forge 端集成（含服务端实体与 Xiaoqi 跟随）
         scope:
             - mod/companion-forge/
         source_files: []

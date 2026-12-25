@@ -479,28 +479,6 @@ flowchart TD
 **章节来源**
 - [content.rs:1075-1280](file://src-tauri/src/content.rs#L1075-L1280)
 
-## 模组在线升级（instance_mod_update_check / instance_mod_upgrade）
-
-实例管理「模组」页的「升级模组」按钮由两条 Rust 命令支撑（实现位于 `lib.rs` 的模组升级区块）：
-
-- `instance_mod_update_check(instance_id) -> ModUpdateReport`：实例运行中直接拒绝；枚举 `mods/` 顶层 `.jar` 与 `.jar.disabled`，双源识别已安装版本：
-  - **Modrinth**：逐文件算 SHA-512 → `POST /v2/version_files`（自建镜像优先、官方兜底）拿到项目与当前版本；再按实例的 MC 版本与加载器拉项目版本列表，取适配的最新版本（当前装的是正式版时只在正式版里挑；目标发布日期必须晚于当前才提示可升级）。
-  - **CurseForge**：对每个 jar 计算 CurseForge 文件指纹（剔除 0x09/0x0A/0x0D/0x20 空白字节后的 MurmurHash2，seed=1）→ `POST /v1/fingerprints/432`（自建代理免 Key 优先，官方需 Key 兜底）→ 对匹配到的项目查询 `GET /v1/mods/{id}/files?gameVersion=…&modLoaderType=…` 选目标文件；无官方直链（非 forgecdn）的标为 `downloadable=false`。
-  - 同一文件两源都命中时以 Modrinth 为准；重复副本按项目合并为一条 `ModUpdateEntry`（`names` 为本地文件名列表）；Modrinth 的必需前置若不在已识别项目集合、且文件名启发式也未命中本地文件，则列入 `dependencies`。某源整体失败写 `errors`，不影响另一源；单个项目请求失败会重试一次。
-- `instance_mod_upgrade(instance_id, names, source, project_id, version_id, dependency_ids) -> ModUpgradeResult`：
-  1. 服务端重新按 `version_id` 取版本/文件记录（不信任前端传入的 URL 与文件名）；
-  2. 校验 `names` 均为 `mods/` 顶层文件（`safe_mod_path` 拒绝 `../` 与目录外链接）；
-  3. 把待替换旧文件（及同名目标文件）复制到 `mods/backup/mod-upgrade-<unix秒>/`；
-  4. 复用 `download_modrinth_resource_with` / `download_curseforge_resource_with`（大小 + SHA 校验、`.aurora.part` 断点续传、原子改名）下载到 `mods/<新文件名>`；旧文件全部为 `.disabled` 时新文件同样加 `.disabled` 后缀；成功后删除旧文件，失败则旧文件保持原样；
-  5. Modrinth 来源按 `dependency_ids` 自动补装缺失前置（优先正式版，本地已有同文件则跳过）。
-
-前端 `ContentPanel`（仅 `kind === "mod"`）在工具栏提供「升级模组 / 全部升级 (N)」，行内显示「可升级 → 版本」徽标、行内进度条（复用 `resource-progress` 事件）与「升级」按钮；排序新增「有更新优先」。
-
-**章节来源**
-- [lib.rs](file://src-tauri/src/lib.rs)（`mod_update_check_core`、`mod_upgrade_core`、`curseforge_fingerprint_file`、`pick_modrinth_target`、`pick_curseforge_target`）
-- [App.tsx](file://src/App.tsx)（`ContentPanel`）
-- [api.ts](file://src/api.ts)（`modUpdateCheck`、`modUpgrade`）
-
 ## 端到端调用示例：启用模组
 
 下面以一个典型的启用流程说明前端、命令、文件系统之间的协作关系。

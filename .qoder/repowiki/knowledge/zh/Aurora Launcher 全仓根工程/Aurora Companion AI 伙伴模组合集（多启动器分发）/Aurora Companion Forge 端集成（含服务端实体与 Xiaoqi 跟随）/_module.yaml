@@ -1,6 +1,6 @@
 schema_version: 1
 module_path: companion_mods/companion_forge
-title: Aurora Companion Forge 客户端集成
+title: Aurora Companion Forge 端集成（含服务端实体与 Xiaoqi 跟随）
 scope:
     - mod/companion-forge/
 source_files: []
@@ -14,16 +14,16 @@ kk_ordinal: 2
 kk_cards:
     architecture_design:
         id: bc00d946-2abd-4b96-adeb-7b056fd7193b
-        title: Aurora Companion Forge 客户端集成
+        title: Aurora Companion Forge 端集成（含服务端实体与 Xiaoqi 跟随）
     coding_conventions:
         id: d8587294-39fd-41eb-b574-320df74387a3
-        title: Aurora Companion Forge 客户端集成
+        title: Aurora Companion Forge 端集成（含服务端实体与 Xiaoqi 跟随）
     overview:
         id: 86bc11df-4960-4580-89ac-066442818c61
-        title: Aurora Companion Forge 客户端集成
+        title: Aurora Companion Forge 端集成（含服务端实体与 Xiaoqi 跟随）
     tech_stack:
         id: 8091887e-a7b5-46ef-8a88-a5439e5fd641
-        title: Aurora Companion Forge 客户端集成
+        title: Aurora Companion Forge 端集成（含服务端实体与 Xiaoqi 跟随）
     unique_setup_and_commands:
         id: 2413a353-5237-4e3b-8c3e-98c02c23771b
-        title: Aurora Companion Forge 客户端集成
+        title: Aurora Companion Forge 端集成（含服务端实体与 Xiaoqi 跟随）

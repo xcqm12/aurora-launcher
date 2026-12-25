@@ -3,6 +3,8 @@
 <cite>
 **本文引用的文件**   
 - [cf-proxy.py](file://server/cf-proxy.py)
+- [mcdles-proxy-locations.conf](file://server/mcdles-proxy-locations.conf)
+- [aurora-sec-headers-api.conf](file://server/nginx-snippets/aurora-sec-headers-api.conf)
 - [cf-proxy.service](file://server/systemd/cf-proxy.service)
 - [check-curseforge-key.ps1](file://scripts/check-curseforge-key.ps1)
 - [save-curseforge-key.ps1](file://scripts/save-curseforge-key.ps1)
@@ -34,7 +36,8 @@ CurseForge API 代理服务是一个本地 Python HTTP 服务，用于解决启�
 
 CurseForge API 代理服务相关代码分布在 `server/` 与 `scripts/` 两个区域：
 
-- `server/cf-proxy.py`：Python 代理服务主程序，包含密钥加载、HTTP 处理器、请求转发与错误处理。
+- `server/cf-proxy.py`：Python 代理服务主程序，包含密钥加载、HTTP 处理器、请求转发与错误处理。注释中标注它属于 mcdles.us.ci 后端。
+- `server/mcdles-proxy-locations.conf`：Nginx 反向代理路由片段，将 `/curseforge/` 指向 `http://127.0.0.1:8898/`，并统一签发通配 CORS 与安全响应头。
 - `server/systemd/cf-proxy.service`：Linux systemd 单元文件，负责守护进程生命周期。
 - `scripts/check-curseforge-key.ps1`：Windows 开发侧校验脚本，读取系统 DPAPI 保护后的 CurseForge Key，并尝试调用 CurseForge API 验证其可用性。
 - `scripts/save-curseforge-key.ps1`：Windows 开发侧生成脚本，将用户输入的 Key 用 DPAPI 加密成二进制文件保存到 `%APPDATA%\com.aurora.launcher\curseforge.key`。
@@ -47,7 +50,7 @@ graph TB
     end
 
     subgraph "Web 入口层"
-        Nginx["Nginx<br/>/curseforge/"]
+        Nginx["Nginx<br/>mcdles.us.ci.conf<br/>/curseforge/"]
     end
 
     subgraph "代理服务层"
@@ -75,10 +78,12 @@ graph TB
 
 **图表来源**  
 - [cf-proxy.py:1-98](file://server/cf-proxy.py#L1-L98)
+- [mcdles-proxy-locations.conf:36-46](file://server/mcdles-proxy-locations.conf#L36-L46)
 - [cf-proxy.service:1-14](file://server/systemd/cf-proxy.service#L1-L14)
 
 **小节来源**  
 - [cf-proxy.py:1-98](file://server/cf-proxy.py#L1-L98)
+- [mcdles-proxy-locations.conf:1-60](file://server/mcdles-proxy-locations.conf#L1-L60)
 - [cf-proxy.service:1-14](file://server/systemd/cf-proxy.service#L1-L14)
 - [check-curseforge-key.ps1:1-73](file://scripts/check-curseforge-key.ps1#L1-L73)
 - [save-curseforge-key.ps1:1-64](file://scripts/save-curseforge-key.ps1#L1-L64)
@@ -111,8 +116,10 @@ graph TB
 
 使用 PBKDF2 与 `iter 100000`，使暴力破解成本显著高于纯文本密码文件。更重要的是，`subprocess.run(...).stdout` 只保留在内存变量中；没有任何 `open(<key_file>, 'w')` 形式的明文落盘写入。
 
+顶层 `try/except Exception` 会捕获任意异常，打印 `cf-proxy: failed to load key:`，随后 `sys.exit(1)` 退出。这保证只要服务在运行，就表示内存中已存在可用 API Key。
+
 **小节来源**  
-- [cf-proxy.py:17-29](file://server/cf-proxy.py#L17-L29)
+- [cf-proxy.py:17-30](file://server/cf-proxy.py#L17-L30)
 
 ### HTTP 处理器
 
@@ -157,7 +164,9 @@ flowchart TD
 
 ## 架构总览
 
-该服务属于典型的上游反向代理模型：Nginx 做域名、TLS、缓存和静态资源，Python 服务只承担一次性的 HTTP 转发与请求头注入。由于监听的是回环地址，任何非本地进程都无法直接访问端口 8898，这本身构成了一层网络隔离。
+该服务属于典型的上游反向代理模型：Nginx 做域名、TLS、缓存、限流、静态资源和跨域应答，Python 服务只承担一次性的 HTTP 转发与请求头注入。由于监听的是回环地址，任何非本地进程都无法直接访问端口 8898，这本身构成了一层网络隔离。
+
+部署上，`mcdles-proxy-locations.conf` 内容内联在 `mcdles.us.ci.conf` 的 `listen 8080/8443` 块中（不是默认的 443），`/curseforge/` location 把请求转发给 `http://127.0.0.1:8898/`，并使用 `qlm_req zone=qlm_req burst=20 nodelay` 与 `limit_conn qlm_api_conn 8` 限制并发与速率，避免无保护的裸探测打满 CurseForge 的 API Key 配额。同时该 location 明确 `proxy_hide_header Access-Control-Allow-Origin; proxy_hide_header X-Content-Type-Options;`，再由自己重新签发一份通配的 CORS 与安全头。
 
 ```mermaid
 sequenceDiagram
@@ -168,6 +177,7 @@ sequenceDiagram
     participant CF as "CurseForge API"
 
     Client->>Nginx: GET /curseforge/api/mods/...
+    Nginx->>Nginx: limit_req qlm_req burst=20<br/>limit_conn qlm_api_conn 8
     Nginx->>Proxy: 转发到 127.0.0.1:8898
     Proxy->>OpenSSL: 解密 cf_api_key.enc
     OpenSSL-->>Proxy: CF_API_KEY 内存明文
@@ -176,11 +186,13 @@ sequenceDiagram
     CF-->>Proxy: HTTP 200 或 4xx/5xx
     Proxy->>Proxy: 清理响应头并写出 JSON
     Proxy-->>Nginx: 返回响应
+    Nginx->>Nginx: 隐藏上游 Access-Control-Allow-Origin<br/>重发自己的通配 CORS
     Nginx-->>Client: 浏览器可见的跨域响应
 ```
 
 **图表来源**  
 - [cf-proxy.py:1-98](file://server/cf-proxy.py#L1-L98)
+- [mcdles-proxy-locations.conf:36-46](file://server/mcdles-proxy-locations.conf#L36-L46)
 - [cf-proxy.service:1-14](file://server/systemd/cf-proxy.service#L1-L14)
 
 ## 关键组件详解
@@ -218,7 +230,7 @@ Windows 侧未使用 OpenSSL，而是改用操作系统 DPAPI：
 ```mermaid
 flowchart LR
     UserInput["用户输入 CurseForge Key"] --> Protect["CryptProtectData"]
-    Protect --> SaveEnc["写入 cursecforge.key 密文"]
+    Protect --> SaveEnc["写入 curseforge.key 密文"]
     CheckRun["check-curseforge-key.ps1"] --> Unprotect["CryptUnprotectData"]
     Unprotect --> CallAPI["调用 CurseForge 搜索接口"]
     CallAPI --> Report["输出 status=ok 或 status=error"]
@@ -277,6 +289,23 @@ flowchart LR
 **小节来源**  
 - [cf-proxy.py:64-90](file://server/cf-proxy.py#L64-L90)
 
+### Nginx 与代理的 CORS 协作关系
+
+`cf-proxy.py` 并不感知 `mcdles-proxy-locations.conf` 里的转发行为，二者通过 HTTP 报文约定耦合：
+
+- `cf-proxy.py` 在成功响应与异常响应分支中都发送 `Access-Control-Allow-Origin: *`。
+- `mcdles-proxy-locations.conf` 的 `/curseforge/` location 先用 `proxy_hide_header Access-Control-Allow-Origin;` 把 upstream 发来的那份 CORS 吃掉，再用 `add_header Access-Control-Allow-Origin *;` 重新发出。
+- 同一 location 还隐藏了上游的 `X-Content-Type-Options`，并补发 `Strict-Transport-Security` 与 `X-Content-Type-Options` 等安全头。
+
+这样做的意图是：CurseForge API Key 由 Python 进程持有，Nginx 不接触明文；而浏览器最终看到的跨域允许头来自 Nginx，因为 Nginx 是出站响应的真实签发者。
+
+需要注意的是，由于 `nginx add_header` 的行为特性，每个 location 必须自己写一遍 `add_header`，server 级的 `HSTS` 不会自动继承。此外，如果 `always` 标志丢失或被写在 include 片段之外，CORS 与 HSTS 在某些响应分支下可能静默消失。
+
+**小节来源**  
+- [cf-proxy.py:64-90](file://server/cf-proxy.py#L64-L90)
+- [mcdles-proxy-locations.conf:36-46](file://server/mcdles-proxy-locations.conf#L36-L46)
+- [aurora-sec-headers-api.conf:1-7](file://server/nginx-snippets/aurora-sec-headers-api.conf#L1-L7)
+
 ### 多语言与并发兼容性
 
 `from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer` 使用 `http.server` 包。在主进程入口处使用 `ThreadingHTTPServer(LISTEN, Handler).serve_forever()`，每个请求由独立线程处理，适合高并发扫描 Mod、查询 Pack、同步数据库等场景。
@@ -303,6 +332,7 @@ flowchart LR
 | Python 标准库 `http.server` | 提供 `BaseHTTPRequestHandler` 与 `ThreadingHTTPServer` |
 | Python 标准库 `urllib.request` | 发起上游 HTTP 请求 |
 | Python 标准库 `subprocess` | 调用系统 `openssl` 执行解密 |
+| Python 标准库 `os`、`sys`、`json` | 路径、进程退出与 JSON 序列化 |
 | `openssl` 命令 | AES-256-CBC + PBKDF2 解密 |
 | systemd | Linux 下重启、限权与开机自启 |
 
@@ -314,11 +344,14 @@ graph LR
     Main --> Subprocess["subprocess"]
     Subprocess --> OpenSSL["openssl"]
     Service["systemd cf-proxy.service"] --> Main
+    NginxConf["mcdles-proxy-locations.conf"] --> Location["location /curseforge/"]
+    Location --> ProxyPort["127.0.0.1:8898"]
 ```
 
 **图表来源**  
 - [cf-proxy.py:1-15](file://server/cf-proxy.py#L1-L15)
 - [cf-proxy.py:31-98](file://server/cf-proxy.py#L31-L98)
+- [mcdles-proxy-locations.conf:36-46](file://server/mcdles-proxy-locations.conf#L36-L46)
 - [cf-proxy.service:1-14](file://server/systemd/cf-proxy.service#L1-L14)
 
 ### 组件耦合
@@ -328,11 +361,15 @@ graph LR
 | `cf-proxy.py` | 依赖 `ENC_FILE` 与 `PASS_FILE` 路径 | 路径变更会导致启动失败 |
 | `cf-proxy.py` | 依赖系统 `openssl` | 无 openssl 的环境中无法解密 |
 | `cf-proxy.py` | 直接拼装 `UPSTREAM + self.path` | 上游 URI 应保持稳定，不应随意更改 |
+| `cf-proxy.py` | 向响应中添加 `Access-Control-Allow-Origin: *` | 若被 Nginx 隐藏，浏览器仍会跨域失败 |
+| `mcdles-proxy-locations.conf` | 固定转发到 `127.0.0.1:8898` | 监听端口或协议变更需要同步修改 |
 | `check-curseforge-key.ps1` | 依赖 DPAPI 与网络可达 | 离线或受限账户无法校验 |
 | `save-curseforge-key.ps1` | 依赖 DPAPI | 仅能在创建 Key 的 Windows 用户上下文恢复 |
 
 **小节来源**  
 - [cf-proxy.py:11-30](file://server/cf-proxy.py#L11-L30)
+- [cf-proxy.py:64-90](file://server/cf-proxy.py#L64-L90)
+- [mcdles-proxy-locations.conf:36-46](file://server/mcdles-proxy-locations.conf#L36-L46)
 - [check-curseforge-key.ps1:50-73](file://scripts/check-curseforge-key.ps1#L50-L73)
 - [save-curseforge-key.ps1:48-64](file://scripts/save-curseforge-key.ps1#L48-L64)
 
@@ -344,6 +381,7 @@ graph LR
 - `ThreadingHTTPServer` 使用线程池，可同时处理多个 Mod 搜索或打包请求。
 - 上游请求超时固定为 30 秒，防止单个卡死请求占满线程。
 - 代理不做缓存、不做 Gzip 解压，仅完成最小转发，因此 CPU 占用通常很低。
+- Nginx 侧的 `qlm_req zone=qlm_req burst=20 nodelay` 与 `limit_conn qlm_api_conn 8` 会把突发流量削峰，避免所有请求都打到 Python 进程与 CurseForge。
 
 ### 健壮性风险与建议
 
@@ -354,8 +392,9 @@ graph LR
 | 上游返回大量数据 | 响应体先完整读取到 `resp.read()` | 大文件下载应改用分块流式写入，减少内存峰值 |
 | 所有请求 `Connection: close` | 关闭长连接，降低连接复用能力 | 若吞吐压力大，可结合 upstream keepalive 评估优化 |
 | `Timeout=30` 对上游慢接口偏短 | 某些打包或索引接口耗时较长 | 可按端点拆分超时或用网关层调整 |
-
-[本节为通用性能建议，不直接分析具体源码行，故不提供小节来源]
+| `Access-Control-Allow-Origin` 被上游 Nginx 隐藏 | `/curseforge/` 使用了 `proxy_hide_header Access-Control-Allow-Origin` | 以公网 URL 抓包确认最终报文来自 Nginx 还是 cf-proxy |
+| HTTPS 安全头缺失 | `add_header always` 标志丢失或被 include 切分 | 把 `always` 放在 `location` 块内，且不被 `if` 阻断 |
+| 配额耗尽 429 | 未命中 Nginx 限流或上游阈值 | 检查 `qlm_req`/`qlm_api_conn` 是否生效，核对上游日志 |
 
 ## 故障排查指南
 
@@ -411,31 +450,62 @@ CurseForge 返回 401、403、404、429 时，代理并不会返回 502，而是
 
 浏览器控制台出现 `Access-Control-Allow-Origin` 相关错误时，优先检查：
 
-- Nginx 是否覆盖了 `cf-proxy` 发出的同源头。
-- 上游是否返回了 `Content-Type`，导致代理的 `seen_ctype` 路径分支未被触发。
-- 代理内部是否正确发送了 `Access-Control-Allow-Origin: *`。
-
-代理在非 HTTPError 路径中都会发送该头部；在异常分支中也发送。因此浏览器跨域失败时，应抓包确认最终报文是否确实包含该头。
+- `/curseforge/` 的 Nginx location 是否仍在执行 `proxy_hide_header Access-Control-Allow-Origin;`，随后才 `add_header Access-Control-Allow-Origin *;`。
+- `proxy_hide_header` 与 `add_header` 是否都被写在同一个 `location /curseforge/ { ... }` 块内；跨块的 include 片段可能导致 `add_header` 被 if 条件阻断。
+- 最终的 `always` 标志是否在 include 片段之外丢失——Nginx 在 `include` 处展开文本后，外层花括号的控制范围决定其行为。
+- 上游是否返回了 `Content-Type`，导致 `seen_ctype` 路径分支未被触发。
+- 直接 curl `127.0.0.1:8898` 时能否拿到 `Access-Control-Allow-Origin`，以区分 Nginx 还是 cf-proxy。
 
 **小节来源**  
 - [cf-proxy.py:64-90](file://server/cf-proxy.py#L64-L90)
+- [mcdles-proxy-locations.conf:36-46](file://server/mcdles-proxy-locations.conf#L36-L46)
 
 #### 5. Nginx 转发路径不对
 
-如果 `/curseforge/` 未被反代到 8898，浏览器可能收到 Nginx 默认 404 或上游 HTML 错误页。检查 location 配置中是否将 `/curseforge/` 指向 `127.0.0.1:8898`，以及 proxy_set_header 未错误覆盖 `x-api-key`——不过本服务只监听回环地址，外部无法绕过 Nginx 直接持 Key。
+如果 `/curseforge/` 未被反代到 8898，浏览器可能收到 Nginx 默认 404 或上游 HTML 错误页。排查重点：
+
+- `mcdles-proxy-locations.conf` 中是否存在 `location /curseforge/ { proxy_pass http://127.0.0.1:8898/; }`。
+- 该文件内容是否已内联进当前使用的 `mcdles.us.ci.conf`。
+- 注意本文件注释指出其监听的是 8080/8443，而不是标准的 443。
+- 外部流量由 Nginx 转发，但由于 cf-proxy 只监听回环地址，任何人都无法绕过 Nginx 直接持 Key 访问 8898。
 
 **小节来源**  
+- [mcdles-proxy-locations.conf:1-60](file://server/mcdles-proxy-locations.conf#L1-L60)
 - [cf-proxy.py:11-15](file://server/cf-proxy.py#L11-L15)
+
+#### 6. 限流或配额被打满
+
+`/curseforge/` 使用 `qlm_req zone=qlm_req burst=20 nodelay` 与 `limit_conn qlm_api_conn 8`。若发现批量请求全部 429：
+
+- 检查 `qlm_req`、`qlm_conn`、`qlm_api_conn` 是否在 http 级声明；本文件注释说明了它们在 `0.qlm-anticc.conf` 中声明。
+- 核对下游是否有独立的 rate-limit 配置覆盖了本处。
+- 检查是否有人绕过 `/curseforge/` 直连 CurseForge，消耗了同一份 Key 配额。
+
+**小节来源**  
+- [mcdles-proxy-locations.conf:1-60](file://server/mcdles-proxy-locations.conf#L1-L60)
+
+#### 7. 浏览器报 CORS 但 cf-proxy 正常返回 JSON
+
+这是最典型的“Nginx 吞掉了上游 CORS”的场景。判断顺序：
+
+1. `curl --head http://127.0.0.1:8898/api/mods/search?...` 能看到 `Access-Control-Allow-Origin: *`，说明代理本身正常。
+2. `curl -i https://mcdles.us.ci/curseforge/api/mods/search?...` 看不到该头，说明 Nginx 的 `proxy_hide_header Access-Control-Allow-Origin` 已生效，且后续 `add_header` 没有被 if 阻断或遗漏 `always`。
+3. 修复方式是确认 `/curseforge/` location 块内同时保留 `proxy_hide_header Access-Control-Allow-Origin;` 与 `add_header Access-Control-Allow-Origin *;`，并把 `always` 紧贴在 `add_header` 后面。
+
+**小节来源**  
+- [cf-proxy.py:64-90](file://server/cf-proxy.py#L64-L90)
+- [mcdles-proxy-locations.conf:36-46](file://server/mcdles-proxy-locations.conf#L36-L46)
 
 ## 部署步骤
 
 ### Linux 服务端部署
 
-1. 将 `cf_proxy.py` 安装到可执行位置，例如 `/usr/local/bin/cf-proxy.py`。
+1. 将 `cf-proxy.py` 安装到可执行位置，例如 `/usr/local/bin/cf-proxy.py`。
 2. 准备 `/root/secrets/cf_api_key.enc` 与 `/root/secrets/cf_key.pass`。
 3. 部署 `cf-proxy.service`。
 4. 使用 `systemctl enable --now cf-proxy.service` 开机自启并启动。
-5. 配置 Nginx，将 `/curseforge/` 反向代理到 `127.0.0.1:8898`。
+5. 把 `mcdles-proxy-locations.conf` 的内容内联到 `mcdles.us.ci.conf` 的对应 server 块。
+6. 确认该 block 监听 8080/8443，并用 reload 重新载入 Nginx。
 
 `cf-proxy.service` 的关键配置包括：
 
@@ -449,6 +519,7 @@ CurseForge 返回 401、403、404、429 时，代理并不会返回 502，而是
 
 **小节来源**  
 - [cf-proxy.service:1-14](file://server/systemd/cf-proxy.service#L1-L14)
+- [mcdles-proxy-locations.conf:1-60](file://server/mcdles-proxy-locations.conf#L1-L60)
 
 ### Windows 开发侧准备
 
@@ -477,7 +548,9 @@ CurseForge 返回 401、403、404、429 时，代理并不会返回 502，而是
 
 CurseForge API 代理服务以极小的职责边界完成了三件事：保密地持有 Key、把 Key 注入上游请求、把干净稳定的响应返回给浏览器或启动器。它把密钥放在进程内存里，避免落入 nginx conf 与前端；通过 OpenSSL PBKDF2 增加离线破解成本；通过严格的请求头与响应头清洗，让跨站调用更可预测。
 
-它的缺点也值得记录：`Content-Length` 缺失时被静默降级、上游 4xx 原样透出但容易和业务期望不符、默认关闭 HTTP 长连接、以及 Python 注释中的 Python2 兼容在当前实现上并不成立。生产使用中建议配合 Nginx 监控日志、systemd 健康检查、上游状态码告警，以及针对大响应体的分块读写改造。
+生产部署中，Nginx 扮演了第二个安全面：`mcdles-proxy-locations.conf` 不仅承担转发，还统一签发 CORS、HSTS 与 `X-Content-Type-Options`，并通过 `proxy_hide_header Access-Control-Allow-Origin` 吃掉上游的那份，避免上游 Key 所在的服务对外暴露自身的跨域策略；同时通过 `qlm_req burst=20 nodelay` 与 `qlm_api_conn 8` 限制流量，防止裸探测打满 CurseForge 配额。
+
+它的缺点也值得记录：`Content-Length` 缺失时被静默降级、上游 4xx 原样透出但容易和业务期望不符、默认关闭 HTTP 长连接、以及 Python 注释中的 Python2 兼容在当前实现上并不成立。此外，CORS 的最终归属依赖于 Nginx location 块内的 `proxy_hide_header`/`add_header` 配对，任何 include 切分或 `always` 丢失都可能让跨域失效。生产使用中建议配合 Nginx 监控日志、systemd 健康检查、上游状态码告警，以及针对大响应体的分块读写改造。
 
 ## 附录：调用示例与脚本配合
 
@@ -486,11 +559,21 @@ CurseForge API 代理服务以极小的职责边界完成了三件事：保密�
 代理监听 `127.0.0.1:8898`，因此可通过本地循环回环地址访问：
 
 ```bash
-curl --location --request GET "http://127.0.0.1:8898/api/mods/search?gameId=432&searchFilter=jei&pageSize=1" \
-  --header "Accept: application/json"
+curl --location --request GET \
+  "http://127.0.0.1:8898/api/mods/search?gameId=432&searchFilter=jei&pageSize=1" \
+  --header "Accept: application/json" \
+  --header "x-api-key: test-token-does-not-matter-here"
 ```
 
-由于代理会自动补发 `Accept: application/json`，该请求最终到达 `https://api.curseforge.com/api/mods/search?...`，并由代理注入真实的 `x-api-key`。
+由于代理会自动补发 `Accept: application/json` 并注入真实的 `x-api-key`，上述 `x-api-key` 会在 `_forward()` 中被跳过，不会污染上游；最终到达 `https://api.curseforge.com/api/mods/search?...` 的请求一定携带本机持有的 Key。
+
+若要从 Nginx 公网路径观察最终响应头（包含 Nginx 签发的 CORS），可以：
+
+```bash
+curl -i "https://mcdles.us.ci/curseforge/api/mods/search?gameId=432&searchFilter=jei&pageSize=1"
+```
+
+对比两者可以发现：`127.0.0.1:8898` 直接返回的 `Access-Control-Allow-Origin: *` 来自 cf-proxy；公网 URL 返回的同名头来自 Nginx 的 `/curseforge/` location，而上游的那份已被 `proxy_hide_header` 吃掉。
 
 ### 对比：不带代理直接调用 CurseForge
 
@@ -544,9 +627,11 @@ sequenceDiagram
 |---|---|
 | 查看代理是否正常 | GET 一个简单 search 接口，观察是否得到 JSON |
 | 区分 4xx 与 502 | 401/403 表示上游拒绝；502 表示代理或其下游不可达 |
-| 查看响应头 | 使用详细响应选项确认 `Access-Control-Allow-Origin` 是否存在 |
+| 查看响应头 | 使用 `-i` 或 `--head` 确认 `Access-Control-Allow-Origin` 是否存在 |
 | 定位 Nginx 还是代理 | 分别请求 nginx 公网路径和 `127.0.0.1:8898` 本地路径，比较返回值差异 |
+| 确认配额是否被保护 | 观察 Nginx 是否因超限返回 429，而不是让请求继续打到上游 |
 
 **小节来源**  
 - [cf-proxy.py:32-90](file://server/cf-proxy.py#L32-L90)
+- [mcdles-proxy-locations.conf:36-46](file://server/mcdles-proxy-locations.conf#L36-L46)
 - [check-curseforge-key.ps1:50-73](file://scripts/check-curseforge-key.ps1#L50-L73)

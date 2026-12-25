@@ -488,7 +488,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
+        # 不给 Access-Control-Allow-Origin：调用方是启动器的 Rust HTTP 客户端，
+        # 不吃 CORS；通配符只会让别人的页面直接白嫖这份解析结果。
         self.end_headers()
         self.wfile.write(body)
 
@@ -497,7 +498,6 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         self.wfile.write(body)
 

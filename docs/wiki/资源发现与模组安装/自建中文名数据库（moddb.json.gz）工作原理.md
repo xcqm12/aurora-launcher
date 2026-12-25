@@ -4,6 +4,7 @@
 **本文档引用的文件**
 
 - [scripts/sync-mcmod-db.py](../../scripts/sync-mcmod-db.py)
+- [scripts/refresh-moddb-from-mirror.py](../../scripts/refresh-moddb-from-mirror.py)
 - [scripts/build-mcmod-db.py](../../scripts/build-mcmod-db.py)
 - [src-tauri/src/moddb.rs](../../src-tauri/src/moddb.rs)
 - [moddb/README.md](../../moddb/README.md)
@@ -31,9 +32,9 @@ Aurora 启动器的「中文精准匹配」能力依赖一份自建的中文名�
 
 整个流水线分为三段：
 
-- **构建侧**：Python 脚本从 MC百科的模组全库 `modlist.html` 与整合包列表 `modpack.html` 逐页抓取标题，提取 wiki 编号、中文名、英文名及类型，输出 v2 结构的 payload，最后原子替换为 `moddb.json.gz`。
-- **发布侧**：systemd timer + service 在服务器凌晨 04:20 定时运行同步脚本，产物写入 Web 根目录的 `/www/wwwroot/mc.qlm.org.cn/moddb.json.gz`，同时 jsDelivr、GitHub Release、分发站镜像等提供静态兜底。
-- **消费侧**：Rust 模块 `moddb.rs` 维护六路下载 URL、14 天过期刷新策略、本地版本滚动缓存键，并在库未命中时通过 MC百科搜索或自有 `/resolve` 服务做运行时兜底。
+- **构建侧**：Python 脚本 `sync-mcmod-db.py` 从 MC百科的模组全库 `modlist.html` 与整合包列表 `modpack.html` 逐页抓取标题，提取 wiki 编号、中文名、英文名及类型，输出 v2 结构的 payload，最后原子替换为 `moddb.json.gz`。抓取跑在 **154.222.28.228**（`aurora-moddb-crawl.timer`，每日 03:30），因为 45.205.23.64 的出口 IP 自 2026-12-08 起被 MC百科防火墙封禁；产物落在 `https://mcdles.us.ci/download/moddb.json.gz`，且刻意**不带签名**（154 上没有私钥）。
+- **签名与发布侧**：45 的 `aurora-moddb-sync.timer`（每日 04:20）跑 `refresh-moddb-from-mirror.py`，从上面的公开镜像 HTTPS 拉回产物，先做内容校验（schema v2、条目数下限、逐条目类型/长度、`updated` 必须比线上更新），通过后用 `/root/moddb-sign.key` 生成 `.sig`（ECDSA P-256 / SHA-256）并安装到 `mc.qlm.org.cn` 与分发站 `aurora.qlm.org.cn/download`；校验不过或镜像不比线上新就原样不动。私钥只在 45，仓库里没有。静态快照兜底另见仓库 `moddb/`（jsDelivr 按 tag 固定，保证 `.gz` 与 `.sig` 配对一致）与 GitHub Release。
+- **消费侧**：Rust 模块 `moddb.rs` 维护五路 HTTPS 下载 URL、内置验签公钥、14 天过期刷新策略、本地版本滚动缓存键，并在库未命中时通过 MC百科搜索或自有 `/resolve` 服务做运行时兜底。下载时优先返回**验签通过**的那一路；某一路签名校验失败就直接跳过（视为被篡改），只有所有源都没有可用签名时，才退回第一个无签名产物兜底，避免整条精准匹配链路断掉。
 
 这套设计的目标是让中文关键词不再只命中模糊翻译摘要，而是能通过「中文名 → 英文名 → Modrinth」的反查链路置顶真正匹配的模组，同时在网络抖动、源失效、版本变更等异常下保持主搜索流程可用。
 
@@ -43,23 +44,35 @@ Aurora 启动器的「中文精准匹配」能力依赖一份自建的中文名�
 
 | 路径 | 职责 |
 | --- | --- |
-| `scripts/sync-mcmod-db.py` | 主力同步脚本，抓取模组全库与整合包，生成 v2 payload 并原子替换 |
+| `scripts/sync-mcmod-db.py` | 主力抓取脚本（跑在 154），抓取模组全库与整合包，生成 v2 payload 并原子替换 |
+| `scripts/refresh-moddb-from-mirror.py` | 45 侧消费脚本：拉取 154 镜像 → 内容校验 → 签名 → 安装到两个站点（含旧库备份） |
 | `scripts/build-mcmod-db.py` | 旧版构建脚本，仅覆盖分类 24 子类，已弃用仅供历史参考 |
 | `scripts/mcmod-name-seed.json` | 种子库，补充分类目录未收录的知名模组中英文对照 |
-| `src-tauri/src/moddb.rs` | 启动器消费端：URL 回退、解码、缓存、精准匹配、运行时兜底 |
-| `server/systemd/aurora-moddb-sync.timer` | systemd 定时器，每日 04:20 触发同步任务 |
-| `server/systemd/aurora-moddb-sync.service` | systemd 服务单元，执行同步脚本并将产物写到 Web 目录 |
+| `src-tauri/src/moddb.rs` | 启动器消费端：URL 回退、验签、解码、缓存、精准匹配、运行时兜底 |
+| `server/systemd/aurora-moddb-crawl.timer` | 154 上的定时器，每日 03:30 触发抓取（必须早于 45 的拉取） |
+| `server/systemd/aurora-moddb-crawl.service` | 154 上的抓取服务，`--no-sign` 输出无签名产物到 `mcdles.us.ci/download` |
+| `server/systemd/aurora-moddb-sync.timer` | 45 上的定时器，每日 04:20 触发拉取与签名发布 |
+| `server/systemd/aurora-moddb-sync.service` | 45 上的服务单元，执行 `refresh-moddb-from-mirror.py` |
 | `moddb/README.md` | 产出物说明、重建命令与服务端部署约定 |
 
 ```mermaid
 graph TB
-    subgraph "构建与发布"
+    subgraph "154 · 抓取"
+        CTIMER["aurora-moddb-crawl.timer<br/>03:30 触发"]
+        CSERVICE["aurora-moddb-crawl.service<br/>systemd oneshot"]
         SYNC["sync-mcmod-db.py<br/>模组+整合包抓取"]
-        SEED["mcmod-name-seed.json<br/>种子库"]
-        SERVICE["aurora-moddb-sync.service<br/>systemd oneshot"]
-        TIMER["aurora-moddb-sync.timer<br/>04:20 触发"]
-        OUT["/www/wwwroot/mc.qlm.org.cn/moddb.json.gz"]
+        MIRROR["mcdles.us.ci/download<br/>moddb.json.gz（无签名）"]
     end
+
+    subgraph "45 · 校验与签名"
+        TIMER["aurora-moddb-sync.timer<br/>04:20 触发"]
+        SERVICE["aurora-moddb-sync.service<br/>systemd oneshot"]
+        REFRESH["refresh-moddb-from-mirror.py<br/>结构/条目数/时间戳校验"]
+        KEY["/root/moddb-sign.key<br/>ECDSA P-256"]
+        OUT["mc.qlm.org.cn + 分发站<br/>moddb.json.gz + .sig"]
+    end
+
+    SEED["mcmod-name-seed.json<br/>种子库"]
 
     subgraph "消费端"
         MODDB_RS["moddb.rs<br/>URL 回退 / 解码 / 缓存 / 查找"]
@@ -67,10 +80,15 @@ graph TB
         MODRINTH["Modrinth API"]
     end
 
+    CTIMER --> CSERVICE
+    CSERVICE --> SYNC
+    SYNC -->|"os.replace 原子写"| MIRROR
     TIMER --> SERVICE
-    SERVICE --> SYNC
-    SYNC --> OUT
-    OUT -->|"MODDB_URLS 六路回退"| MODDB_RS
+    SERVICE --> REFRESH
+    REFRESH -->|"HTTPS 拉取"| MIRROR
+    REFRESH -->|"校验通过后签名"| KEY
+    KEY --> OUT
+    OUT -->|"MODDB_URLS 五路回退"| MODDB_RS
     SEED -.->|"服务端 /resolve 合并"| SEARCH
     MODDB_RS --> SEARCH
     MODDB_RS --> MODRINTH
@@ -81,7 +99,10 @@ graph TB
 - [scripts/sync-mcmod-db.py:28-31](../../scripts/sync-mcmod-db.py#L28-L31)
 - [scripts/sync-mcmod-db.py:157-201](../../scripts/sync-mcmod-db.py#L157-L201)
 - [server/systemd/aurora-moddb-sync.timer:1-10](../../server/systemd/aurora-moddb-sync.timer#L1-L10)
-- [server/systemd/aurora-moddb-sync.service:1-12](../../server/systemd/aurora-moddb-sync.service#L1-L12)
+- [server/systemd/aurora-moddb-crawl.service:1-16](../../server/systemd/aurora-moddb-crawl.service#L1-L16)
+- [server/systemd/aurora-moddb-crawl.timer:1-11](../../server/systemd/aurora-moddb-crawl.timer#L1-L11)
+- [scripts/refresh-moddb-from-mirror.py:1-174](../../scripts/refresh-moddb-from-mirror.py#L1-L174)
+- [server/systemd/aurora-moddb-sync.service:1-16](../../server/systemd/aurora-moddb-sync.service#L1-L16)
 - [src-tauri/src/moddb.rs:24-53](../../src-tauri/src/moddb.rs#L24-L53)
 
 ## 核心组件
@@ -233,45 +254,53 @@ sequenceDiagram
 - [src-tauri/src/moddb.rs:376-539](../../src-tauri/src/moddb.rs#L376-L539)
 - [src-tauri/src/moddb.rs:540-720](../../src-tauri/src/moddb.rs#L540-L720)
 
-### 服务端定时同步任务
+### 服务端定时任务（154 抓取 + 45 签名）
 
-同步过程由 systemd 驱动，保证即使服务器重启也能按计划补跑：
+同步拆成两台机器上的两条 systemd 链，重启后都能按计划补跑：
 
-| 配置项 | 值 | 作用 |
-| --- | --- | --- |
-| `OnCalendar` | `*-*-* 04:20:00` | 每天凌晨 04:20 触发 |
-| `RandomizedDelaySec` | `20m` | 随机延迟最多 20 分钟，避免集中竞争 |
-| `Persistent` | `true` | 开机后补跑上次未执行的周期任务 |
-| `Type` | `oneshot` | 同步是短任务而非常驻服务 |
-| `ExecStart` | `python3 ... sync-mcmod-db.py --out /www/wwwroot/mc.qlm.org.cn/moddb.json.gz --cache /var/cache/aurora-moddb` | 指定输出目录与页面缓存目录 |
-| `ExecStartPost` | `/bin/chown www:www /www/wwwroot/mc.qlm.org.cn/moddb.json.gz` | 写入后调整 Web 可访问权限 |
-| `TimeoutStartSec` | `7200` | 允许一次同步最长 2 小时 |
+| 主机 | 配置项 | 值 | 作用 |
+| --- | --- | --- | --- |
+| 154 | `OnCalendar` | `*-*-* 03:30:00` | 每天凌晨抓取（必须早于 45 的拉取） |
+| 154 | `RandomizedDelaySec` | `10m` | 随机延迟，避免抓取节奏被固化 |
+| 154 | `Persistent` | `true` | 开机后补跑上次未执行的周期任务 |
+| 154 | `ExecStart` | `python3 ... sync-mcmod-db.py --out /www/wwwroot/mcdles.us.ci/download/moddb.json.gz --cache /var/cache/aurora-moddb --no-sign` | 抓取并发布无签名产物 |
+| 45 | `OnCalendar` | `*-*-* 04:20:00` | 每天凌晨拉取镜像并签名发布 |
+| 45 | `ExecStart` | `python3 ... refresh-moddb-from-mirror.py --src https://mcdles.us.ci/download/moddb.json.gz` | 校验 → 签名 → 安装 |
+| 45 | `Environment` | `PYTHONIOENCODING=utf-8` | 主机默认 POSIX locale，不设则日志里的中文被写成转义 |
+| 两者 | `Type` / `Nice` / `IOSchedulingClass` | `oneshot` / `10` / `idle` | 短任务、低优先级，不抢生产负载 |
 
-这个设计配合脚本内部的 `--cache /var/cache/aurora-moddb` 实现「20 小时 TPL 级别缓存 + 2% 失败页保护 + 串行重试」，使真正的重度抓取只在超期或明确 `--refresh` 时才发生，而正常调度只做增量式轻量操作。
+抓取端配合脚本内部的 `--cache /var/cache/aurora-moddb` 实现「20 小时 TTL 页面缓存 + 2% 失败页保护 + 串行重试」，使真正的重度翻页只在超期或明确 `--refresh` 时才发生；签名端只关心「拉到的是不是一份合规且更新过的库」，因此一次拉取只有几百 KB。旧的 `ExecStartPost` chown 已删除——权限由发布脚本自己处理，缺文件时也不会把服务标成失败。
 
 **本节源文件**
 
 - [server/systemd/aurora-moddb-sync.timer:1-10](../../server/systemd/aurora-moddb-sync.timer#L1-L10)
-- [server/systemd/aurora-moddb-sync.service:1-12](../../server/systemd/aurora-moddb-sync.service#L1-L12)
+- [server/systemd/aurora-moddb-crawl.service:1-16](../../server/systemd/aurora-moddb-crawl.service#L1-L16)
+- [server/systemd/aurora-moddb-crawl.timer:1-11](../../server/systemd/aurora-moddb-crawl.timer#L1-L11)
+- [scripts/refresh-moddb-from-mirror.py:1-174](../../scripts/refresh-moddb-from-mirror.py#L1-L174)
+- [server/systemd/aurora-moddb-sync.service:1-16](../../server/systemd/aurora-moddb-sync.service#L1-L16)
 
 ## 架构总览
 
 整体工作流可以拆成三条线：
 
-1. **数据构建线**：定时任务激活服务单元，执行 `sync-mcmod-db.py`；脚本读取 `--cache` 中的前一版页面，必要时向 MC百科翻页抓取，解析后生成 v2 payload，再通过 `.tmp` + `os.replace` 原子落地。
-2. **数据发布线**：产物直接写入 `mc.qlm.org.cn` 的站点根目录；`moddb/README.md` 同时说明 jsDelivr 仓库快照、GitHub Release 资产和分发站 `download/moddb.json.gz` 均可作为静态备份。
-3. **客户端消费线**：启动器按 `MODDB_URLS` 优先级依次请求，满足长度要求后立即解压解码；内存中存在且 schema 达标时复用 `Arc<ModDb>`，否则按 14 天 `REFRESH_SECS` 刷新的规则降级到本地文件或再次外网请求。
+1. **数据构建线**：154 的定时任务激活服务单元，执行 `sync-mcmod-db.py`；脚本读取 `--cache` 中的前一版页面，必要时向 MC百科翻页抓取，解析后生成 v2 payload，再通过 `.tmp` + `os.replace` 原子落地到 `mcdles.us.ci/download/`。
+2. **数据发布线**：45 的定时任务用 `refresh-moddb-from-mirror.py` 通过 HTTPS 拉回该产物，校验通过后用本机私钥签名，把 `moddb.json.gz` + `.sig` 一起装到 `mc.qlm.org.cn` 站点根目录和分发站 `download/`；`moddb/README.md` 同时说明仓库快照（jsDelivr 按 tag 固定）与 GitHub Release 作为静态备份。
+3. **客户端消费线**：启动器按 `MODDB_URLS` 优先级依次请求，满足长度要求后先验签；验签通过立即返回，签名缺失则暂存为兜底，签名不符直接跳过该源。内存中存在且 schema 达标时复用 `Arc<ModDb>`，否则按 14 天 `REFRESH_SECS` 刷新的规则降级到本地文件或再次外网请求。
 
 ```mermaid
 graph LR
-    Timer["aurora-moddb-sync.timer<br/>04:20 触发"] --> Service["aurora-moddb-sync.service"]
-    Service --> Script["sync-mcmod-db.py"]
-    Script --> CacheDir["--cache 页面级缓存<br/>.syncdb 或 /var/cache/aurora-moddb"]
-    Script --> Output["/www/wwwroot/mc.qlm.org.cn/moddb.json.gz"]
+    CTimer["aurora-moddb-crawl.timer<br/>154 · 03:30"] --> CService["aurora-moddb-crawl.service"]
+    CService --> Script["sync-mcmod-db.py"]
+    Script --> CacheDir["--cache 页面级缓存<br/>/var/cache/aurora-moddb"]
+    Script --> Mirror["mcdles.us.ci/download<br/>moddb.json.gz（无签名）"]
+    Timer["aurora-moddb-sync.timer<br/>45 · 04:20"] --> Service["aurora-moddb-sync.service"]
+    Service --> Refresh["refresh-moddb-from-mirror.py"]
+    Mirror -->|"HTTPS 拉取"| Refresh
+    Refresh --> Key["/root/moddb-sign.key"]
+    Key --> Output["mc.qlm.org.cn + 分发站<br/>moddb.json.gz + .sig"]
+    Output --> Cdn["jsDelivr tag 快照"]
     Output --> Release["GitHub Release"]
-    Output --> Cdn["jsDelivr 仓库快照"]
-    Output --> Proxy["分发站 download 镜像"]
-    Client["Aurora 启动器"] --> Urls["MODDB_URLS 六路回退"]
+    Client["Aurora 启动器"] --> Urls["MODDB_URLS 五路回退 + 验签"]
     Urls --> Decoded["decode_db() / 版本 & schema 校验"]
     Decoded --> Lookup["moddb_lookup()"]
     Lookup --> Fallback["/resolve 与 MC百科搜索"]
@@ -281,7 +310,10 @@ graph LR
 **图表来源**
 
 - [server/systemd/aurora-moddb-sync.timer:1-10](../../server/systemd/aurora-moddb-sync.timer#L1-L10)
-- [server/systemd/aurora-moddb-sync.service:1-12](../../server/systemd/aurora-moddb-sync.service#L1-L12)
+- [server/systemd/aurora-moddb-crawl.service:1-16](../../server/systemd/aurora-moddb-crawl.service#L1-L16)
+- [server/systemd/aurora-moddb-crawl.timer:1-11](../../server/systemd/aurora-moddb-crawl.timer#L1-L11)
+- [scripts/refresh-moddb-from-mirror.py:1-174](../../scripts/refresh-moddb-from-mirror.py#L1-L174)
+- [server/systemd/aurora-moddb-sync.service:1-16](../../server/systemd/aurora-moddb-sync.service#L1-L16)
 - [scripts/sync-mcmod-db.py:157-201](../../scripts/sync-mcmod-db.py#L157-L201)
 - [src-tauri/src/moddb.rs:24-53](../../src-tauri/src/moddb.rs#L24-L53)
 - [src-tauri/src/moddb.rs:148-192](../../src-tauri/src/moddb.rs#L148-L192)
@@ -495,7 +527,10 @@ graph TB
 - [src-tauri/src/moddb.rs:24-53](../../src-tauri/src/moddb.rs#L24-L53)
 - [src-tauri/src/moddb.rs:278-375](../../src-tauri/src/moddb.rs#L278-L375)
 - [server/systemd/aurora-moddb-sync.timer:1-10](../../server/systemd/aurora-moddb-sync.timer#L1-L10)
-- [server/systemd/aurora-moddb-sync.service:1-12](../../server/systemd/aurora-moddb-sync.service#L1-L12)
+- [server/systemd/aurora-moddb-crawl.service:1-16](../../server/systemd/aurora-moddb-crawl.service#L1-L16)
+- [server/systemd/aurora-moddb-crawl.timer:1-11](../../server/systemd/aurora-moddb-crawl.timer#L1-L11)
+- [scripts/refresh-moddb-from-mirror.py:1-174](../../scripts/refresh-moddb-from-mirror.py#L1-L174)
+- [server/systemd/aurora-moddb-sync.service:1-16](../../server/systemd/aurora-moddb-sync.service#L1-L16)
 
 主要耦合点与边界如下：
 
@@ -504,7 +539,7 @@ graph TB
 | MC百科列表页面 | 数据源 | 失败页比例保护 + 第一轮并发 + 第二轮串行重试 |
 | 页面级缓存 | 磁盘 | TTL 过期后重新抓取 |
 | 自建站输出文件 | 发布产物 | `.tmp` + `os.replace` 原子替换 |
-| 六路下载 URL | 分发通道 | 逐地址尝试并返回第一个合格响应 |
+| 五路下载 URL | 分发通道 | 逐地址尝试并返回第一个合格响应 |
 | `/resolve` 与搜索页 | 运行时兜底 | 失败时静默返回空，不阻塞主搜索 |
 | Modrinth API | 精确反查 | 各自独立 6 秒超时，失败直接跳过 |
 
@@ -561,7 +596,7 @@ graph TB
 
 `moddb.json.gz` 的核心价值是把 MC百科公开的模组与整合包名称整理为结构化映射，并以稳定版本向前演进。新版 `scripts/sync-mcmod-db.py` 取代了只覆盖单一分类的旧脚本，实现了全库抓取、类型标注、页面级 TTL 缓存、失败页保护、串行重试与原子替换；服务端 systemd 定时器把它纳入每天 04:20 的运行节奏。
 
-客户端侧通过六路 URL 回退、14 天过期刷新、schema 版本感知、本地文件与内存双层缓存、以及 `LIVE_CACHE_NS` 驱动的滚动失效，把外部资源波动的影响控制在最小范围内。库未命中时还能降级到自有 `/resolve` 服务和 MC百科搜索页，最终由 Modrinth 完成精确反查。
+客户端侧通过五路 URL 回退、内置公钥验签、14 天过期刷新、schema 版本感知、本地文件与内存双层缓存、以及 `LIVE_CACHE_NS` 驱动的滚动失效，把外部资源波动的影响控制在最小范围内。库未命中时还能降级到自有 `/resolve` 服务和 MC百科搜索页，最终由 Modrinth 完成精确反查。
 
 这套设计没有把中文名数据库变成强依赖：解析失败、下载失败或超期只会影响精准匹配，不会破坏正常的模组搜索体验；但它也为「旅行者背包」「精妙背包」「互补光影」这类中文关键词提供了高度接近人类直觉的命中顺序。
 
@@ -595,7 +630,7 @@ graph TB
 | `CLEAN_RE` / `TAG_PREFIX_RE` / `CJK_RE` | `sync-mcmod-db.py` | 标题清理与中文过滤 |
 | `CACHE_TTL` | `sync-mcmod-db.py` | 页面缓存 20 小时有效 |
 | `DELAY` / `WORKERS` | `sync-mcmod-db.py` | 抓取节流与工作线程数 |
-| `MODDB_URLS` | `moddb.rs` | 六路下载地址 |
+| `MODDB_URLS` | `moddb.rs` | 五路 HTTPS 下载地址 |
 | `REFRESH_SECS` | `moddb.rs` | 14 天刷新阈值 |
 | `LIVE_CACHE_NS` | `moddb.rs` | 运行时缓存命名空间，用于滚动失效 |
 | `MODDB_SCHEMA` | `moddb.rs` | v2 起支持 `kind` |

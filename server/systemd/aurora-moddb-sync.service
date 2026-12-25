@@ -1,5 +1,5 @@
 [Unit]
-Description=Aurora moddb sync (MC百科 模组 + 整合包)
+Description=Aurora moddb refresh (从 154 镜像拉取 → 校验 → 本机签名发布)
 Wants=network-online.target
 After=network-online.target
 
@@ -7,8 +7,8 @@ After=network-online.target
 Type=oneshot
 Nice=10
 IOSchedulingClass=idle
-ExecStart=/usr/bin/python3 /usr/local/bin/sync-mcmod-db.py --out /www/wwwroot/mc.qlm.org.cn/moddb.json.gz --cache /var/cache/aurora-moddb
-# .sig 是启动器验签用的（src-tauri/src/moddb.rs 内置公钥），缺签名只会退回
-# 无源校验，但权限不对会让 nginx 直接 403，所以和库本体一起 chown。
-ExecStartPost=/bin/chown www:www /www/wwwroot/mc.qlm.org.cn/moddb.json.gz /www/wwwroot/mc.qlm.org.cn/moddb.json.gz.sig
-TimeoutStartSec=7200
+# 45 自己抓 MC百科 已经不可能（出口 IP 被封），改为消费 154 的公开镜像。
+# 私钥只在这台机器上，所以「签名」这一步必须留在 45：154 只出明文 .gz。
+# 校验（schema / 条目数 / 时间戳必须更新）在脚本里，失败就不动线上文件。
+ExecStart=/usr/bin/python3 /usr/local/bin/refresh-moddb-from-mirror.py --src https://mcdles.us.ci/download/moddb.json.gz
+TimeoutStartSec=900

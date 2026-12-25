@@ -1,0 +1,16 @@
+[Unit]
+Description=Aurora moddb crawl (154 · MC百科 未被封禁的出口)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+Nice=10
+IOSchedulingClass=idle
+# 45 的出口 IP 被 MC百科 封了（2026-12-08 起），所以抓取放在 154。
+# 这台机器上没有签名私钥，产物刻意不带 .sig —— 由 45 拉回去自己签。
+ExecStart=/usr/bin/python3 /usr/local/bin/sync-mcmod-db.py --out /www/wwwroot/mcdles.us.ci/download/moddb.json.gz --cache /var/cache/aurora-moddb --no-sign
+TimeoutStartSec=7200
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectHome=yes

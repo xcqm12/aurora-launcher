@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily MC百科 moddb crawl on 154 (Aurora)
+
+[Timer]
+# 必须早于 45 的 aurora-moddb-sync.timer（04:20 拉取签名）
+OnCalendar=*-*-* 03:30:00
+RandomizedDelaySec=10m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

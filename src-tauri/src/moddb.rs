@@ -17,8 +17,10 @@ use std::{
 
 use crate::{data_dir, http_client, launcher_user_agent, unix_now};
 
-/// 数据库发布地址（gzip JSON，构建管线生成）。
-const MODDB_URLS: [&str; 6] = [
+/// 数据库发布地址（gzip JSON，构建管线生成）。全部必须是 HTTPS：
+/// 这份库决定「中文名 → 哪个模组」，中间人改内容就能把用户导向同名
+/// 恶意模组，明文 HTTP 源等于把校验白做。
+const MODDB_URLS: [&str; 5] = [
     // 自建同步服务（服务端每天自动更新，含模组 + 整合包）优先；
     // aurora.qlm.org.cn 为其镜像（分发站已迁移到 45 服务器）；
     // 其余为静态快照兜底。
@@ -27,8 +29,15 @@ const MODDB_URLS: [&str; 6] = [
     "https://mcdles.us.ci/download/moddb.json.gz",
     "https://cdn.jsdelivr.net/gh/xcqm12/aurora-launcher@main/moddb/moddb.json.gz",
     "https://github.com/xcqm12/aurora-launcher/releases/download/v0.7.2/moddb.json.gz",
-    "http://mc.qlm.org.cn/moddb.json.gz",
 ];
+/// 解压后体积上限：库本身约 4 MB，留足余量又能挡住 gzip 炸弹。
+const MODDB_MAX_DECOMPRESSED: u64 = 64 * 1024 * 1024;
+/// 下载体积上限（压缩态）。
+const MODDB_MAX_DOWNLOAD: u64 = 32 * 1024 * 1024;
+/// 条目数上限：超限说明数据异常，宁可不用也不进内存。
+const MODDB_MAX_ENTRIES: usize = 200_000;
+/// 单条名称长度上限（正常中文名/英文名都在几十字符内）。
+const MODDB_MAX_NAME_CHARS: usize = 200;
 /// 超过该时长（秒）后自动刷新（14 天）。
 const REFRESH_SECS: u64 = 14 * 24 * 3600;
 /// 自建 Modrinth API 反代（mc.qlm.org.cn，nginx 缓存 10 分钟）。
@@ -79,11 +88,14 @@ fn db_cache() -> &'static Mutex<Option<(u64, std::sync::Arc<ModDb>)>> {
 
 fn decode_db(bytes: &[u8]) -> Result<ModDb, String> {
     let text = if bytes.starts_with(&[0x1f, 0x8b]) {
-        let mut decoder = GzDecoder::new(bytes);
+        let mut decoder = GzDecoder::new(bytes).take(MODDB_MAX_DECOMPRESSED + 1);
         let mut text = String::new();
         decoder
             .read_to_string(&mut text)
             .map_err(|e| format!("moddb 解压失败：{e}"))?;
+        if text.len() as u64 > MODDB_MAX_DECOMPRESSED {
+            return Err("moddb 解压后超出体积上限".into());
+        }
         text
     } else {
         String::from_utf8_lossy(bytes).into_owned()
@@ -94,12 +106,19 @@ fn decode_db(bytes: &[u8]) -> Result<ModDb, String> {
     let schema = value.get("v").and_then(|v| v.as_u64()).unwrap_or(1);
     let mut entries = Vec::new();
     if let Some(list) = value.get("entries").and_then(|v| v.as_array()) {
+        if list.len() > MODDB_MAX_ENTRIES {
+            return Err(format!("moddb 条目数异常（{}）", list.len()));
+        }
         for item in list {
             let Some(fields) = item.as_array() else { continue };
             let Some(id) = fields.first().and_then(|v| v.as_u64()) else {
                 continue;
             };
-            let Some(cn) = fields.get(1).and_then(|v| v.as_str()) else {
+            let Some(cn) = fields
+                .get(1)
+                .and_then(|v| v.as_str())
+                .filter(|v| v.chars().count() <= MODDB_MAX_NAME_CHARS)
+            else {
                 continue;
             };
             entries.push(ModDbEntry {
@@ -108,7 +127,7 @@ fn decode_db(bytes: &[u8]) -> Result<ModDb, String> {
                 english: fields
                     .get(2)
                     .and_then(|v| v.as_str())
-                    .filter(|v| !v.is_empty())
+                    .filter(|v| !v.is_empty() && v.chars().count() <= MODDB_MAX_NAME_CHARS)
                     .map(str::to_string),
                 kind: fields
                     .get(3)
@@ -158,8 +177,10 @@ async fn download_db(app: &tauri::AppHandle) -> Result<Vec<u8>, String> {
             .await;
         match attempt {
             Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-                Ok(bytes) if bytes.len() > 16 => return Ok(bytes.to_vec()),
-                Ok(_) => last_error = format!("{url}：响应过小"),
+                Ok(bytes) if (16..=MODDB_MAX_DOWNLOAD as usize).contains(&bytes.len()) => {
+                    return Ok(bytes.to_vec())
+                }
+                Ok(_) => last_error = format!("{url}：响应体积不合规"),
                 Err(e) => last_error = format!("{url}：{e}"),
             },
             Ok(resp) => last_error = format!("{url}：HTTP {}", resp.status().as_u16()),
@@ -974,6 +995,39 @@ mod moddb_tests {
         assert_eq!(db.entries[1].english, None);
         assert_eq!(db.entries[1].kind, "mod");
         assert_eq!(db.entries[2].kind, "modpack");
+    }
+
+    #[test]
+    fn sources_are_https_only() {
+        // 这份库决定「中文名 → 哪个模组」，明文 HTTP 源等于给中间人
+        // 递刀（改内容即可把用户导向同名恶意模组）。
+        for url in MODDB_URLS {
+            assert!(url.starts_with("https://"), "中文名库源必须是 HTTPS：{url}");
+        }
+    }
+
+    #[test]
+    fn absurd_payloads_are_rejected() {
+        // 超长「名称」不进内存，正常条目照常保留。
+        let payload = serde_json::json!({
+            "v": 2u64,
+            "updated": 1u64,
+            "entries": [
+                [1u64, "甲".repeat(5000), "Junk", "mod"],
+                [2u64, "旅人标题", "Traveler's Titles", "mod"]
+            ]
+        });
+        let db = decode_db(&gzip_compress(payload.to_string().as_bytes())).expect("decode");
+        assert_eq!(db.entries.len(), 1);
+        assert_eq!(db.entries[0].chinese, "旅人标题");
+
+        // 条目数超上限视为数据异常，整库拒收而不是静默截断。
+        let many: Vec<Vec<serde_json::Value>> = (0..=MODDB_MAX_ENTRIES)
+            .map(|i| vec![serde_json::json!(i), "模组".into(), "Mod".into()])
+            .collect();
+        let payload = serde_json::json!({ "v": 2u64, "updated": 1u64, "entries": many });
+        let gz = gzip_compress(payload.to_string().as_bytes());
+        assert!(decode_db(&gz).is_err(), "条目数超限必须拒收");
     }
 
     fn gzip_compress(data: &[u8]) -> Vec<u8> {

@@ -28,7 +28,10 @@ const MODDB_URLS: [&str; 5] = [
     "https://mc.qlm.org.cn/moddb.json.gz",
     "https://aurora.qlm.org.cn/download/moddb.json.gz",
     "https://mcdles.us.ci/download/moddb.json.gz",
-    "https://cdn.jsdelivr.net/gh/xcqm12/aurora-launcher@main/moddb/moddb.json.gz",
+    // 按 tag 而不是 `@main` 固定：jsDelivr 对分支引用会缓存数天，刷新数据库后
+    // 容易出现「旧 .gz + 新 .sig」这种对不上的组合，验签失败只能整个源跳过。
+    // tag 指向的提交里两个文件一起落地，永远一致（随版本发布一起更新此行）。
+    "https://cdn.jsdelivr.net/gh/xcqm12/aurora-launcher@v0.7.5/moddb/moddb.json.gz",
     "https://github.com/xcqm12/aurora-launcher/releases/download/v0.7.2/moddb.json.gz",
 ];
 /// 数据库签名公钥（ECDSA P-256 / SHA-256，SPKI DER 的 base64）。私钥只在构建机

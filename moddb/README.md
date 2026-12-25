@@ -22,10 +22,13 @@ kind = `mod` / `modpack`），由 `scripts/sync-mcmod-db.py` 从 MC百科公开�
   没有签名的源才作为无签名兜底。私钥只在 45，仓库里没有；
   45 签的是 154 抓取的内容，所以签字前的内容校验（条目结构、长度、时间戳）
   是必需的，旧文件每次发布前备份到 `45:/root/moddb-backup/`。
-- 静态快照发布：本目录随仓库走 jsDelivr
-  （`cdn.jsdelivr.net/gh/xcqm12/aurora-launcher@main/moddb/moddb.json.gz`），
-  同时作为 Release 资产与分发站 `download/moddb.json.gz` 提供；
-  本目录一并放 `.sig`，这样 jsDelivr / GitHub raw 两个兜底源也是可验证的。
+- 静态快照发布：启动器里的 jsDelivr 兜底源按 **tag** 固定
+  （`cdn.jsdelivr.net/gh/xcqm12/aurora-launcher@v0.7.5/moddb/moddb.json.gz`），
+  因为 jsDelivr 对 `@main` 会缓存数天，刷新库后会出现「旧 .gz + 新 .sig」
+  这种对不上的组合（验签失败 → 整个源被跳过）；tag 指向的提交里两个文件
+  一起落地，永远一致。改这行要和版本发布一起做。
+  本目录一并放 `.sig`，这样 jsDelivr / GitHub raw 两个兜底源也是可验证的；
+  同一对文件也作为分发站 `download/moddb.json.gz(.sig)` 提供。
 - 复核：`cargo test --offline --lib -- --ignored published`
   （需 `MODDB_SIG_FIXTURE` / `MODDB_SIG_FILE` 指向线上下载的 gz 与 sig）
 - 旧版分类目录构建脚本 `scripts/build-mcmod-db.py` 仅覆盖一个模组分类，

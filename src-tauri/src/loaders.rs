@@ -897,10 +897,87 @@ fn snapshot_file_name(metadata_xml: &str) -> Option<String> {
     Some(format!("{timestamp}-{build}"))
 }
 
+/// 加载器元数据里的 `url` 字段是远程文档指定的仓库地址，等同于「外部输入决定
+/// 下载来源」。只接受 HTTPS + 已知 Maven 主机，其余一律回退到按 groupId 选定的
+/// 官方仓库，避免元数据被替换后从任意站点拉 JAR 进 classpath。
+fn allowed_library_repo(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    matches!(
+        host,
+        "repo.mumfrey.com"
+            | "dl.liteloader.com"
+            | "maven.creeperhost.net"
+            | "repo1.maven.org"
+            | "repo.maven.apache.org"
+            | "libraries.minecraft.net"
+            | "repo.spongepowered.org"
+    ) || host.ends_with(".liteloader.com")
+        || host.ends_with(".mumfrey.com")
+        || host.ends_with(".fabricmc.net")
+        || host.ends_with(".neoforged.net")
+        || host.ends_with(".minecraftforge.net")
+}
+
+/// Maven 仓库的 `<artifact>.jar.sha1` 旁挂文件：内容是一行 40 位十六进制
+/// （部分仓库会写成 `<sha1>  <文件名>` 的 sha1sum 格式）。格式不合法返回 None。
+fn parse_digest_sidecar(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let first = text.split_whitespace().next()?;
+    if first.len() == 40 && first.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(first.to_lowercase())
+    } else {
+        None
+    }
+}
+
+/// 核心 JAR 的完整性判定：SHA-1 旁挂文件是必查项（缺文件/格式非法都视为不可信），
+/// 元数据 md5 只作为额外的交叉核对，同样不允许「不一致也放行」。
+fn liteloader_digest_error(
+    core_bytes: &[u8],
+    sha1_expected: Option<&str>,
+    md5_expected: &str,
+) -> Result<(), String> {
+    let Some(expected) = sha1_expected else {
+        return Err(
+            "LiteLoader 仓库未提供可用的 .jar.sha1 校验文件，无法确认下载内容，已中止".into(),
+        );
+    };
+    let actual_sha1 = hex::encode(Sha1::digest(core_bytes));
+    if actual_sha1 != expected {
+        return Err(format!(
+            "LiteLoader 核心 JAR 的 SHA-1 与官方校验文件不一致（期望 {expected}，实际 {actual_sha1}），已中止"
+        ));
+    }
+    let declared_md5 = md5_expected.trim();
+    if !declared_md5.is_empty() {
+        if declared_md5.len() != 32 || !declared_md5.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err("LiteLoader 元数据提供的 md5 格式不合法，已中止".into());
+        }
+        use ::md5::Digest as Md5Digest;
+        let actual_md5 = hex::encode(::md5::Md5::digest(core_bytes));
+        if actual_md5 != declared_md5.to_lowercase() {
+            return Err(format!(
+                "LiteLoader 核心 JAR 的 md5 与官方元数据不一致（期望 {}，实际 {actual_md5}），已中止",
+                declared_md5.to_lowercase()
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn library_repo_base(name: &str, declared: Option<&str>) -> String {
     if let Some(url) = declared {
-        if !url.trim().is_empty() {
-            return url.trim_end_matches('/').to_string();
+        let trimmed = url.trim();
+        if !trimmed.is_empty() && allowed_library_repo(trimmed) {
+            return trimmed.trim_end_matches('/').to_string();
         }
     }
     if name.starts_with("org.spongepowered:") {
@@ -978,21 +1055,20 @@ async fn install_liteloader(
         Err(_) => format!("liteloader-{version_str}.jar"),
     };
     let core_url = format!("{LITELOADER_REPO}com/mumfrey/liteloader/{version_str}/{core_name}");
+    // 先取仓库自己的 .jar.sha1 旁挂文件，再下载 JAR：没有期望摘要就不落盘。
+    let sha1_expected = match fetch(&client, &format!("{core_url}.sha1")).await {
+        Ok(bytes) => parse_digest_sidecar(&bytes),
+        Err(_) => None,
+    };
     let core_bytes = fetch(&client, &core_url).await?;
+    // 元数据取不到时（dl.liteloader.com 对 http/https 都返回 500）md5 允许为空，
+    // 但同源 HTTPS 的 SHA-1 缺失或失配必须中止，不能退回"结构合法就放行"。
+    liteloader_digest_error(&core_bytes, sha1_expected.as_deref(), &md5_expected)?;
     if !verify_jar_contains(
         &core_bytes,
         "com/mumfrey/liteloader/launch/LiteLoaderTweaker.class",
     )? {
         return Err("下载的 LiteLoader 核心 JAR 缺少 LiteLoaderTweaker，已中止".into());
-    }
-    {
-        use md5::Digest as Md5Digest;
-        let actual = hex::encode(md5::Md5::digest(&core_bytes));
-        if !md5_expected.is_empty() && actual != md5_expected.to_lowercase() {
-            log.push_str(&format!(
-                "注意：官方元数据 md5（{md5_expected}）与实际（{actual}）不一致，已按“有效 JAR 且包含 Tweaker”放行。\n"
-            ));
-        }
     }
 
     // Collect the libraries the official installer would write into the
@@ -1160,8 +1236,8 @@ async fn install_liteloader(
 const OPTIFINE_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AuroraLauncher";
 const OPTIFINE_MAX_BYTES: usize = 40 * 1024 * 1024;
 const OPTIFINE_DRIVER: &[u8] = include_bytes!("../resources/AuroraOptiFineDriver.class");
-const LITELOADER_META: &str = "http://dl.liteloader.com/versions/versions.json";
-const LITELOADER_REPO: &str = "http://repo.mumfrey.com/content/repositories/snapshots/";
+const LITELOADER_META: &str = "https://dl.liteloader.com/versions/versions.json";
+const LITELOADER_REPO: &str = "https://repo.mumfrey.com/content/repositories/snapshots/";
 const SPONGE_REPO: &str = "https://repo.spongepowered.org/maven/";
 const MAVEN_CENTRAL: &str = "https://repo1.maven.org/maven2/";
 
@@ -1530,10 +1606,82 @@ mod tests {
             library_repo_base("net.minecraft:launchwrapper:1.12", None),
             "https://libraries.minecraft.net"
         );
+        // 元数据声明的仓库地址：明文 HTTP 与未知主机不采信，回退到默认路由。
         assert_eq!(
             library_repo_base("net.minecraft:launchwrapper:1.12", Some("http://ignored/")),
-            "http://ignored"
+            "https://libraries.minecraft.net"
         );
+        assert_eq!(
+            library_repo_base("com.example:x:1.0", Some("https://evil.test/repo/")),
+            "https://libraries.minecraft.net"
+        );
+        assert_eq!(
+            library_repo_base(
+                "org.ow2.asm:asm-all:5.2",
+                Some("https://libraries.minecraft.net.evil.example/maven")
+            ),
+            MAVEN_CENTRAL
+        );
+        // 官方主机才允许覆盖，且尾部斜杠按原逻辑去掉。
+        assert_eq!(
+            library_repo_base(
+                "net.minecraftforge:forge:1.0",
+                Some("https://maven.creeperhost.net/trove/")
+            ),
+            "https://maven.creeperhost.net/trove"
+        );
+        assert_eq!(
+            library_repo_base("com.mumfrey:liteloader:1.0", Some("https://repo.mumfrey.com/x/")),
+            "https://repo.mumfrey.com/x"
+        );
+        assert!(!allowed_library_repo("https://"));
+        assert!(!allowed_library_repo("not a url"));
+    }
+
+    #[test]
+    fn digest_sidecars_are_parsed_leniently_but_never_greedily() {
+        // 纯一行 40 位。
+        assert_eq!(
+            parse_digest_sidecar(b"e3197d8d8a4f60576bf9af88b654d2e94b8c56ea\n"),
+            Some("e3197d8d8a4f60576bf9af88b654d2e94b8c56ea".to_string())
+        );
+        // sha1sum 风格（带文件名）与大写。
+        assert_eq!(
+            parse_digest_sidecar(b"  E3197D8D8A4F60576BF9AF88B654D2E94B8C56EA *liteloader.jar\n"),
+            Some("e3197d8d8a4f60576bf9af88b654d2e94b8c56ea".to_string())
+        );
+        // 404 错误页 / 长度或字符不合法 → None（不能当成"没有校验文件就放行"）。
+        assert_eq!(parse_digest_sidecar(b"<!DOCTYPE html><html>404</html>"), None);
+        assert_eq!(parse_digest_sidecar(b"e3197d8d8a4f60576bf9af88b654d2e94b8c56e"), None);
+        assert_eq!(parse_digest_sidecar(b"zzzz7d8d8a4f60576bf9af88b654d2e94b8c56ea"), None);
+        assert_eq!(parse_digest_sidecar(b""), None);
+    }
+
+    #[test]
+    fn liteloader_core_digest_mismatch_is_fatal() {
+        let core: &[u8] = b"PK\x03\x04 fake liteloader jar";
+        let good = hex::encode(Sha1::digest(core));
+        use md5::Digest as Md5Digest;
+        let good_md5 = hex::encode(md5::Md5::digest(core));
+
+        // SHA-1 正确、md5 正确 → 通过。
+        assert!(liteloader_digest_error(core, Some(&good), &good_md5).is_ok());
+        // 元数据缺失（md5 为空）时，只要 SHA-1 命中仍然通过。
+        assert!(liteloader_digest_error(core, Some(&good), "").is_ok());
+
+        // 没有可用 .sha1 → 拒绝（原来的"结构合法即放行"路径不再存在）。
+        let no_sidecar = liteloader_digest_error(core, None, &good_md5).unwrap_err();
+        assert!(no_sidecar.contains(".jar.sha1"), "{no_sidecar}");
+        // SHA-1 被替换 → 拒绝。
+        let tampered = liteloader_digest_error(b"PK\x03\x04 trojan jar", Some(&good), "")
+            .unwrap_err();
+        assert!(tampered.contains("SHA-1"), "{tampered}");
+        // 只有 md5 失配也必须拒绝，不再写进日志后放行。
+        let md5_bad = liteloader_digest_error(core, Some(&good), &"f".repeat(32)).unwrap_err();
+        assert!(md5_bad.contains("md5"), "{md5_bad}");
+        // 元数据里的 md5 本身格式非法 → 视为元数据被篡改。
+        let md5_junk = liteloader_digest_error(core, Some(&good), "not-md5").unwrap_err();
+        assert!(md5_junk.contains("格式不合法"), "{md5_junk}");
     }
 
     #[test]

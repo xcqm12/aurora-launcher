@@ -260,6 +260,124 @@ fn sha256_for_asset(sums: &str, asset_name: &str) -> Option<String> {
     None
 }
 
+/// 最新 Release 里 `SHA256SUMS.txt` 资产的下载地址。
+fn sums_asset_url(value: &serde_json::Value) -> Option<&str> {
+    value
+        .get("assets")?
+        .as_array()?
+        .iter()
+        .find(|asset| {
+            asset.get("name").and_then(|name| name.as_str()) == Some("SHA256SUMS.txt")
+        })?
+        .get("browser_download_url")?
+        .as_str()
+}
+
+/// 下载地址里的 release tag（`.../releases/download/<tag>/<asset>`）；
+/// CDN 直链（objects.githubusercontent.com）拿不到，返回 None 让调用方回退到最新 Release。
+fn release_tag_from_url(url: &str) -> Option<&str> {
+    const MARKER: &str = "/releases/download/";
+    let rest = url.split_once(MARKER)?.1;
+    let tag = rest.split('/').next().filter(|tag| !tag.is_empty())?;
+    // 只放行常规 tag 字符集，畸形值一律回退到最新 Release 的清单。
+    if tag
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "-._".contains(c))
+    {
+        Some(tag)
+    } else {
+        None
+    }
+}
+
+/// 取官方校验清单。拿不到就报错，让下载侧 fail-closed——
+/// 不能退化成「清单缺失 → 不校验也照下照装」。
+/// 按资产 URL 对应的 tag 取清单，避免用户拿着旧一轮的检查结果重下时被误拒。
+async fn fetch_release_sums(client: &reqwest::Client, asset_url: &str) -> Result<String, String> {
+    let endpoint = match release_tag_from_url(asset_url) {
+        Some(tag) => format!(
+            "https://api.github.com/repos/xcqm12/aurora-launcher/releases/tags/{tag}"
+        ),
+        None => LATEST_RELEASE_API.to_string(),
+    };
+    let response = send_github_request(client, &endpoint).await?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "校验清单获取失败：GitHub 返回 HTTP {}",
+            response.status().as_u16()
+        ));
+    }
+    let value: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|e| format!("Release 响应解析失败：{e}"))?;
+    let url =
+        sums_asset_url(&value).ok_or("对应 Release 未附带 SHA256SUMS.txt，无法校验更新包")?;
+    let sums = send_github_request(client, url).await?;
+    if !sums.status().is_success() {
+        return Err("SHA256SUMS.txt 下载失败".into());
+    }
+    sums.text()
+        .await
+        .map_err(|e| format!("SHA256SUMS.txt 读取失败：{e}"))
+}
+
+/// 期望摘要只认官方清单，前端回传值仅做交叉核对：清单里没有该资产即拒绝，
+/// 两边都有但不一致也拒绝（回传值被篡改时不至于照单全收）。
+fn expected_update_sha256(
+    sums: &str,
+    asset_name: &str,
+    caller_supplied: Option<&str>,
+) -> Result<String, String> {
+    let official = sha256_for_asset(sums, asset_name)
+        .ok_or_else(|| format!("更新资产 {asset_name} 不在 SHA256SUMS.txt 中，已拒绝下载"))?;
+    let Some(value) = caller_supplied.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(official);
+    };
+    let lowered = value.to_lowercase();
+    if lowered.len() != 64 || !lowered.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("回传的更新哈希格式不合法".into());
+    }
+    if lowered != official {
+        return Err(format!(
+            "回传的更新哈希与官方 SHA256SUMS.txt 不一致（清单 {official}）"
+        ));
+    }
+    Ok(official)
+}
+
+/// 校验通过的摘要写在安装包旁边；执行前再核对一次，覆盖「落盘之后内容被换
+/// 或写坏」这段窗口。缺记录就要求重下，绝不静默放行。
+fn digest_sidecar_path(target: &Path) -> PathBuf {
+    let mut name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    name.push_str(".sha256");
+    target.with_file_name(name)
+}
+
+fn record_verified_digest(target: &Path, digest: &str) -> Result<(), String> {
+    std::fs::write(digest_sidecar_path(target), format!("{digest}\n"))
+        .map_err(|e| format!("校验摘要写入失败：{e}"))
+}
+
+fn verify_recorded_digest(target: &Path) -> Result<(), String> {
+    let recorded = std::fs::read_to_string(digest_sidecar_path(target))
+        .map_err(|_| "更新包缺少校验记录，请重新下载后再安装".to_string())?;
+    let recorded = recorded.trim().to_lowercase();
+    if recorded.len() != 64 || !recorded.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("更新包校验记录不合法，请重新下载".into());
+    }
+    let actual = hash_file(target)?;
+    if actual != recorded {
+        return Err(format!(
+            "更新包内容与校验记录不一致（记录 {recorded}，实际 {actual}），已拒绝执行"
+        ));
+    }
+    Ok(())
+}
+
 fn updates_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     let dir = data_dir(app)?.join("updates");
     std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建更新目录：{e}"))?;
@@ -399,26 +517,24 @@ pub(crate) async fn download_update(
     let filename = safe_name.clone();
     let emitter = app.clone();
     let client = crate::http_client_long(&app, UPDATE_DOWNLOAD_TIMEOUT_SECS)?;
+    // 先取官方清单再下载：拿不到期望摘要就中止，不把几百 MB 的未校验产物落盘。
+    let sums = fetch_release_sums(&client, &url).await?;
+    let expected = expected_update_sha256(&sums, &filename, sha256.as_deref())?;
     let sources = update_source_order(&client, &url, &safe_name).await;
     let (downloaded, digest) =
         download_update_file(&client, &sources, &target, size, &filename, &emitter).await?;
-    if let Some(expected) = sha256
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(|value| value.to_lowercase())
-    {
-        if digest != expected {
-            // 哈希不匹配说明内容损坏：清掉 part 与旧产物，让用户重下。
-            let _ = std::fs::remove_file(part_path(&target));
-            let _ = std::fs::remove_file(&target);
-            return Err(format!(
-                "更新文件 SHA256 校验失败（期望 {expected}，实际 {digest}）"
-            ));
-        }
+    if digest != expected {
+        // 哈希不匹配说明内容损坏或被替换：清掉 part 与旧产物，让用户重下。
+        let _ = std::fs::remove_file(part_path(&target));
+        let _ = std::fs::remove_file(&target);
+        let _ = std::fs::remove_file(digest_sidecar_path(&target));
+        return Err(format!(
+            "更新文件 SHA256 校验失败（期望 {expected}，实际 {digest}）"
+        ));
     }
     std::fs::rename(part_path(&target), &target)
         .map_err(|e| format!("更新文件写入失败：{e}"))?;
+    record_verified_digest(&target, &digest)?;
     Ok(UpdateDownload {
         path: target.display().to_string(),
         sha256: digest,
@@ -744,6 +860,7 @@ fn validate_update_installer(dir: &Path, path: &str) -> Result<PathBuf, String> 
             installer_kind_hint()
         ));
     }
+    verify_recorded_digest(&canonical)?;
     Ok(canonical)
 }
 
@@ -761,6 +878,7 @@ fn validate_update_portable(dir: &Path, path: &str) -> Result<PathBuf, String> {
             portable_kind_hint()
         ));
     }
+    verify_recorded_digest(&canonical)?;
     Ok(canonical)
 }
 
@@ -1308,21 +1426,41 @@ mod update_tests {
         }
     }
 
+    /// 模拟 download_update 校验通过后的落盘状态：包体旁边必须有已登记的摘要记录。
     #[cfg(any(windows, target_os = "linux"))]
-    #[test]
-    fn validate_update_installer_enforces_dir_and_setup_name() {
+    fn seal_verified(target: &std::path::Path) {
+        let digest = hash_file(target).expect("hash sidecar source");
+        record_verified_digest(target, &digest).expect("record digest");
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    fn temp_updates_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "aurora-update-validate-{}",
-            std::process::id()
+            "aurora-update-{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0)
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn validate_update_installer_enforces_dir_and_setup_name() {
+        let dir = temp_updates_dir("validate");
         let setup = dir.join(host_installer_file_name());
         std::fs::write(&setup, b"x").expect("write setup");
+        seal_verified(&setup);
         assert!(validate_update_installer(&dir, setup.to_str().unwrap()).is_ok());
         // 便携版与目录外的文件都不能交给安装器。
         let portable = dir.join(host_portable_file_name());
         std::fs::write(&portable, b"x").expect("write portable");
+        seal_verified(&portable);
         assert!(validate_update_installer(&dir, portable.to_str().unwrap()).is_err());
         let outside = std::env::temp_dir().join(format!(
             "aurora-outside-setup-{}-{}",
@@ -1338,18 +1476,15 @@ mod update_tests {
     #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn validate_update_portable_enforces_dir_and_name() {
-        let dir = std::env::temp_dir().join(format!(
-            "aurora-update-portable-validate-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("mkdir");
+        let dir = temp_updates_dir("portable-validate");
         let portable = dir.join(host_portable_file_name());
         std::fs::write(&portable, b"x").expect("write portable");
+        seal_verified(&portable);
         assert!(validate_update_portable(&dir, portable.to_str().unwrap()).is_ok());
         // 安装包与目录外的文件都不能交给便携版替换流程。
         let setup = dir.join(host_installer_file_name());
         std::fs::write(&setup, b"x").expect("write setup");
+        seal_verified(&setup);
         assert!(validate_update_portable(&dir, setup.to_str().unwrap()).is_err());
         let outside = std::env::temp_dir().join(format!(
             "aurora-outside-portable-{}-{}",
@@ -1360,6 +1495,117 @@ mod update_tests {
         assert!(validate_update_portable(&dir, outside.to_str().unwrap()).is_err());
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_file(&outside);
+    }
+
+    /// A08：下载后落盘的包被改动（或从未校验）时，执行入口必须拒绝。
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn validate_update_package_requires_and_checks_digest_sidecar() {
+        for (installer, validate, name) in [
+            (true, validate_update_installer as fn(&Path, &str) -> Result<PathBuf, String>, host_installer_file_name()),
+            (false, validate_update_portable as fn(&Path, &str) -> Result<PathBuf, String>, host_portable_file_name()),
+        ] {
+            let tag = if installer { "sidecar-installer" } else { "sidecar-portable" };
+            let dir = temp_updates_dir(tag);
+            let target = dir.join(name);
+            std::fs::write(&target, b"pristine").expect("write target");
+
+            // 无校验记录 → 拒绝。
+            let missing = validate(&dir, target.to_str().unwrap()).unwrap_err();
+            assert!(missing.contains("校验记录"), "{missing}");
+
+            // 有记录但内容被替换 → 拒绝，且报出记录值与实际值。
+            seal_verified(&target);
+            assert!(validate(&dir, target.to_str().unwrap()).is_ok());
+            std::fs::write(&target, b"trojan-payload").expect("tamper");
+            let mismatch = validate(&dir, target.to_str().unwrap()).unwrap_err();
+            assert!(mismatch.contains("不一致"), "{mismatch}");
+
+            // 记录本身被篡改成非法内容 → 同样拒绝。
+            std::fs::write(&target, b"pristine").expect("restore");
+            std::fs::write(digest_sidecar_path(&target), "not-a-digest\n").expect("write sidecar");
+            let malformed = validate(&dir, target.to_str().unwrap()).unwrap_err();
+            assert!(malformed.contains("不合法"), "{malformed}");
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A08：期望摘要只认官方 SHA256SUMS.txt；前端回传的哈希不能放宽判定。
+    #[test]
+    fn expected_update_sha256_trusts_only_the_official_manifest() {
+        let real = "a".repeat(64);
+        let other = "b".repeat(64);
+        let sums = format!("{real}  Aurora-Launcher-0.7.4.4-standard-portable.exe\n");
+        let asset = "Aurora-Launcher-0.7.4.4-standard-portable.exe";
+
+        // 无回传哈希时以清单为准。
+        assert_eq!(expected_update_sha256(&sums, asset, None).unwrap(), real);
+        // 回传与清单一致才通过（大小写不敏感，允许首尾空白）。
+        assert_eq!(
+            expected_update_sha256(&sums, asset, Some(&format!("  {}  ", real.to_uppercase())))
+                .unwrap(),
+            real
+        );
+        // 回传一个"看起来合法"但不同的哈希：拒绝，不能拿攻击者指定的值当期望值。
+        let conflict = expected_update_sha256(&sums, asset, Some(&other)).unwrap_err();
+        assert!(conflict.contains("SHA256SUMS.txt"), "{conflict}");
+        // 资产不在清单里 → 直接拒绝下载，而不是退化成"不校验"。
+        let absent = expected_update_sha256(&sums, "evil.exe", None).unwrap_err();
+        assert!(absent.contains("已拒绝下载"), "{absent}");
+        // 清单里哈希格式不合法 → 等价于不在清单，仍然拒绝。
+        let bad = expected_update_sha256("zz  x.exe\n", "x.exe", None).unwrap_err();
+        assert!(bad.contains("已拒绝下载"), "{bad}");
+        // 回传哈希格式不合法 → 拒绝（不能因为格式怪就忽略它）。
+        let junk = expected_update_sha256(&sums, asset, Some("sha256:lorem")).unwrap_err();
+        assert!(junk.contains("格式不合法"), "{junk}");
+    }
+
+    #[test]
+    fn sums_asset_url_only_reads_the_checksum_manifest() {
+        let release = serde_json::json!({
+            "assets": [
+                { "name": "Aurora-Launcher-0.7.4.4-standard-x64-setup.exe", "browser_download_url": "https://example.test/setup.exe" },
+                { "name": "SHA256SUMS.txt", "browser_download_url": "https://example.test/SHA256SUMS.txt" }
+            ]
+        });
+        assert_eq!(
+            sums_asset_url(&release),
+            Some("https://example.test/SHA256SUMS.txt")
+        );
+        assert_eq!(sums_asset_url(&serde_json::json!({ "assets": [] })), None);
+        assert_eq!(sums_asset_url(&serde_json::json!(null)), None);
+    }
+
+    /// 清单必须按资产所属的 tag 取，且 tag 不能带出 `/`（否则会被拼进 API 路径）。
+    #[test]
+    fn release_tag_is_taken_from_the_official_download_path_only() {
+        assert_eq!(
+            release_tag_from_url(
+                "https://github.com/xcqm12/aurora-launcher/releases/download/v0.7.5/Aurora-Launcher-0.7.5-standard-portable.exe"
+            ),
+            Some("v0.7.5")
+        );
+        // CDN 直链没有 tag，回退到最新 Release。
+        assert_eq!(release_tag_from_url("https://objects.githubusercontent.com/x/y"), None);
+        assert_eq!(
+            release_tag_from_url("https://github.com/xcqm12/aurora-launcher/releases/download/"),
+            None
+        );
+        // 空段与只有目录分隔符的畸形 URL 都不能拼出 `/releases/tags//`。
+        assert_eq!(
+            release_tag_from_url("https://evil.test/a/releases/download//evil.exe"),
+            None
+        );
+        // 需要转义的字符不当作 tag，避免被拼进 API 路径后改变请求含义。
+        assert_eq!(
+            release_tag_from_url("https://github.com/x/y/releases/download/v1?repo=z/a.exe"),
+            None
+        );
+        assert_eq!(
+            release_tag_from_url("https://github.com/x/y/releases/download/v1%202/a.exe"),
+            None
+        );
     }
 
     #[test]

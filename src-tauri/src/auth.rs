@@ -258,8 +258,203 @@ pub(crate) fn write_accounts(app: &tauri::AppHandle, accounts: &[Account]) -> Re
         serde_json::to_vec_pretty(accounts).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
+    // 先收紧权限再改名，避免令牌文件短暂地对同机其他用户可读。
+    set_private(&tmp);
     fs::rename(tmp, path).map_err(|e| e.to_string())
 }
+
+/// 凭据文件属主可读写即可，其他用户/组一律无权限（Windows 由 DPAPI 兜底）。
+pub(crate) fn set_private(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+/// 非 Windows 平台的静态加密。Windows 用 DPAPI（绑定当前用户），其他平台没有等价
+/// 的系统密钥库，旧实现只做了 base64 —— 等于把刷新令牌明文写进 accounts.json。
+/// 这里改成随数据目录生成一把 AES-256-GCM 密钥（`secret.key`，0600），密文前缀
+/// `a1:`；旧的 base64 记录仍可读取，下次写回时自动升级成密文。
+///
+/// 模块在所有平台都参与编译（Windows 上不调用），这样 AEAD 往返逻辑在 CI 的
+/// Windows 作业里也能被单测覆盖。
+#[cfg_attr(windows, allow(dead_code))]
+mod secret_box {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    pub(super) const KEY_FILE_NAME: &str = "secret.key";
+    pub(super) const PREFIX: &str = "a1:";
+    const KEY_LEN: usize = 32;
+    const NONCE_LEN: usize = 12;
+
+    /// 当前生效的数据目录；`data_dir()` 每次解析后回报，用户中途换目录时密钥跟着换。
+    static CURRENT_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+    static KEY_CACHE: std::sync::OnceLock<Mutex<HashMap<PathBuf, [u8; KEY_LEN]>>> =
+        std::sync::OnceLock::new();
+
+    fn lock<T>(cell: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn key_cache() -> &'static Mutex<HashMap<PathBuf, [u8; KEY_LEN]>> {
+        KEY_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(super) fn note_data_dir(dir: &Path) {
+        let mut guard = lock(&CURRENT_DIR);
+        if guard.as_deref() != Some(dir) {
+            *guard = Some(dir.to_path_buf());
+        }
+    }
+
+    fn random(bytes: &mut [u8]) -> Result<(), String> {
+        use ring::rand::SecureRandom;
+        ring::rand::SystemRandom::new()
+            .fill(bytes)
+            .map_err(|_| "随机数生成失败，无法建立密钥库".to_string())
+    }
+
+    /// 读取数据目录里的密钥；不存在则新建（0600）。
+    fn load_or_create_key(dir: &Path) -> Result<[u8; KEY_LEN], String> {
+        let path = dir.join(KEY_FILE_NAME);
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Some(key) = decode_key(&text) {
+                return Ok(key);
+            }
+            return Err(format!("密钥文件 {path:?} 内容不合法，已拒绝使用"));
+        }
+        std::fs::create_dir_all(dir).map_err(|e| format!("无法创建数据目录：{e}"))?;
+        let mut key = [0u8; KEY_LEN];
+        random(&mut key)?;
+        // 用 O_CREATE|O_EXCL 写入：并发启动时不覆盖别人刚生成的密钥。
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(mut file) => {
+                use std::io::Write;
+                file.write_all(encode_key(&key).as_bytes())
+                    .map_err(|e| format!("密钥写入失败：{e}"))?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|e| format!("密钥读取失败：{e}"))?;
+                return decode_key(&text).ok_or_else(|| "密钥文件内容不合法".to_string());
+            }
+            Err(e) => return Err(format!("密钥创建失败：{e}")),
+        }
+        #[cfg(unix)]
+        super::set_private(&path);
+        Ok(key)
+    }
+
+    pub(super) fn decode_key(text: &str) -> Option<[u8; KEY_LEN]> {
+        use base64::Engine;
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(text.trim())
+            .ok()?;
+        <[u8; KEY_LEN]>::try_from(raw).ok()
+    }
+
+    pub(super) fn encode_key(key: &[u8; KEY_LEN]) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(key)
+    }
+
+    fn key_for(dir: &Path) -> Result<[u8; KEY_LEN], String> {
+        let mut cache = lock(key_cache());
+        if let Some(key) = cache.get(dir) {
+            return Ok(*key);
+        }
+        let key = load_or_create_key(dir)?;
+        cache.insert(dir.to_path_buf(), key);
+        Ok(key)
+    }
+
+    fn current_key() -> Result<[u8; KEY_LEN], String> {
+        let dir = lock(&CURRENT_DIR)
+            .clone()
+            .ok_or("密钥库尚未初始化（数据目录未就绪）")?;
+        key_for(&dir)
+    }
+
+    /// `a1:<base64(nonce || ciphertext || tag)>`
+    pub(super) fn seal(plaintext: &str) -> Result<String, String> {
+        use base64::Engine;
+        use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+        let key = current_key()?;
+        let mut nonce = [0u8; NONCE_LEN];
+        random(&mut nonce)?;
+        let binding = LessSafeKey::new(
+            UnboundKey::new(&AES_256_GCM, &key).map_err(|_| "密钥长度不合法".to_string())?,
+        );
+        let mut in_out = plaintext.as_bytes().to_vec();
+        binding
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::empty(),
+                &mut in_out,
+            )
+            .map_err(|_| "凭据加密失败".to_string())?;
+        let mut payload = Vec::with_capacity(NONCE_LEN + in_out.len());
+        payload.extend_from_slice(&nonce);
+        payload.extend_from_slice(&in_out);
+        Ok(format!(
+            "{PREFIX}{}",
+            base64::engine::general_purpose::STANDARD.encode(payload)
+        ))
+    }
+
+    pub(super) fn open(sealed: &str) -> Result<String, String> {
+        use base64::Engine;
+        use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+        let body = sealed
+            .strip_prefix(PREFIX)
+            .ok_or("凭据前缀不匹配，不是本机密钥库加密的数据")?;
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(body.trim())
+            .map_err(|_| "凭据不是合法的 base64".to_string())?;
+        if raw.len() < NONCE_LEN + 16 {
+            return Err("凭据长度不足，已拒绝解密".into());
+        }
+        let nonce: [u8; NONCE_LEN] = raw[..NONCE_LEN]
+            .try_into()
+            .map_err(|_| "凭据缺少合法的随机向量".to_string())?;
+        let mut in_out = raw[NONCE_LEN..].to_vec();
+        let key = current_key()?;
+        let binding = LessSafeKey::new(
+            UnboundKey::new(&AES_256_GCM, &key).map_err(|_| "密钥长度不合法".to_string())?,
+        );
+        let opened = binding
+            .open_in_place(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::empty(),
+                &mut in_out,
+            )
+            .map_err(|_| "凭据解密失败（数据目录或密钥已变更？）".to_string())?;
+        String::from_utf8(opened.to_vec()).map_err(|e| e.to_string())
+    }
+}
+
+/// `data_dir()` 解析出真实目录后回报，供非 Windows 密钥库定位 `secret.key`。
+/// 密钥库本身在所有平台都编译并保持可用，这样单测能在 Windows 作业上覆盖 AEAD 往返。
+pub(crate) fn note_data_dir(dir: &std::path::Path) {
+    secret_box::note_data_dir(dir);
+}
+
+/// 迁移数据目录时要一起搬走的密钥文件名（丢了就等于所有凭据失效）。
+pub(crate) const KEY_FILE_NAME: &str = secret_box::KEY_FILE_NAME;
 
 fn encrypt_secret(value: &str) -> Result<String, String> {
     #[cfg(windows)]
@@ -269,11 +464,23 @@ fn encrypt_secret(value: &str) -> Result<String, String> {
     }
     #[cfg(not(windows))]
     {
-        Ok(base64::engine::general_purpose::STANDARD.encode(value.as_bytes()))
+        secret_box::seal(value)
     }
 }
 
 fn decrypt_secret(value: &str) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        if value.starts_with(secret_box::PREFIX) {
+            return Err("该凭据由非 Windows 平台的密钥库加密，无法在本机解开".into());
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if value.starts_with(secret_box::PREFIX) {
+            return secret_box::open(value);
+        }
+    }
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(value)
         .map_err(|e| e.to_string())?;
@@ -283,7 +490,8 @@ fn decrypt_secret(value: &str) -> Result<String, String> {
     }
     #[cfg(not(windows))]
     {
-        String::from_utf8(bytes).map_err(|e| e.to_string())
+        // 历史格式：明文直接 base64。能还原成 UTF-8 就继续用，写回时会升级成密文。
+        String::from_utf8(bytes).map_err(|_| "凭据解密失败".to_string())
     }
 }
 
@@ -932,5 +1140,176 @@ mod tests {
         let reused = poll_error("bad_verification_code", "code already used");
         assert!(reused.terminal);
         assert_eq!(reused.status, "invalid_code");
+    }
+
+    // ---- 凭据静态加密（A02/A08）----
+
+    /// 密钥库是进程级全局（当前数据目录 + 密钥缓存），涉及它的用例串行执行。
+    fn keystore_serial() -> std::sync::MutexGuard<'static, ()> {
+        static GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "aurora-keystore-{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir keystore temp");
+        dir
+    }
+
+    #[test]
+    fn keystore_key_is_32_bytes_base64_only() {
+        use base64::Engine;
+        let key = [7u8; 32];
+        let text = secret_box::encode_key(&key);
+        assert_eq!(secret_box::decode_key(&text), Some(key));
+        assert_eq!(secret_box::decode_key(&format!(" {text}\n")), Some(key));
+        // 长度不对 / 非 base64 / 空串都不能当密钥用（防止把损坏文件当有效密钥）。
+        assert_eq!(secret_box::decode_key(""), None);
+        assert_eq!(
+            secret_box::decode_key(
+                &base64::engine::general_purpose::STANDARD.encode([1u8; 31].as_slice())
+            ),
+            None
+        );
+        assert_eq!(
+            secret_box::decode_key(
+                &base64::engine::general_purpose::STANDARD.encode([1u8; 33].as_slice())
+            ),
+            None
+        );
+        assert_eq!(secret_box::decode_key("!!!!not-base64!!!!"), None);
+    }
+
+    #[test]
+    fn secret_box_roundtrip_hides_plaintext_and_survives_reopen() {
+        let _serial = keystore_serial();
+        let dir = temp_dir("roundtrip");
+        secret_box::note_data_dir(&dir);
+
+        let token = "msrt-XYZabcdef-0123456789";
+        let sealed = secret_box::seal(token).expect("seal");
+        assert!(sealed.starts_with("a1:"), "{sealed}");
+        assert!(!sealed.contains(token), "密文里不应出现明文");
+        assert_eq!(secret_box::open(&sealed).expect("open"), token);
+
+        // 密钥落盘且可读回：换进程（重启启动器）后仍能解密。
+        let key_path = dir.join(secret_box::KEY_FILE_NAME);
+        let key_text = std::fs::read_to_string(&key_path).expect("key file");
+        assert!(secret_box::decode_key(&key_text).is_some(), "密钥格式非法");
+        assert_eq!(secret_box::open(&sealed).expect("reopen"), token);
+
+        // 两次加密同一明文得到不同密文（随机 nonce），且都能解开。
+        let sealed_again = secret_box::seal(token).expect("seal again");
+        assert_ne!(sealed, sealed_again);
+        assert_eq!(secret_box::open(&sealed_again).expect("open again"), token);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&key_path).expect("meta").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "密钥文件权限过宽: {mode:o}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secret_box_rejects_tampered_and_foreign_payloads() {
+        let _serial = keystore_serial();
+        let dir = temp_dir("tamper");
+        secret_box::note_data_dir(&dir);
+        let sealed = secret_box::seal("refresh-token-value").expect("seal");
+
+        // 篡改密文最后一个字节（认证标签）→ 拒绝而不是返回垃圾。
+        use base64::Engine;
+        let body = sealed.strip_prefix("a1:").expect("prefix");
+        let mut raw = base64::engine::general_purpose::STANDARD.decode(body).expect("b64");
+        let last = raw.len() - 1;
+        raw[last] ^= 0x01;
+        let forged = format!(
+            "a1:{}",
+            base64::engine::general_purpose::STANDARD.encode(&raw)
+        );
+        assert!(secret_box::open(&forged).is_err(), "密文被改动仍被接受");
+
+        // 缺前缀 / 长度不足 / 非 base64 都要拒绝。
+        assert!(secret_box::open("bXVzdCBoYXZlIGEgcHJlZml4").is_err());
+        assert!(secret_box::open("a1:AAAAAAAA").is_err());
+        assert!(secret_box::open("a1:@@@not-base64@@@").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn protect_unprotect_roundtrip_never_returns_plaintext_unchanged() {
+        let _serial = keystore_serial();
+        let dir = temp_dir("protect");
+        secret_box::note_data_dir(&dir);
+
+        assert_eq!(protect("").unwrap(), "", "空值不该被加密");
+        let protected = protect("Xy9-secret-token").unwrap();
+        assert!(protected.starts_with("enc:"), "{protected}");
+        assert!(!protected.contains("Xy9-secret-token"));
+        assert_eq!(unprotect(&protected).unwrap(), "Xy9-secret-token");
+        // 没有 enc: 前缀的历史值原样透传（旧 settings.json 兼容）。
+        assert_eq!(unprotect("already-plain").unwrap(), "already-plain");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 旧实现把明文 base64 一下写进 accounts.json；新格式必须是带前缀的密文，
+    /// 且旧的 base64 记录仍然解得开（升级不掉登录态）。
+    #[cfg(not(windows))]
+    #[test]
+    fn non_windows_secrets_are_aead_and_legacy_base64_still_readable() {
+        let _serial = keystore_serial();
+        let dir = temp_dir("legacy");
+        secret_box::note_data_dir(&dir);
+
+        use base64::Engine;
+        let legacy = format!(
+            "enc:{}",
+            base64::engine::general_purpose::STANDARD.encode(b"old-refresh-token")
+        );
+        assert_eq!(unprotect(&legacy).unwrap(), "old-refresh-token");
+
+        let fresh = protect("new-refresh-token").unwrap();
+        assert!(fresh.starts_with("enc:a1:"), "{fresh}");
+        // 关键回归点：新写入的值 base64 解码后不得等于明文。
+        let body = fresh.strip_prefix("enc:a1:").expect("a1 prefix");
+        let decoded = base64::engine::general_purpose::STANDARD.decode(body).unwrap();
+        assert!(!decoded.windows(b"new-refresh-token".len()).any(|w| w == b"new-refresh-token"));
+        assert_eq!(unprotect(&fresh).unwrap(), "new-refresh-token");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 数据目录中途被换掉时，旧目录的密钥不能再解新目录的凭据（fail-closed）。
+    #[test]
+    fn secret_box_key_follows_the_data_dir() {
+        let _serial = keystore_serial();
+        let first = temp_dir("dir-a");
+        let second = temp_dir("dir-b");
+        secret_box::note_data_dir(&first);
+        let sealed = secret_box::seal("token-in-dir-a").unwrap();
+        assert_eq!(secret_box::open(&sealed).unwrap(), "token-in-dir-a");
+
+        secret_box::note_data_dir(&second);
+        assert!(secret_box::open(&sealed).is_err(), "换了数据目录还能解开旧凭据");
+
+        secret_box::note_data_dir(&first);
+        assert_eq!(secret_box::open(&sealed).unwrap(), "token-in-dir-a");
+
+        let _ = std::fs::remove_dir_all(&first);
+        let _ = std::fs::remove_dir_all(&second);
     }
 }

@@ -333,7 +333,10 @@ pub(crate) fn data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     let base = bootstrap_dir(app)?;
     let pointer = base.join("settings.json");
     let text = fs::read_to_string(&pointer).ok();
-    Ok(effective_data_dir(&base, text.as_deref()))
+    let dir = effective_data_dir(&base, text.as_deref());
+    // 非 Windows 平台的凭据密钥按数据目录定位；换目录后密钥跟着切换。
+    auth::note_data_dir(&dir);
+    Ok(dir)
 }
 
 fn instances_file(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -364,6 +367,8 @@ pub(crate) fn write_settings(app: &tauri::AppHandle, settings: &AppSettings) -> 
         serde_json::to_vec_pretty(settings).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
+    // settings.json 里有 AI 接口密钥，同样先收紧权限再改名。
+    auth::set_private(&tmp);
     fs::rename(tmp, path).map_err(|e| e.to_string())
 }
 
@@ -4567,7 +4572,14 @@ fn save_settings(app: tauri::AppHandle, settings: AppSettings) -> Result<(), Str
     let target_dir = data_dir(&app)?;
     if target_dir != previous_dir {
         let mut report = Vec::new();
-        for name in ["accounts.json", "instances.json", "sakura.img", "sakura.meta"] {
+        for name in [
+            "accounts.json",
+            "instances.json",
+            "sakura.img",
+            "sakura.meta",
+            // 非 Windows 的凭据密钥必须跟着走，否则换目录后旧凭据全部解不开。
+            auth::KEY_FILE_NAME,
+        ] {
             match migrate_data_file(&previous_dir.join(name), &target_dir.join(name)) {
                 Ok(()) => report.push(name.to_string()),
                 Err(error) => report.push(format!("{name} 失败：{error}")),
@@ -8357,6 +8369,14 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(LaunchState::default())
         .manage(multiplayer::MultiplayerState::default())
+        // 任何命令跑起来之前先把数据目录报给凭据密钥库（非 Windows 的静态加密依赖它）。
+        .setup(|app| {
+            let handle = app.handle().clone();
+            if let Ok(dir) = data_dir(&handle) {
+                auth::note_data_dir(&dir);
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             app_info,
             set_curseforge_key,

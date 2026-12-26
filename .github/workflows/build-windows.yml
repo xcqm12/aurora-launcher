@@ -153,6 +153,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Verify tag matches package version
+        id: tag
         shell: pwsh
         run: |
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
@@ -162,6 +163,12 @@ jobs:
           if (-not ($tag -eq "v$version" -or $tag.StartsWith("v$version."))) {
             throw "Tag $tag does not match package version v$version"
           }
+          # tag 带连字符（vX.Y.Z.W-preview.N）即预览版。GitHub 的 /releases/latest
+          # 只返回非预览非草稿，因此预览版不会进任何已装用户的在线更新。
+          # 输出缺失时按预览版发布：宁可漏发全量，不可误发全量。
+          $kind = if ($tag.Contains('-')) { "preview" } else { "full" }
+          "release_kind=$kind" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+          Write-Output "Release kind: $kind"
 
       - uses: actions/download-artifact@v4
         with:
@@ -198,5 +205,5 @@ jobs:
           name: Aurora Launcher ${{ github.ref_name }}
           body_path: RELEASE_NOTES.md
           draft: false
-          prerelease: false
+          prerelease: ${{ steps.tag.outputs.release_kind != 'full' }}
           files: release/*

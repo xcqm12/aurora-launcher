@@ -3,6 +3,8 @@ package me.aurora.companionexp;
 import java.util.ArrayList;
 import java.util.List;
 
+import com.google.gson.JsonObject;
+
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -75,12 +77,17 @@ public final class CompanionServer {
 
     /** 处理客户端发来的动作指令。 */
     public static void handleAction(ServerPlayer player, String action, String target, int count) {
+        handleAction(player, action, target, count, null);
+    }
+
+    /** 带结构化参数的版本：params 是模型写来的，缺省时回退到 target / count。 */
+    public static void handleAction(ServerPlayer player, String action, String target, int count, JsonObject params) {
         if (player == null || player.level().isClientSide) {
             return;
         }
         XiaoqiEntity companion = ensureCompanion(player);
         if (companion != null) {
-            companion.handleServerAction(player, action, target, count);
+            companion.handleServerAction(player, action, target, count, params);
         }
     }
 

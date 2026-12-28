@@ -123,6 +123,7 @@ public final class ClientCompanion {
                 inWorld = false;
                 lookTicks = 0;
                 removeGhost();
+            CompanionResults.clear();
                 lastHealth = -1;
                 lastDimension = "";
                 synchronized (eventBuffer) {
@@ -179,6 +180,9 @@ public final class ClientCompanion {
 
         if (tickCounter % OBSERVE_FLUSH_TICKS == 0 && !eventBuffer.isEmpty()) {
             flushObservations(client);
+        }
+        if (tickCounter % 60 == 0) {
+            flushResults();
         }
     }
 
@@ -259,24 +263,37 @@ public final class ClientCompanion {
 
     /* ── 动作分发：单人交给服务端小七实体，多人只操作本地幽灵 ─── */
 
-    private static void dispatchAction(String action, String target, int count) {
+    /** 伙伴现状：单人读服务端实体上报的快照，多人只有幽灵模式的说明。 */
+    private static String companionState() {
+        Minecraft client = Minecraft.getInstance();
+        if (client == null) {
+            return "小七还没连上世界";
+        }
+        if (client.isSingleplayer()) {
+            String state = CompanionResults.state();
+            return state.isEmpty() ? "小七还没生成（刚进世界），状态未知" : state;
+        }
+        return "在多人服务器里，小七只能跟随、待命、探索、看你、说话；动手的活儿要单人世界。";
+    }
+
+    private static void dispatchAction(String action, String target, int count, JsonObject params) {
         Minecraft client = Minecraft.getInstance();
         if (client == null || client.player == null) {
             return;
         }
         if (client.isSingleplayer()) {
             try {
-                CompanionNetwork.sendAction(action, target, count);
+                CompanionNetwork.sendAction(action, target, count, params == null ? "" : GSON.toJson(params));
             } catch (Throwable error) {
                 LOGGER.warn("Aurora Companion 动作发送失败", error);
                 say("（小七的动作没能送达服务端）");
             }
             return;
         }
-        handleGhostAction(action, target, count);
+        handleGhostAction(action, target, count, params);
     }
 
-    private static void handleGhostAction(String action, String target, int count) {
+    private static void handleGhostAction(String action, String target, int count, JsonObject params) {
         String act = action == null ? "" : action.trim().toLowerCase();
         Minecraft client = Minecraft.getInstance();
         switch (act) {
@@ -301,7 +318,14 @@ public final class ClientCompanion {
                 }
                 ghostWanderTarget = null;
             }
-            case "look" -> lookTicks = Math.max(lookTicks, 100);
+            case "look" -> {
+                int seconds = intParam(params, "seconds", count > 0 ? count : 5);
+                lookTicks = Math.max(lookTicks, Math.max(1, Math.min(60, seconds)) * 20);
+            }
+            case "say" -> {
+                String text = stringField(params, "message");
+                say(text.isEmpty() && target != null ? target : text);
+            }
             case "explore", "auto" -> {
                 if (ghost != null) {
                     ghost.setMode(XiaoqiEntity.Mode.EXPLORE);
@@ -346,6 +370,7 @@ public final class ClientCompanion {
         body.addProperty("player", playerName);
         body.addProperty("position", describePosition(client));
         body.addProperty("health", (int) Math.ceil(client.player.getHealth()));
+        body.addProperty("state", companionState());
         StringBuilder array = new StringBuilder("[");
         for (int index = 0; index < events.size(); index++) {
             String[] split = events.get(index).split("\\|", 2);
@@ -366,6 +391,21 @@ public final class ClientCompanion {
         });
     }
 
+    /** 把小七这一段的执行结果送回启动器，让伙伴下一轮知道自己到底做成没有。 */
+    private static void flushResults() {
+        if (!active) {
+            return;
+        }
+        List<String> results = CompanionResults.drain();
+        if (results.isEmpty()) {
+            return;
+        }
+        JsonObject body = new JsonObject();
+        body.addProperty("player", playerName);
+        body.addProperty("result", String.join("；", results));
+        post("/result", body);
+    }
+
     private static void ask(String question) {
         if (awaitingReply) {
             say("（小七还在想上一句话，稍等…）");
@@ -376,16 +416,18 @@ public final class ClientCompanion {
         JsonObject body = new JsonObject();
         body.addProperty("player", playerName);
         body.addProperty("message", question);
+        body.addProperty("state", companionState());
         post("/chat", body).thenAccept(reply -> {
             String answer = stringField(reply, "reply");
             String action = stringField(reply, "action");
             String target = stringField(reply, "target");
             int count = intField(reply, "count");
+            JsonObject params = objectField(reply, "params");
             runOnClient(() -> {
                 say(answer.isEmpty() ? "（小七走神了，再问一次试试）" : answer);
                 awaitingReply = false;
                 if (!action.isEmpty() && !"none".equalsIgnoreCase(action)) {
-                    dispatchAction(action, target, count);
+                    dispatchAction(action, target, count, params);
                 }
             });
         }).exceptionally(error -> {
@@ -432,6 +474,24 @@ public final class ClientCompanion {
         Minecraft client = Minecraft.getInstance();
         if (client != null && client.gui != null) {
             client.gui.getChat().addMessage(Component.literal("§d[小七] §f" + message));
+        }
+    }
+
+    private static JsonObject objectField(JsonObject object, String field) {
+        if (object == null || !object.has(field) || !object.get(field).isJsonObject()) {
+            return null;
+        }
+        return object.getAsJsonObject(field);
+    }
+
+    private static int intParam(JsonObject params, String key, int fallback) {
+        if (params == null || !params.has(key) || params.get(key).isJsonNull()) {
+            return fallback;
+        }
+        try {
+            return (int) Math.floor(Double.parseDouble(params.get(key).getAsString().trim()));
+        } catch (RuntimeException e) {
+            return fallback;
         }
     }
 

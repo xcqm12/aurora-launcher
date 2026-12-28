@@ -7,6 +7,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
+import com.google.gson.JsonObject;
+
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.NonNullList;
@@ -21,16 +23,19 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.util.RandomSource;
+import net.minecraft.world.Container;
 import net.minecraft.world.ContainerHelper;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.PathfinderMob;
 import net.minecraft.world.entity.ai.attributes.AttributeSupplier;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.monster.Monster;
 import net.minecraft.world.item.Item;
+import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.crafting.CraftingRecipe;
@@ -40,6 +45,7 @@ import net.minecraft.world.item.crafting.RecipeType;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.entity.AbstractFurnaceBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
@@ -136,11 +142,45 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
     private int dropWaitTicks = 0;
     private ItemEntity targetItem = null;
     private int pickupIdleTicks = 0;
-    private Monster fightTarget = null;
+    private LivingEntity fightTarget = null;
     private int noTargetTicks = 0;
     private Vec3 wanderTarget = null;
     private int wanderTimer = 0;
     private int wanderCooldown = 0;
+    private int wanderRadius = 10;
+
+    /* ── v1.0.3 新增任务：放置 / 定点移动 / 箱子 / 熔炉 / 点名打怪 ── */
+    private static final int WALK_STUCK = -1;
+    private static final int WALK_WALKING = 0;
+    private static final int WALK_ARRIVED = 1;
+
+    private static final int CHEST_NONE = 0;
+    private static final int CHEST_PUT = 1;
+    private static final int CHEST_TAKE = 2;
+    private static final int CHEST_VIEW = 3;
+
+    private int stallTicks = 0;
+
+    private String placeKind = "";
+    private int placeLeft = 0;
+    private int placePlaced = 0;
+    private int placeTimer = 0;
+    private BlockPos gotoTarget = null;
+    private boolean gotoTeleported = false;
+    private int chestGoal = CHEST_NONE;
+    private String chestItem = "";
+    private int chestAmount = 0;
+    private BlockPos chestPos = null;
+    private String smeltKind = "";
+    private int smeltAmount = 0;
+    private BlockPos smeltPos = null;
+    /** 玩家点名要打的生物类型；空 = 任何敌对生物。 */
+    private String fightKind = "";
+    /** 拾取任务的额度：捡够 pickupWanted 件就收手（0 = 不限）。 */
+    private int pickupWanted = 0;
+    private int pickupDone = 0;
+
+
 
     private Vec3 navTarget = null;
     private double lastX;
@@ -394,6 +434,9 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
         if (attackCooldown > 0) {
             attackCooldown--;
         }
+        if (tickCount % 40 == 0) {
+            CompanionResults.publishState(describeSelf());
+        }
         if (lookAtOwnerTicks > 0) {
             lookAtOwnerTicks--;
         }
@@ -411,7 +454,11 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
         Mode mode = mode();
         if (mode != Mode.STOP) {
             switch (mode) {
-                case FOLLOW -> tickFollow(owner);
+                case FOLLOW -> {
+                    if (!tickPendingTask(owner)) {
+                        tickFollow(owner);
+                    }
+                }
                 case EXPLORE -> tickExplore(owner);
                 case COLLECT -> tickCollect(owner);
                 case PICKUP -> tickPickup(owner);
@@ -905,13 +952,26 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
             return;
         }
         pickupIdleTicks = 0;
+        ItemEntity before = targetItem;
         tickGoPickup(targetItem, 1.2D);
+        if (targetItem == null && before.isRemoved()) {
+            pickupDone += before.getItem().getCount();
+            if (pickupWanted > 0 && pickupDone >= pickupWanted) {
+                finishPickup(owner);
+            }
+        }
     }
 
     private void finishPickup(ServerPlayer owner) {
-        notifyOwner(owner, "附近能捡的掉落物都捡完啦。");
+        if (pickupWanted > 0) {
+            notifyOwner(owner, "捡好了，一共 " + pickupDone + " 件掉落物。");
+        } else {
+            notifyOwner(owner, "附近能捡的掉落物都捡完啦。");
+        }
         targetItem = null;
         pickupIdleTicks = 0;
+        pickupWanted = 0;
+        pickupDone = 0;
         stopNavigation();
         if (mode() == Mode.PICKUP) {
             setMode(Mode.FOLLOW);
@@ -922,7 +982,7 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
 
     private void tickExplore(ServerPlayer owner) {
         double distOwner = distanceTo(owner);
-        if (distOwner > 26.0D) {
+        if (distOwner > Math.max(26.0D, wanderRadius + 12.0D)) {
             teleportNearOwner(owner);
             wanderTarget = null;
             return;
@@ -981,7 +1041,7 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
         Vec3 base = owner.position();
         for (int attempt = 0; attempt < 8; attempt++) {
             double angle = random.nextDouble() * Math.PI * 2.0D;
-            double radius = 4.0D + random.nextDouble() * 10.0D;
+            double radius = 4.0D + random.nextDouble() * Math.max(6.0D, Math.min(40.0D, wanderRadius));
             int bx = (int) Math.floor(base.x + Math.cos(angle) * radius);
             int bz = (int) Math.floor(base.z + Math.sin(angle) * radius);
             int by = findGroundY(bx, bz, (int) Math.floor(base.y));
@@ -1062,14 +1122,22 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
         }
     }
 
-    private Monster findNearestHostile(Vec3 center, double radius) {
+    private LivingEntity findNearestHostile(Vec3 center, double radius) {
         AABB box = new AABB(center.x - radius, center.y - 6.0D, center.z - radius,
                 center.x + radius, center.y + 6.0D, center.z + radius);
-        List<Monster> monsters = level().getEntitiesOfClass(Monster.class, box, Monster::isAlive);
-        return monsters.stream()
+        List<LivingEntity> found = level().getEntitiesOfClass(LivingEntity.class, box,
+                entity -> entity != this && entity.isAlive()
+                        && (fightKind.isEmpty() ? entity instanceof Monster : matchesEntityKind(entity, fightKind)));
+        return found.stream()
                 .min(Comparator.comparingDouble(this::distanceToSqr))
                 .orElse(null);
     }
+
+    private static boolean matchesEntityKind(Entity entity, String kind) {
+        ResourceLocation id = ForgeRegistries.ENTITY_TYPES.getKey(entity.getType());
+        return id != null && (id.getPath().equals(kind) || id.getPath().contains(kind));
+    }
+
 
     private void finishFight(ServerPlayer owner) {
         notifyOwner(owner, "附近没有怪物啦。");
@@ -1084,8 +1152,17 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
 
     /* ── 指令入口 ─────────────────────────────────────────── */
 
+    /** 旧版启动器（没有结构化参数）走这条路径。 */
     public void handleServerAction(ServerPlayer owner, String action, String target, int count) {
-        if (level().isClientSide) {
+        handleServerAction(owner, action, target, count, null);
+    }
+
+    /**
+     * 指令入口。params 是模型在 ```command 代码块里写的结构化参数，target / count 是
+     * 兼容旧启动器的兜底字段——参数缺失时仍然能用，新版启动器则以 params 为准。
+     */
+    public void handleServerAction(ServerPlayer owner, String action, String target, int count, JsonObject params) {
+        if (level().isClientSide || owner == null) {
             return;
         }
         String act = action == null ? "" : action.trim().toLowerCase();
@@ -1104,17 +1181,21 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
                 teleportNearOwner(owner);
                 deliverCarried(owner);
             }
-            case "look" -> lookAtOwnerTicks = Math.max(lookAtOwnerTicks, 100);
+            case "look" -> {
+                int seconds = intParam(params, "seconds", count > 0 ? count : 5, 1, 60);
+                lookAtOwnerTicks = Math.max(lookAtOwnerTicks, seconds * 20);
+            }
             case "explore", "auto" -> {
                 resetTask();
                 setMode(Mode.EXPLORE);
+                wanderRadius = intParam(params, "radius", count > 0 ? count : 24, 8, 48);
                 wanderCooldown = 10;
             }
             case "collect" -> {
                 resetTask();
                 setMode(Mode.COLLECT);
-                collectKind = normalizeKind(target);
-                collectWanted = Math.max(1, count);
+                collectKind = normalizeKind(prefer(param(params, "kind"), target));
+                collectWanted = intParam(params, "num", count > 0 ? count : 4, 1, 64);
                 collectDone = 0;
                 taskTicks = 0;
                 if (distanceTo(owner) > 18.0D) {
@@ -1126,6 +1207,8 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
                 setMode(Mode.PICKUP);
                 taskTicks = 0;
                 pickupIdleTicks = 0;
+                pickupDone = 0;
+                pickupWanted = intParam(params, "num", count > 0 ? count : 0, 0, 64);
                 if (distanceTo(owner) > 18.0D) {
                     teleportNearOwner(owner);
                 }
@@ -1135,6 +1218,10 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
                 setMode(Mode.FIGHT);
                 taskTicks = 0;
                 noTargetTicks = 0;
+                fightKind = normalizeKind(prefer(param(params, "mob"), target));
+                if (fightKind.equals("log")) {
+                    fightKind = "";
+                }
                 if (distanceTo(owner) > 18.0D) {
                     teleportNearOwner(owner);
                 }
@@ -1142,11 +1229,762 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
             case "craft" -> {
                 resetTask();
                 setMode(Mode.FOLLOW);
-                craftForOwner(owner, target, Math.max(1, count));
+                craftForOwner(owner, prefer(param(params, "item"), target),
+                        intParam(params, "num", count > 0 ? count : 1, 1, 16));
             }
+            case "place" -> {
+                startPlace(owner, prefer(param(params, "type"), target),
+                        intParam(params, "num", count > 0 ? count : 1, 1, 16));
+            }
+            case "goto" -> startGoTo(owner, params, target);
+            case "chest_put", "chest_take", "chest_view" -> {
+                resetTask();
+                setMode(Mode.FOLLOW);
+                chestGoal = switch (act) {
+                    case "chest_put" -> CHEST_PUT;
+                    case "chest_take" -> CHEST_TAKE;
+                    default -> CHEST_VIEW;
+                };
+                chestItem = normalizeKind(prefer(param(params, "item"), target));
+                chestAmount = intParam(params, "num", count, 0, 512);
+                taskTicks = 0;
+                stallTicks = 0;
+                if (distanceTo(owner) > 18.0D) {
+                    teleportNearOwner(owner);
+                }
+            }
+            case "smelt" -> {
+                resetTask();
+                setMode(Mode.FOLLOW);
+                smeltKind = normalizeKind(prefer(param(params, "item"), target));
+                if (smeltKind.isEmpty()) {
+                    notifyOwner(owner, "要烧什么东西呢？说一下物品名就好。");
+                } else {
+                    smeltAmount = intParam(params, "num", count > 0 ? count : 1, 1, 16);
+                    taskTicks = 0;
+                    stallTicks = 0;
+                }
+            }
+            case "give" -> {
+                resetTask();
+                setMode(Mode.FOLLOW);
+                giveFromCarried(owner, normalizeKind(prefer(param(params, "item"), target)),
+                        intParam(params, "num", count > 0 ? count : 0, 0, 512));
+            }
+            case "discard" -> discardCarried(owner, normalizeKind(prefer(param(params, "item"), target)),
+                    intParam(params, "num", count > 0 ? count : 512, 1, 512));
+            case "say" -> speak(owner, prefer(param(params, "message"), target));
             default -> {
             }
         }
+    }
+
+    /* ── 参数读取 ─────────────────────────────────────────── */
+
+    private static String prefer(String first, String fallback) {
+        return first == null || first.isBlank() ? (fallback == null ? "" : fallback.trim()) : first.trim();
+    }
+
+    private static String param(JsonObject params, String key) {
+        if (params == null || !params.has(key) || params.get(key).isJsonNull()) {
+            return "";
+        }
+        try {
+            return params.get(key).getAsString().trim();
+        } catch (RuntimeException e) {
+            return "";
+        }
+    }
+
+    private static int intParam(JsonObject params, String key, int fallback, int min, int max) {
+        int value = fallback;
+        if (params != null && params.has(key) && !params.get(key).isJsonNull()) {
+            try {
+                value = (int) Math.floor(Double.parseDouble(params.get(key).getAsString().trim()));
+            } catch (RuntimeException e) {
+                value = fallback;
+            }
+        }
+        return Math.max(min, Math.min(max, value));
+    }
+
+    private static double numParam(JsonObject params, String key, double fallback) {
+        if (params == null || !params.has(key) || params.get(key).isJsonNull()) {
+            return fallback;
+        }
+        try {
+            return Double.parseDouble(params.get(key).getAsString().trim());
+        } catch (RuntimeException e) {
+            return fallback;
+        }
+    }
+
+    /** 兜底解析旧版 "120, 71, -44" 形式的坐标串。 */
+    private static double[] parseCoords(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String[] parts = raw.trim().split("[,\\s]+");
+        if (parts.length < 3) {
+            return null;
+        }
+        try {
+            return new double[]{Double.parseDouble(parts[0]), Double.parseDouble(parts[1]), Double.parseDouble(parts[2])};
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    private static String describeBlockPos(BlockPos pos) {
+        return "(" + pos.getX() + ", " + pos.getY() + ", " + pos.getZ() + ")";
+    }
+
+    private static boolean matchesItemKind(ItemStack stack, String kind) {
+        if (kind == null || kind.isEmpty()) {
+            return true;
+        }
+        ResourceLocation id = ForgeRegistries.ITEMS.getKey(stack.getItem());
+        return id != null && (id.getPath().equals(kind) || id.getPath().contains(kind));
+    }
+
+    /** 从随身栏里按名字取出最多 max 件（max<=0 = 全部）。 */
+    private List<ItemStack> takeFromCarried(String kind, int max) {
+        List<ItemStack> taken = new ArrayList<>();
+        int want = max;
+        for (int i = 0; i < carried.size(); i++) {
+            ItemStack slot = carried.get(i);
+            if (slot.isEmpty() || !matchesItemKind(slot, kind)) {
+                continue;
+            }
+            int take = want > 0 ? Math.min(want, slot.getCount()) : slot.getCount();
+            taken.add(slot.split(take));
+            if (slot.isEmpty()) {
+                carried.set(i, ItemStack.EMPTY);
+            }
+            if (want > 0) {
+                want -= take;
+                if (want <= 0) {
+                    break;
+                }
+            }
+        }
+        return taken;
+    }
+
+    /** 从玩家背包里按名字取走最多 max 件（放箱子、烧东西时随身栏空着就用玩家的材料）。 */
+    private List<ItemStack> takeFromInventory(ServerPlayer owner, String kind, int max) {
+        List<ItemStack> taken = new ArrayList<>();
+        var inventory = owner.getInventory();
+        int want = max;
+        for (int i = 0; i < PLAYER_INVENTORY_SLOTS; i++) {
+            ItemStack slot = inventory.getItem(i);
+            if (slot.isEmpty() || !matchesItemKind(slot, kind)) {
+                continue;
+            }
+            int take = want > 0 ? Math.min(want, slot.getCount()) : slot.getCount();
+            taken.add(slot.split(take));
+            if (slot.isEmpty()) {
+                inventory.setItem(i, ItemStack.EMPTY);
+            }
+            if (want > 0) {
+                want -= take;
+                if (want <= 0) {
+                    break;
+                }
+            }
+        }
+        return taken;
+    }
+
+    private int countCarried(String kind) {
+        int total = 0;
+        for (ItemStack stack : carried) {
+            if (!stack.isEmpty() && matchesItemKind(stack, kind)) {
+                total += stack.getCount();
+            }
+        }
+        return total;
+    }
+
+    /** 往容器里塞物品，返回没塞下的部分（容器满时）。 */
+    private static ItemStack insertIntoContainer(Container container, ItemStack stack) {
+        ItemStack remaining = stack.copy();
+        int size = container.getContainerSize();
+        for (int i = 0; i < size && !remaining.isEmpty(); i++) {
+            ItemStack slot = container.getItem(i);
+            if (!slot.isEmpty() && ItemStack.isSameItemSameTags(slot, remaining)
+                    && slot.getCount() < slot.getMaxStackSize()) {
+                int can = Math.min(remaining.getCount(), slot.getMaxStackSize() - slot.getCount());
+                slot.grow(can);
+                remaining.shrink(can);
+            }
+        }
+        for (int i = 0; i < size && !remaining.isEmpty(); i++) {
+            if (container.getItem(i).isEmpty()) {
+                container.setItem(i, remaining.copy());
+                remaining = ItemStack.EMPTY;
+            }
+        }
+        container.setChanged();
+        return remaining;
+    }
+
+    private void dropNear(Vec3 pos, ItemStack stack) {
+        ItemEntity entity = new ItemEntity(level(), pos.x, pos.y + 0.3D, pos.z, stack);
+        entity.setDefaultPickUpDelay();
+        level().addFreshEntity(entity);
+    }
+
+    /** 塞不进箱子也塞不进随身栏时的最后去处：掉在小七脚边，别凭空吞掉。 */
+    private void stashOrDrop(ItemStack stack) {
+        if (stack.isEmpty()) {
+            return;
+        }
+        ItemStack spare = addToCarried(stack);
+        if (!spare.isEmpty()) {
+            dropNear(position(), spare);
+        }
+    }
+
+    /* ── 附加任务：走到坐标 / 箱子 / 熔炉 / 放置 ───────────── */
+
+    /** FOLLOW 模式下先处理已安排好的短任务；返回 true 表示这个 tick 被任务占用。 */
+    private boolean tickPendingTask(ServerPlayer owner) {
+        if (gotoTarget != null) {
+            tickGoTo(owner);
+            return true;
+        }
+        if (chestGoal != CHEST_NONE) {
+            tickChest(owner);
+            return true;
+        }
+        if (!smeltKind.isEmpty()) {
+            tickSmelt(owner);
+            return true;
+        }
+        if (placeLeft > 0) {
+            tickPlace(owner);
+            return true;
+        }
+        return false;
+    }
+
+    /** 朝目标走过去：-1 = 走不过去，0 = 还在路上，1 = 已经站到位。 */
+    private int walkUpTo(Vec3 target, double reach, double heightTolerance) {
+        if (nearHoriz(target, reach) && Math.abs(getY() - target.y) <= heightTolerance) {
+            stopNavigation();
+            getLookControl().setLookAt(target);
+            return WALK_ARRIVED;
+        }
+        navigateTo(target, 1.15D);
+        if (getNavigation().isDone()) {
+            stallTicks++;
+            if (stallTicks > 70) {
+                stallTicks = 0;
+                stopNavigation();
+                return WALK_STUCK;
+            }
+        } else {
+            stallTicks = 0;
+        }
+        return WALK_WALKING;
+    }
+
+    private void startGoTo(ServerPlayer owner, JsonObject params, String legacyTarget) {
+        resetTask();
+        setMode(Mode.FOLLOW);
+        double x = numParam(params, "x", Double.NaN);
+        double y = numParam(params, "y", Double.NaN);
+        double z = numParam(params, "z", Double.NaN);
+        if (Double.isNaN(x) || Double.isNaN(y) || Double.isNaN(z)) {
+            double[] parsed = parseCoords(legacyTarget);
+            if (parsed != null) {
+                x = parsed[0];
+                y = parsed[1];
+                z = parsed[2];
+            }
+        }
+        if (Double.isNaN(x) || Double.isNaN(y) || Double.isNaN(z)) {
+            notifyOwner(owner, "没听清要去哪个坐标，说一下 x、y、z 三个数就好。");
+            return;
+        }
+        BlockPos dest = new BlockPos((int) Math.floor(x), (int) Math.floor(y), (int) Math.floor(z));
+        if (!level().isLoaded(dest)) {
+            notifyOwner(owner, describeBlockPos(dest) + " 那边的区块还没加载，走过去要很久，先不去了。");
+            return;
+        }
+        taskTicks = 0;
+        stallTicks = 0;
+        if (position().distanceToSqr(Vec3.atCenterOf(dest)) > 64.0D * 64.0D) {
+            int groundY = findGroundY(dest.getX(), dest.getZ(), dest.getY());
+            double landY = groundY == Integer.MIN_VALUE ? dest.getY() : groundY;
+            stopNavigation();
+            teleportTo(dest.getX() + 0.5D, landY, dest.getZ() + 0.5D);
+            setDeltaMovement(Vec3.ZERO);
+            resetFallDistance();
+        }
+        gotoTarget = dest;
+        notifyOwner(owner, "好，往 " + describeBlockPos(dest) + " 走。");
+    }
+
+    private void tickGoTo(ServerPlayer owner) {
+        taskTicks++;
+        BlockPos dest = gotoTarget;
+        if (taskTicks > TASK_TIMEOUT_TICKS) {
+            gotoTarget = null;
+            stopNavigation();
+            notifyOwner(owner, "去 " + describeBlockPos(dest) + " 花的时间太久了，我停在 "
+                    + describeBlockPos(blockPosition()) + "。");
+            return;
+        }
+        int groundY = findGroundY(dest.getX(), dest.getZ(), dest.getY());
+        Vec3 aim = groundY == Integer.MIN_VALUE
+                ? Vec3.atCenterOf(dest)
+                : new Vec3(dest.getX() + 0.5D, groundY, dest.getZ() + 0.5D);
+        int walk = walkUpTo(aim, 1.8D, 2.4D);
+        if (walk == WALK_STUCK) {
+            gotoTarget = null;
+            notifyOwner(owner, describeBlockPos(dest) + " 那边过不去，我到了 "
+                    + describeBlockPos(blockPosition()) + "。");
+        } else if (walk == WALK_ARRIVED) {
+            gotoTarget = null;
+            notifyOwner(owner, "到了，" + describeBlockPos(blockPosition()) + "。");
+        }
+    }
+
+    private void tickChest(ServerPlayer owner) {
+        taskTicks++;
+        if (taskTicks > TASK_TIMEOUT_TICKS) {
+            finishChest(owner, "跟箱子打交道花的时间太久了。");
+            return;
+        }
+        if (chestPos == null) {
+            chestPos = findNearestStorage(9);
+            if (chestPos == null) {
+                finishChest(owner, "附近没找到箱子或木桶。");
+                return;
+            }
+        }
+        Vec3 stand = new Vec3(chestPos.getX() + 0.5D, chestPos.getY(), chestPos.getZ() + 0.5D);
+        int walk = walkUpTo(stand, 3.2D, 2.8D);
+        if (walk == WALK_STUCK) {
+            failedBlocks.put(chestPos.asLong(), level().getGameTime() + 300L);
+            chestPos = null;
+            return;
+        }
+        if (walk != WALK_ARRIVED) {
+            return;
+        }
+        if (!(level().getBlockEntity(chestPos) instanceof Container container)) {
+            chestPos = null;
+            return;
+        }
+        boolean done = switch (chestGoal) {
+            case CHEST_PUT -> putIntoChest(owner, container);
+            case CHEST_TAKE -> takeFromChest(owner, container);
+            default -> viewChest(owner, container);
+        };
+        if (done) {
+            clearChest();
+        }
+    }
+
+    private boolean putIntoChest(ServerPlayer owner, Container container) {
+        List<ItemStack> goods = takeFromCarried(chestItem, chestAmount);
+        String from = "随身栏";
+        if (goods.isEmpty()) {
+            goods = takeFromInventory(owner, chestItem, chestAmount);
+            from = "你的背包";
+        }
+        if (goods.isEmpty()) {
+            return reportChest(owner, chestItem.isEmpty()
+                    ? "随身栏和你身上都空着，没东西能放进箱子。"
+                    : "没找到 " + collectLabel(chestItem) + " 可以放进箱子。");
+        }
+        int moved = 0;
+        for (ItemStack stack : goods) {
+            int want = stack.getCount();
+            ItemStack left = insertIntoContainer(container, stack);
+            moved += want - left.getCount();
+            stashOrDrop(left);
+        }
+        owner.inventoryMenu.broadcastChanges();
+        if (moved == 0) {
+            return reportChest(owner, "箱子像是满了，一件也塞不进去。");
+        }
+        return reportChest(owner, "把" + from + "里的 " + moved + " 件放进了箱子"
+                + (chestItem.isEmpty() ? "" : "（" + collectLabel(chestItem) + "）") + "。");
+    }
+
+    private boolean takeFromChest(ServerPlayer owner, Container container) {
+        int want = chestAmount > 0 ? chestAmount : 512;
+        int taken = 0;
+        String label = "";
+        for (int i = 0; i < container.getContainerSize() && want > 0; i++) {
+            ItemStack slot = container.getItem(i);
+            if (slot.isEmpty() || !matchesItemKind(slot, chestItem)) {
+                continue;
+            }
+            int take = Math.min(want, slot.getCount());
+            ItemStack split = slot.split(take);
+            label = split.getHoverName().getString();
+            want -= take;
+            taken += take;
+            if (slot.isEmpty()) {
+                container.setItem(i, ItemStack.EMPTY);
+            }
+            container.setChanged();
+            stashOrDrop(split);
+        }
+        if (taken == 0) {
+            return reportChest(owner, chestItem.isEmpty()
+                    ? "箱子里什么也没有。" : "箱子里没有 " + collectLabel(chestItem) + "。");
+        }
+        return reportChest(owner, "从箱子里拿出 " + taken + " 件" + (label.isEmpty() ? "" : label) + "，我随身带着。");
+    }
+
+    private boolean viewChest(ServerPlayer owner, Container container) {
+        StringBuilder text = new StringBuilder();
+        int total = 0;
+        int kinds = 0;
+        for (int i = 0; i < container.getContainerSize(); i++) {
+            ItemStack stack = container.getItem(i);
+            if (stack.isEmpty()) {
+                continue;
+            }
+            total += stack.getCount();
+            if (kinds < 8) {
+                text.append(kinds++ == 0 ? "" : "、").append(stack.getHoverName().getString())
+                        .append('x').append(stack.getCount());
+            }
+        }
+        if (total == 0) {
+            return reportChest(owner, "这个箱子是空的。");
+        }
+        if (kinds >= 8) {
+            text.append(" 等");
+        }
+        return reportChest(owner, "箱子里一共 " + total + " 件：" + text + "。");
+    }
+
+    private boolean reportChest(ServerPlayer owner, String message) {
+        notifyOwner(owner, message);
+        return true;
+    }
+
+    private void finishChest(ServerPlayer owner, String message) {
+        notifyOwner(owner, message);
+        clearChest();
+    }
+
+    private void clearChest() {
+        chestGoal = CHEST_NONE;
+        chestItem = "";
+        chestAmount = 0;
+        chestPos = null;
+        stopNavigation();
+    }
+
+    private void tickSmelt(ServerPlayer owner) {
+        taskTicks++;
+        if (taskTicks > TASK_TIMEOUT_TICKS) {
+            finishSmelt(owner, "找熔炉花的时间太久了。");
+            return;
+        }
+        if (smeltPos == null) {
+            smeltPos = findNearestFurnace(10);
+            if (smeltPos == null) {
+                finishSmelt(owner, "附近没找到熔炉、高炉或烟熏炉。");
+                return;
+            }
+        }
+        Vec3 stand = new Vec3(smeltPos.getX() + 0.5D, smeltPos.getY(), smeltPos.getZ() + 0.5D);
+        int walk = walkUpTo(stand, 3.2D, 2.8D);
+        if (walk == WALK_STUCK) {
+            failedBlocks.put(smeltPos.asLong(), level().getGameTime() + 300L);
+            smeltPos = null;
+            return;
+        }
+        if (walk != WALK_ARRIVED) {
+            return;
+        }
+        if (!(level().getBlockEntity(smeltPos) instanceof AbstractFurnaceBlockEntity furnace)) {
+            finishSmelt(owner, "那个熔炉好像不见了。");
+            return;
+        }
+        List<ItemStack> goods = takeFromCarried(smeltKind, smeltAmount);
+        String from = "随身栏";
+        if (goods.isEmpty()) {
+            goods = takeFromInventory(owner, smeltKind, smeltAmount);
+            from = "你的背包";
+        }
+        if (goods.isEmpty()) {
+            finishSmelt(owner, "没找到可以烧的 " + collectLabel(smeltKind) + "。");
+            return;
+        }
+        int moved = 0;
+        String label = "";
+        for (ItemStack stack : goods) {
+            int want = stack.getCount();
+            ItemStack left = insertFurnaceInput(furnace, stack);
+            moved += want - left.getCount();
+            if (!left.isEmpty()) {
+                label = left.getHoverName().getString();
+                stashOrDrop(left);
+            }
+        }
+        owner.inventoryMenu.broadcastChanges();
+        if (moved == 0) {
+            finishSmelt(owner, "熔炉里塞不下了，先烧着里面的东西吧。");
+            return;
+        }
+        ItemStack fuel = takeFuel();
+        if (!fuel.isEmpty() && furnace.getItem(1).isEmpty()) {
+            furnace.setItem(1, fuel);
+        }
+        furnace.setChanged();
+        finishSmelt(owner, "把" + from + "里的 " + moved + " 份 " + collectLabel(smeltKind) + "放进了熔炉"
+                + (fuel.isEmpty() ? "，不过手上没燃料。" : "，也塞了燃料，烧好就在里面。"));
+    }
+
+    /** 熔炉的输入槽是 0 号；塞不进去就原样退回，别把原料丢进燃料槽。 */
+    private static ItemStack insertFurnaceInput(AbstractFurnaceBlockEntity furnace, ItemStack stack) {
+        ItemStack slot = furnace.getItem(0);
+        if (slot.isEmpty()) {
+            furnace.setItem(0, stack.copy());
+            furnace.setChanged();
+            return ItemStack.EMPTY;
+        }
+        if (ItemStack.isSameItemSameTags(slot, stack) && slot.getCount() < slot.getMaxStackSize()) {
+            int can = Math.min(stack.getCount(), slot.getMaxStackSize() - slot.getCount());
+            slot.grow(can);
+            furnace.setChanged();
+            return stack.copyWithCount(stack.getCount() - can);
+        }
+        return stack;
+    }
+
+    /** 随手抓一块能烧的燃料；拿不到就返回空。 */
+    private ItemStack takeFuel() {
+        for (String kind : new String[]{"coal", "charcoal", "planks", "log"}) {
+            List<ItemStack> found = takeFromCarried(kind, 1);
+            if (!found.isEmpty()) {
+                return found.get(0);
+            }
+        }
+        return ItemStack.EMPTY;
+    }
+
+    private void finishSmelt(ServerPlayer owner, String message) {
+        notifyOwner(owner, message);
+        smeltKind = "";
+        smeltAmount = 0;
+        smeltPos = null;
+        stopNavigation();
+    }
+
+    private void startPlace(ServerPlayer owner, String type, int num) {
+        String kind = normalizeKind(prefer(type, ""));
+        if (kind.isEmpty()) {
+            notifyOwner(owner, "要放什么方块呢？说一下方块名就好。");
+            return;
+        }
+        if (countCarried(kind) == 0) {
+            notifyOwner(owner, "随身栏里没有 " + collectLabel(kind) + "，先让我去收集吧。");
+            return;
+        }
+        resetTask();
+        setMode(Mode.FOLLOW);
+        placeKind = kind;
+        placeLeft = num;
+        placePlaced = 0;
+        placeTimer = 0;
+        taskTicks = 0;
+    }
+
+    private void tickPlace(ServerPlayer owner) {
+        taskTicks++;
+        if (taskTicks > TASK_TIMEOUT_TICKS) {
+            finishPlace(owner, "放得太慢了，先停下。");
+            return;
+        }
+        if (placeLeft <= 0) {
+            finishPlace(owner, "");
+            return;
+        }
+        if (++placeTimer < 8) {
+            return;
+        }
+        placeTimer = 0;
+        if (countCarried(placeKind) == 0) {
+            finishPlace(owner, "材料用完了。");
+            return;
+        }
+        BlockPos spot = findPlaceSpot();
+        if (spot == null) {
+            finishPlace(owner, "附近没有能放方块的空位。");
+            return;
+        }
+        List<ItemStack> one = takeFromCarried(placeKind, 1);
+        if (one.isEmpty()) {
+            finishPlace(owner, "材料用完了。");
+            return;
+        }
+        ItemStack stack = one.get(0);
+        if (!(stack.getItem() instanceof BlockItem blockItem)) {
+            stashOrDrop(stack);
+            finishPlace(owner, stack.getHoverName().getString() + " 不是能直接放的方块。");
+            return;
+        }
+        BlockState placing = blockItem.getBlock().defaultBlockState();
+        BlockState replaced = level().getBlockState(spot);
+        level().setBlockAndUpdate(spot, placing);
+        level().levelEvent(null, 2001, spot, Block.getId(replaced));
+        placePlaced++;
+        placeLeft--;
+        getLookControl().setLookAt(Vec3.atCenterOf(spot));
+        if (placeLeft <= 0) {
+            finishPlace(owner, "");
+        }
+    }
+
+    private void finishPlace(ServerPlayer owner, String reason) {
+        String kind = placeKind;
+        int placed = placePlaced;
+        placeKind = "";
+        placeLeft = 0;
+        placePlaced = 0;
+        placeTimer = 0;
+        if (placed <= 0 && reason.isEmpty()) {
+            return;
+        }
+        notifyOwner(owner, "在脚边放下了 " + placed + " 个" + collectLabel(kind)
+                + (reason.isEmpty() ? "。" : "，" + reason));
+    }
+
+    /** 小七身旁一圈里找一格空气、脚下有实块的位置。 */
+    private BlockPos findPlaceSpot() {
+        BlockPos origin = blockPosition();
+        for (int r = 1; r <= 3; r++) {
+            for (int dx = -r; dx <= r; dx++) {
+                for (int dz = -r; dz <= r; dz++) {
+                    if (Math.abs(dx) != r && Math.abs(dz) != r) {
+                        continue;
+                    }
+                    BlockPos pos = origin.offset(dx, 0, dz);
+                    BlockState state = level().getBlockState(pos);
+                    if (!state.isAir()) {
+                        continue;
+                    }
+                    BlockPos below = pos.below();
+                    BlockState ground = level().getBlockState(below);
+                    if (ground.isAir() || ground.getCollisionShape(level(), below).isEmpty()) {
+                        continue;
+                    }
+                    return pos;
+                }
+            }
+        }
+        return null;
+    }
+
+    /* ── 交给玩家 / 丢弃 / 说话 ───────────────────────────── */
+
+    private void giveFromCarried(ServerPlayer owner, String kind, int num) {
+        List<ItemStack> goods = takeFromCarried(kind, num);
+        if (goods.isEmpty()) {
+            notifyOwner(owner, kind.isEmpty() ? "随身栏是空的。" : "随身栏里没有 " + collectLabel(kind) + "。");
+            return;
+        }
+        int moved = 0;
+        String label = "";
+        for (ItemStack stack : goods) {
+            label = stack.getHoverName().getString();
+            ItemStack left = giveToPlayer(owner, stack);
+            moved += stack.getCount() - left.getCount();
+            if (!left.isEmpty()) {
+                dropNear(owner.position(), left);
+            }
+        }
+        owner.inventoryMenu.broadcastChanges();
+        owner.containerMenu.broadcastChanges();
+        notifyOwner(owner, "给你 " + moved + " 件" + (label.isEmpty() ? "东西" : label) + "。");
+    }
+
+    private void discardCarried(ServerPlayer owner, String kind, int num) {
+        List<ItemStack> goods = takeFromCarried(kind, num);
+        if (goods.isEmpty()) {
+            notifyOwner(owner, kind.isEmpty() ? "随身栏是空的。" : "随身栏里没有 " + collectLabel(kind) + "。");
+            return;
+        }
+        int total = 0;
+        String label = "";
+        for (ItemStack stack : goods) {
+            label = stack.getHoverName().getString();
+            total += stack.getCount();
+            dropNear(position(), stack);
+        }
+        notifyOwner(owner, "丢掉了 " + total + " 件" + (label.isEmpty() ? "东西" : label) + "，掉在我脚边。");
+    }
+
+    /** 让小七在附近玩家的聊天框里说一句话。 */
+    private void speak(ServerPlayer owner, String text) {
+        if (text == null || text.isBlank()) {
+            notifyOwner(owner, "想让我说什么呢？");
+            return;
+        }
+        String line = text.length() > 120 ? text.substring(0, 120) : text;
+        Component message = Component.literal("§d[小七] §f" + line);
+        for (ServerPlayer viewer : level().getEntitiesOfClass(ServerPlayer.class,
+                owner.getBoundingBox().inflate(24.0D))) {
+            viewer.sendSystemMessage(message);
+        }
+        CompanionResults.push("小七说：" + line);
+    }
+
+    /* ── 找容器 / 熔炉 ───────────────────────────────────── */
+
+    private BlockPos findNearestStorage(int radius) {
+        return findNearestWhere(radius, pos -> {
+            Block block = level().getBlockState(pos).getBlock();
+            return (block == Blocks.CHEST || block == Blocks.TRAPPED_CHEST || block == Blocks.BARREL)
+                    && level().getBlockEntity(pos) instanceof Container;
+        });
+    }
+
+    private BlockPos findNearestFurnace(int radius) {
+        return findNearestWhere(radius, pos -> {
+            Block block = level().getBlockState(pos).getBlock();
+            return (block == Blocks.FURNACE || block == Blocks.BLAST_FURNACE || block == Blocks.SMOKER)
+                    && level().getBlockEntity(pos) instanceof AbstractFurnaceBlockEntity;
+        });
+    }
+
+    private BlockPos findNearestWhere(int radius, java.util.function.Predicate<BlockPos> test) {
+        BlockPos origin = blockPosition();
+        BlockPos best = null;
+        double bestDist = Double.MAX_VALUE;
+        long now = level().getGameTime();
+        for (int dx = -radius; dx <= radius; dx++) {
+            for (int dy = -4; dy <= 5; dy++) {
+                for (int dz = -radius; dz <= radius; dz++) {
+                    BlockPos pos = origin.offset(dx, dy, dz);
+                    Long failedUntil = failedBlocks.get(pos.asLong());
+                    if (failedUntil != null && failedUntil > now) {
+                        continue;
+                    }
+                    if (!test.test(pos)) {
+                        continue;
+                    }
+                    double dist = distanceToSqr(pos.getX() + 0.5D, pos.getY() + 0.5D, pos.getZ() + 0.5D);
+                    if (dist < bestDist) {
+                        bestDist = dist;
+                        best = pos;
+                    }
+                }
+            }
+        }
+        return best == null ? null : best.immutable();
     }
 
     private void resetTask() {
@@ -1168,6 +2006,24 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
         wanderTarget = null;
         wanderTimer = 0;
         wanderCooldown = 0;
+        placeKind = "";
+        placeLeft = 0;
+        gotoTarget = null;
+        gotoTeleported = false;
+        chestGoal = CHEST_NONE;
+        chestItem = "";
+        chestAmount = 0;
+        chestPos = null;
+        smeltKind = "";
+        smeltAmount = 0;
+        smeltPos = null;
+        fightKind = "";
+        wanderRadius = 10;
+        pickupWanted = 0;
+        pickupDone = 0;
+        stallTicks = 0;
+        placePlaced = 0;
+        placeTimer = 0;
         failedBlocks.clear();
         stopNavigation();
         clearWork();
@@ -1455,8 +2311,37 @@ public class XiaoqiEntity extends PathfinderMob implements GeoEntity {
     private void notifyOwner(ServerPlayer owner, String message) {
         if (owner != null) {
             owner.sendSystemMessage(Component.literal("§d[小七] §f" + message));
+            CompanionResults.push(message);
         }
     }
+
+    /** 客户端上报状态用：模式 + 随身栏摘要（在服务端线程生成）。 */
+    public String describeSelf() {
+        StringBuilder text = new StringBuilder("小七当前模式=").append(mode().label);
+        Map<String, Integer> counts = new java.util.LinkedHashMap<>();
+        int total = 0;
+        for (ItemStack stack : carried) {
+            if (stack.isEmpty()) {
+                continue;
+            }
+            total += stack.getCount();
+            counts.merge(stack.getHoverName().getString(), stack.getCount(), Integer::sum);
+        }
+        if (total == 0) {
+            return text.append("；随身栏是空的").toString();
+        }
+        text.append("；随身栏 ").append(total).append(" 件：");
+        int shown = 0;
+        for (Map.Entry<String, Integer> entry : counts.entrySet()) {
+            if (shown >= 6) {
+                text.append(" 等");
+                break;
+            }
+            text.append(shown++ == 0 ? "" : "、").append(entry.getKey()).append('x').append(entry.getValue());
+        }
+        return text.toString();
+    }
+
 
     /* ── GeckoLib 动画 ───────────────────────────────────── */
 

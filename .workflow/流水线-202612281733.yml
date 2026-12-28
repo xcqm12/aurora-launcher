@@ -1,0 +1,202 @@
+name: Desktop Build
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: standard
+            output_dir: target/release
+          - variant: cn
+            output_dir: target/cn/release
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "."
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      # generate_context! embeds ../dist at compile time, so the frontend
+      # build must exist before any cargo command runs.
+      - name: Build frontend
+        run: node node_modules/typescript/bin/tsc --noEmit && node node_modules/vite/bin/vite.js build
+
+      - name: Run Rust tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build ${{ matrix.variant }} installer
+        run: node scripts/build-variant.mjs ${{ matrix.variant }}
+        env:
+          AURORA_MS_CLIENT_ID: ${{ secrets.AURORA_MS_CLIENT_ID }}
+          AURORA_GITHUB_TOKEN: ${{ secrets.AURORA_GITHUB_TOKEN }}
+          # 编译期注入 tag 全量版本（四段小版本期间 package.json 停在大版本），
+          # 启动器在线更新的版本比较用。
+          AURORA_BUILD_VERSION: ${{ github.ref_name }}
+
+      - name: Collect artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path staging | Out-Null
+          Copy-Item "${{ matrix.output_dir }}/aurora-launcher.exe" "staging/aurora-launcher-${{ matrix.variant }}.exe"
+          Copy-Item "${{ matrix.output_dir }}/bundle/nsis/*.exe" "staging/aurora-launcher-${{ matrix.variant }}-setup.exe"
+
+      - name: Sign Windows artifacts (optional)
+        shell: pwsh
+        env:
+          PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          PFX_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          if (-not $env:PFX_BASE64) {
+            Write-Output "No WINDOWS_CERT_PFX_BASE64 secret configured; artifacts will be unsigned."
+            exit 0
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP "codesign.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PFX_BASE64))
+          $files = Get-ChildItem staging -Filter *.exe | ForEach-Object { $_.FullName }
+          ./scripts/sign-windows.ps1 -Path $files -Pfx $pfx -PfxPassword $env:PFX_PASSWORD
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aurora-${{ matrix.variant }}
+          path: staging/*
+          if-no-files-found: error
+
+  build-linux:
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: standard
+            output_dir: target/release
+          - variant: cn
+            output_dir: target/cn/release
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev build-essential curl wget file \
+            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev \
+            patchelf rpm libfuse2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "."
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build frontend
+        run: node node_modules/typescript/bin/tsc --noEmit && node node_modules/vite/bin/vite.js build
+
+      - name: Run Rust tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build ${{ matrix.variant }} Linux bundles
+        run: node scripts/build-variant.mjs ${{ matrix.variant }}
+        env:
+          AURORA_MS_CLIENT_ID: ${{ secrets.AURORA_MS_CLIENT_ID }}
+          AURORA_GITHUB_TOKEN: ${{ secrets.AURORA_GITHUB_TOKEN }}
+          AURORA_BUILD_VERSION: ${{ github.ref_name }}
+          # linuxdeploy 打包 AppImage 时在无 FUSE 环境可用解包运行。
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p staging
+          cp "${{ matrix.output_dir }}/bundle/appimage/"*.AppImage "staging/aurora-launcher-${{ matrix.variant }}.AppImage"
+          cp "${{ matrix.output_dir }}/bundle/deb/"*.deb "staging/aurora-launcher-${{ matrix.variant }}.deb"
+          cp "${{ matrix.output_dir }}/bundle/rpm/"*.rpm "staging/aurora-launcher-${{ matrix.variant }}.rpm"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aurora-linux-${{ matrix.variant }}
+          path: staging/*
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, build-linux]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify tag matches package version
+        shell: pwsh
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $tag = "${{ github.ref_name }}"
+          # 大版本 vX.Y.Z 与 package.json 完全一致；
+          # 小版本 vX.Y.Z.W（第四段递增，package.json 不改）只要求前三段一致。
+          if (-not ($tag -eq "v$version" -or $tag.StartsWith("v$version."))) {
+            throw "Tag $tag does not match package version v$version"
+          }
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Prepare release assets
+        shell: pwsh
+        run: |
+          # 资产命名用 tag 的完整版本（大版本 vX.Y.Z；小版本 vX.Y.Z.W），
+          # package.json 只随大版本变更。
+          $version = "${{ github.ref_name }}".Substring(1)
+          New-Item -ItemType Directory -Force -Path release | Out-Null
+          Copy-Item "artifacts/aurora-standard/aurora-launcher-standard.exe" "release/Aurora-Launcher-$version-standard-portable.exe"
+          Copy-Item "artifacts/aurora-standard/aurora-launcher-standard-setup.exe" "release/Aurora-Launcher-$version-standard-x64-setup.exe"
+          Copy-Item "artifacts/aurora-cn/aurora-launcher-cn.exe" "release/Aurora-Launcher-$version-cn-restricted-portable.exe"
+          Copy-Item "artifacts/aurora-cn/aurora-launcher-cn-setup.exe" "release/Aurora-Launcher-$version-cn-restricted-x64-setup.exe"
+          Copy-Item "artifacts/aurora-linux-standard/aurora-launcher-standard.AppImage" "release/Aurora-Launcher-$version-standard-linux-x64.AppImage"
+          Copy-Item "artifacts/aurora-linux-standard/aurora-launcher-standard.deb" "release/Aurora-Launcher-$version-standard-linux-x64.deb"
+          Copy-Item "artifacts/aurora-linux-standard/aurora-launcher-standard.rpm" "release/Aurora-Launcher-$version-standard-linux-x64.rpm"
+          Copy-Item "artifacts/aurora-linux-cn/aurora-launcher-cn.AppImage" "release/Aurora-Launcher-$version-cn-restricted-linux-x64.AppImage"
+          Copy-Item "artifacts/aurora-linux-cn/aurora-launcher-cn.deb" "release/Aurora-Launcher-$version-cn-restricted-linux-x64.deb"
+          Copy-Item "artifacts/aurora-linux-cn/aurora-launcher-cn.rpm" "release/Aurora-Launcher-$version-cn-restricted-linux-x64.rpm"
+          # LF 换行：Windows 的 Set-Content 默认 CRLF，会让 Linux/macOS 用户
+          # 的 `sha256sum -c` 报 "No such file or directory"。
+          $lines = Get-ChildItem release -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($_.Name)"
+          }
+          [IO.File]::WriteAllText("$PWD/release/SHA256SUMS.txt", ($lines -join "`n") + "`n")
+          Get-ChildItem release | Format-Table Name, Length
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: Aurora Launcher ${{ github.ref_name }}
+          body_path: RELEASE_NOTES.md
+          draft: false
+          prerelease: false
+          files: release/*

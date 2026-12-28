@@ -24,11 +24,29 @@ stages:
       - step: build@nodejs
         name: build_frontend
         displayName: 类型检查与 Vite 构建
-        nodeVersion: 22.14.0
+        # 这里只填插件下拉列表里的版本；构建 #1 用 22.14.0 时容器在装 Node 阶段就
+        # exited 1，checkout 之后的命令一条都没执行。本项目 vite 6 需要 Node ≥ 18，
+        # 所以下面再用 npmmirror 的 tarball 自举一个真正的 Node 22。
+        nodeVersion: 16.10.0
         commands:
-          - cat /etc/os-release || true
+          - set -eu
+          - cat /etc/os-release | head -n 3 || true
+          - uname -m
           - node -v
-          - npm -v
+          - |
+            NODE_VER=v22.14.0
+            case "$(uname -m)" in
+              x86_64) NODE_ARCH=x64 ;;
+              aarch64 | arm64) NODE_ARCH=arm64 ;;
+              *) echo "unsupported arch: $(uname -m)" && exit 1 ;;
+            esac
+            curl -fsSL -o /tmp/node.tar.gz "https://registry.npmmirror.com/-/binary/node/${NODE_VER}/node-${NODE_VER}-linux-${NODE_ARCH}.tar.gz"
+            mkdir -p /opt/node22
+            tar -xzf /tmp/node.tar.gz -C /opt/node22 --strip-components=1
+            export PATH="/opt/node22/bin:$PATH"
+            hash -r
+            node -v
+            npm -v
           - npm ci --registry=https://registry.npmmirror.com
           - node node_modules/typescript/bin/tsc --noEmit
           - node node_modules/vite/bin/vite.js build

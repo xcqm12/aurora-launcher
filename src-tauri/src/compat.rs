@@ -485,7 +485,17 @@ pub fn analyze_jar(file_name: &str, bytes: &[u8]) -> Result<CompatReport, String
             .map(|n| format!("{}（{} {}）", n.path, n.format_label(), n.arch.label()))
             .collect::<Vec<_>>()
             .join("、");
-        actions.push(format!("剔除桌面原生库并尝试补装 arm64 版本：{list}"));
+        // 桌面端也能预扫实例，那时不知道该实例最终跑在哪种机型上；真机上按指针宽度判定。
+        let want = if cfg!(target_os = "android") {
+            if cfg!(target_pointer_width = "64") {
+                "arm64"
+            } else {
+                "armv7"
+            }
+        } else {
+            "arm64（32 位机型是 armv7）"
+        };
+        actions.push(format!("剔除桌面原生库并尝试补装 {want} 版本：{list}"));
     }
     if !awt.is_empty() {
         actions.push(format!(

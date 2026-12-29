@@ -4,6 +4,7 @@ mod cache;
 mod changelog;
 mod compat;
 mod content;
+mod handoff;
 mod launch;
 mod loaders;
 mod lyrics;
@@ -6876,6 +6877,16 @@ fn export_instance_pack(
 }
 
 #[tauri::command]
+fn handoff_instance_pack(app: tauri::AppHandle, instance_id: String) -> Result<handoff::HandoffResult, String> {
+    handoff::export_and_share(app, instance_id)
+}
+
+#[tauri::command]
+fn handoff_share_file(path: String) -> Result<handoff::HandoffResult, String> {
+    handoff::share_existing(path)
+}
+
+#[tauri::command]
 fn pick_pack_file() -> Option<String> {
     packs::pick_pack()
 }
@@ -8394,6 +8405,8 @@ pub fn run() {
             import_instance_pack,
             import_instance_world,
             export_instance_pack,
+            handoff_instance_pack,
+            handoff_share_file,
             pick_pack_file,
             pick_world_file,
             pick_export_file,

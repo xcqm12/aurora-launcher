@@ -555,11 +555,27 @@ pub(crate) fn add_dir_to_zip(zip: &mut ZipWriter<File>, source: &Path, prefix: &
     Ok(count)
 }
 
-pub fn export_pack(
+/// 导出结果，`handoff` 需要文件数和体积来填交接说明。
+pub struct ExportSummary {
+    pub path: String,
+    pub files: usize,
+    pub size: u64,
+    pub message: String,
+}
+
+pub fn instance_name(app: &tauri::AppHandle, instance_id: &str) -> Result<String, String> {
+    read_instances(app)?
+        .into_iter()
+        .find(|item| item.id == instance_id)
+        .map(|item| item.name)
+        .ok_or_else(|| "实例不存在".to_string())
+}
+
+pub fn export_pack_to(
     app: tauri::AppHandle,
     instance_id: String,
     path: String,
-) -> Result<String, String> {
+) -> Result<ExportSummary, String> {
     let instance = read_instances(&app)?
         .into_iter()
         .find(|item| item.id == instance_id)
@@ -622,11 +638,18 @@ pub fn export_pack(
         std::io::copy(&mut file, &mut zip).map_err(|e| e.to_string())?;
     }
     zip.finish().map_err(|e| e.to_string())?;
-    Ok(format!(
-        "{}（{} 个文件，本地 mod 放在 overrides/mods）",
-        target.display(),
-        count
-    ))
+    let path = target.display().to_string();
+    let size = std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
+    Ok(ExportSummary {
+        message: format!("{path}（{count} 个文件，本地 mod 放在 overrides/mods）"),
+        files: count,
+        path,
+        size,
+    })
+}
+
+pub fn export_pack(app: tauri::AppHandle, instance_id: String, path: String) -> Result<String, String> {
+    Ok(export_pack_to(app, instance_id, path)?.message)
 }
 
 pub fn pick_pack() -> Option<String> {

@@ -630,31 +630,23 @@ pub fn export_pack(
 }
 
 pub fn pick_pack() -> Option<String> {
-    rfd::FileDialog::new()
-        .add_filter("整合包", &["mrpack", "zip"])
-        .pick_file()
-        .map(|path| path.display().to_string())
+    crate::picker::pick_file("整合包", &["mrpack", "zip"])
 }
 
 pub fn pick_world() -> Option<String> {
-    rfd::FileDialog::new()
-        .add_filter("世界压缩包", &["zip"])
-        .pick_file()
-        .map(|path| path.display().to_string())
+    crate::picker::pick_file("世界压缩包", &["zip"])
 }
 
 pub fn pick_export(default_name: &str) -> Option<String> {
-    rfd::FileDialog::new()
-        .add_filter("Modrinth 整合包", &["mrpack"])
-        .set_file_name(format!("{default_name}.mrpack"))
-        .save_file()
-        .map(|path| path.display().to_string())
+    crate::picker::save_file(
+        "Modrinth 整合包",
+        &["mrpack"],
+        &format!("{default_name}.mrpack"),
+    )
 }
 
 pub fn pick_folder() -> Option<String> {
-    rfd::FileDialog::new()
-        .pick_folder()
-        .map(|path| path.display().to_string())
+    crate::picker::pick_folder()
 }
 
 #[cfg(test)]

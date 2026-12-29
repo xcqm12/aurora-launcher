@@ -2,6 +2,7 @@ mod ai;
 mod auth;
 mod cache;
 mod changelog;
+mod compat;
 mod content;
 mod launch;
 mod loaders;
@@ -10,6 +11,7 @@ mod moddb;
 mod music;
 mod multiplayer;
 mod packs;
+mod picker;
 mod playlists;
 mod runtime;
 mod update;
@@ -6895,20 +6897,12 @@ fn pick_folder() -> Option<String> {
 
 #[tauri::command]
 fn pick_java_file() -> Option<String> {
-    rfd::FileDialog::new()
-        .add_filter("Java", &["exe"])
-        .pick_file()
-        .map(|path| path.display().to_string())
+    picker::pick_file("Java", &["exe"])
 }
 
 #[tauri::command]
 fn pick_save_export(default_name: String) -> Option<String> {
-    rfd::FileDialog::new()
-        .set_title("备份世界")
-        .add_filter("世界压缩包", &["zip"])
-        .set_file_name(format!("{default_name}.zip"))
-        .save_file()
-        .map(|path| path.display().to_string())
+    picker::save_file("备份世界", &["zip"], &format!("{default_name}.zip"))
 }
 
 #[tauri::command]
@@ -6919,11 +6913,7 @@ fn pick_content_file(kind: String) -> Option<String> {
         "schematic" => ("投影原理图", &["litematic", "schem", "schematic", "nbt"]),
         _ => return None,
     };
-    rfd::FileDialog::new()
-        .set_title(title)
-        .add_filter(title, extensions)
-        .pick_file()
-        .map(|path| path.display().to_string())
+    picker::pick_file(title, extensions)
 }
 
 #[tauri::command]
@@ -8344,12 +8334,12 @@ pub fn self_test() -> Result<String, String> {
     Ok(lines.join("\n"))
 }
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
 /// 便携版自更新助手入口（main 在 Tauri 初始化前调用），详见 update 模块。
 pub fn portable_update_helper(args: &[std::ffi::OsString]) -> Option<i32> {
     update::run_portable_update_helper(args)
 }
 
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     update::cleanup_portable_update_leftovers();
     load_local_env();
@@ -8409,6 +8399,7 @@ pub fn run() {
             pick_export_file,
             pick_folder,
             pick_java_file,
+            compat::analyze_instance_compat,
             list_accounts,
             add_offline_account,
             set_active_account,

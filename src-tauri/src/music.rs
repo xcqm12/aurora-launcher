@@ -253,15 +253,10 @@ pub(crate) fn music_delete(app: tauri::AppHandle, file: String) -> Result<(), St
 /// 多选音乐文件对话框（rfd 无多选过滤器差异，直接返回路径列表）。
 #[tauri::command]
 pub(crate) fn pick_music_files() -> Vec<String> {
-    rfd::FileDialog::new()
-        .set_title("导入音乐")
-        .add_filter(
-            "音频",
-            &["mp3", "flac", "ogg", "wav", "m4a", "aac", "opus"],
-        )
-        .pick_files()
-        .map(|paths| paths.iter().map(|p| p.display().to_string()).collect())
-        .unwrap_or_default()
+    crate::picker::pick_files(
+        "导入音乐",
+        &["mp3", "flac", "ogg", "wav", "m4a", "aac", "opus"],
+    )
 }
 
 /// 清空曲库：删除 music/ 下全部音频文件（歌词缓存与歌单收藏保留，同名曲目

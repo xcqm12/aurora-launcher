@@ -1,3 +1,10 @@
+# Aurora Launcher v0.7.5.4
+
+- **后端整体过 Android 交叉编译**——`src-tauri` 的 crate-type 扩到 `["staticlib","cdylib","rlib"]`，`mobile_entry_point` 归位到 `run()`，26 700 行 / 111 个命令端点里只有三处真正挡住了 `aarch64-linux-android`：`rfd` 没有安卓后端（挪到 `cfg(not(target_os = "android"))`，8 个调用点统一走新增的 `picker.rs`，安卓侧返回空）、`update.rs` 里一个让尾部不可达的 `return`（拆成两个 cfg 分支）。桌面端行为不变，`cargo test` 182 项全绿。本版附带 `Aurora-Launcher-v0.7.5.4-arm64-release.apk`：arm64 正式版签名，**已完成构建与包内校验，还没有真机跑过**，手机上遇到崩溃或功能缺口请回帖，别当成可用版本分发。
+- **模组兼容性转换器（实例管理 → 手机兼容）**——把「这个模组能不能在手机加载器里跑」变成一次扫描一个结论：`analyze_jar` 只吃字节，按 ELF / PE / Mach-O 头判定 jar 内 `.so`/`.dll`/`.dylib` 的真实架构（不是看文件名），命中 AWT/Swing 类引用与键盘鼠标等桌面输入 API 单独计数，再顺着 `refmap` 看 Mixin 目标落在哪些客户端类，配合 `fabric.mod.json`/`mods.toml` 里声明的 MC 版本给出 `ready / rewritable / risky` 与人类可读的原因清单。
+- **一键转换就地落盘**——可改写的包剔除桌面专用原生库、去掉签名块（`META-INF/*.SF|*.RSA|*.EC`，剔除后原签名必然校验失败）并写入 `aurora/compat.json` 记录改了什么；先写 `.jar.aurora-part` 再 rename，原包备份到 `mods/.aurora-compat/<name>.jar.bak`，重复执行幂等，转换失败只记该文件的错误、不动其它模组。建议清单按实例加载器与 MC 版本推导，并会给出补性能/兼容模组（含触屏虚拟按键用的 TouchController）。
+- **虚拟按键的边界说清楚**——触屏注入必须发生在渲染 Surface 所属的那一层，Aurora 的 WebView 画不出能操作游戏的悬浮按键，所以手机端路线是「Aurora 负责实例与模组转换 + 把可运行的 `.mrpack` 交给外部运行层」，游戏内按键走 TouchController 模组；这一版先把转换器和适配过的触屏布局（≤1079px 单列、40px 触控目标、实例管理全屏化）落地。
+
 # Aurora Launcher v0.7.5.3
 
 - **AI 伙伴「小七」改为指令块行动空间**——对话不再靠关键词猜意图。模型在回复末尾输出一个标了 `command` 的代码块（`{"name": "...", "params": {...}}`），只有这个代码块会真的执行，所以小七可以在正文里谈论「我先去砍树」而不凭空动起来。18 条指令各自带参数类型与取值范围校验（跟随 / 待命 / 过来 / 看 / 探索 / 采集 / 拾取 / 合成 / 熔炼 / 放置 / 走过去 / 箱子存入 / 取出 / 查看 / 给东西 / 丢掉 / 战斗 / 说话）；代码块解析失败或参数不合法时，把完整错误句当成 system 轮次回灌给模型重想，最多三次，三次都不成就只说话、不乱执行。

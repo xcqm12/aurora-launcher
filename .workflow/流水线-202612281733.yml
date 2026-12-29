@@ -1,0 +1,56 @@
+# Gitee Go 流水线：主分支前端构建校验
+#
+# 这份文件原来是从 GitHub Actions 的 .github/workflows/build-windows.yml 直接粘过来的，
+# 而 Gitee Go 只认 version / name / displayName / triggers / stages 这套语法，
+# 不认 on: / jobs: / runs-on:，所以流水线被判成 unknown 并报「缺少必填字段 displayName」。
+#
+# 另外 Gitee Go 的公共运行环境只有 Linux 容器：windows-latest 的 NSIS 安装包、
+# signtool 签名，以及 softprops/action-gh-release 发 GitHub Release 都搬不过来。
+# 正式发版继续由 GitHub Actions 负责（打 tag v* 触发），这里只做 Linux 上跑得动的校验。
+version: "1.0"
+name: aurora-frontend-check
+displayName: Aurora 前端构建校验
+triggers:
+  push:
+    branches:
+      precise:
+        - main
+stages:
+  - name: frontend
+    displayName: 前端构建
+    strategy: fast
+    trigger: auto
+    steps:
+      - step: build@nodejs
+        name: build_frontend
+        displayName: 类型检查与 Vite 构建
+        # 这里只填插件下拉列表里的版本；构建 #1 用 22.14.0 时容器在装 Node 阶段就
+        # exited 1，checkout 之后的命令一条都没执行。本项目 vite 6 需要 Node ≥ 18，
+        # 所以下面再用 npmmirror 的 tarball 自举一个真正的 Node 22。
+        nodeVersion: 16.10.0
+        commands:
+          - set -eu
+          - cat /etc/os-release | head -n 3 || true
+          - uname -m
+          - node -v
+          - |
+            NODE_VER=v22.14.0
+            case "$(uname -m)" in
+              x86_64) NODE_ARCH=x64 ;;
+              aarch64 | arm64) NODE_ARCH=arm64 ;;
+              *) echo "unsupported arch: $(uname -m)" && exit 1 ;;
+            esac
+            curl -fsSL -o /tmp/node.tar.gz "https://registry.npmmirror.com/-/binary/node/${NODE_VER}/node-${NODE_VER}-linux-${NODE_ARCH}.tar.gz"
+            mkdir -p /opt/node22
+            tar -xzf /tmp/node.tar.gz -C /opt/node22 --strip-components=1
+            export PATH="/opt/node22/bin:$PATH"
+            hash -r
+            node -v
+            npm -v
+          - npm ci --registry=https://registry.npmmirror.com
+          - node node_modules/typescript/bin/tsc --noEmit
+          - node node_modules/vite/bin/vite.js build
+        artifacts:
+          - name: DIST_ARTIFACT
+            path:
+              - ./dist

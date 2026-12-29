@@ -263,7 +263,7 @@ fn share_file(path: &str, mime: &str, title: &str) -> Result<(), String> {
 
 /// 把挂起的 Java 异常读成一行文字并清除；没有异常时返回空串。
 #[cfg(target_os = "android")]
-fn take_exception(env: &mut jni::JNIEnv<'_>) -> String {
+pub(crate) fn take_exception(env: &mut jni::JNIEnv<'_>) -> String {
     use jni::objects::JString;
     if !env.exception_check().unwrap_or(false) {
         return String::new();

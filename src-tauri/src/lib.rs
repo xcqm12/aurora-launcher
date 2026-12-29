@@ -4,6 +4,7 @@ mod cache;
 mod changelog;
 mod compat;
 mod content;
+mod device;
 mod handoff;
 mod launch;
 mod loaders;
@@ -6887,6 +6888,11 @@ fn handoff_share_file(path: String) -> Result<handoff::HandoffResult, String> {
 }
 
 #[tauri::command]
+fn device_probe(app: tauri::AppHandle) -> Result<device::DeviceProbe, String> {
+    device::probe(&app)
+}
+
+#[tauri::command]
 fn pick_pack_file() -> Option<String> {
     packs::pick_pack()
 }
@@ -8407,6 +8413,7 @@ pub fn run() {
             export_instance_pack,
             handoff_instance_pack,
             handoff_share_file,
+            device_probe,
             pick_pack_file,
             pick_world_file,
             pick_export_file,

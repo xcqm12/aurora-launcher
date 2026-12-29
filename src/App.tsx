@@ -63,6 +63,7 @@ import {
   CompatOutcome,
   CompatReport,
   CompatMod,
+  DeviceProbe,
   ContentItem,
   ContentKind,
   ContentSummary,
@@ -2373,6 +2374,22 @@ const verdictLabel: Record<CompatReport["verdict"], string> = {
   risky: "需运行层配合",
 };
 
+/** 把本机探针结果压成一行，避免在 JSX 里堆一长串模板字面量。 */
+function probeSummary(probe: DeviceProbe) {
+  const abi =
+    probe.abi === "arm64" ? "64 位 arm64" : probe.abi === "armv7" ? "32 位 armv7" : probe.abi;
+  const parts = [
+    abi,
+    probe.apiLevel > 0 ? `Android API ${probe.apiLevel}` : "",
+    `${probe.cpuCores} 核`,
+    probe.ramTotalMib > 0 ? `${Math.round(probe.ramTotalMib / 1024)} GB` : "",
+    probe.gpuHint,
+    `SELinux ${probe.selinux}`,
+    probe.model,
+  ];
+  return parts.filter(Boolean).join(" · ");
+}
+
 function CompatPanel({
   instanceId,
   onNotice,
@@ -2385,6 +2402,7 @@ function CompatPanel({
   const [busy, setBusy] = useState(true);
   const [keepBackup, setKeepBackup] = useState(true);
   const [plan, setPlan] = useState<CompatMod[] | null>(null);
+  const [probe, setProbe] = useState<DeviceProbe | null>(null);
 
   const reload = useCallback(
     async (clearOutcomes = true) => {
@@ -2413,6 +2431,14 @@ function CompatPanel({
     void reload();
   }, [reload]);
 
+  useEffect(() => {
+    if (!isAndroid) return;
+    api
+      .deviceProbe()
+      .then(setProbe)
+      .catch(() => setProbe(null));
+  }, []);
+
   const counts = useMemo(() => {
     const acc = { ready: 0, rewritable: 0, risky: 0 };
     for (const item of reports ?? []) acc[item.verdict] += 1;
@@ -2439,6 +2465,15 @@ function CompatPanel({
 
   return (
     <div className="content-panel manager-scroll">
+      {probe && (
+        <div className="content-toolbar">
+          <span className="content-hint">{probeSummary(probe)}</span>
+          <span className={`pill mini compat-${probe.execOk ? "ready" : "risky"}`}>
+            {probe.execOk ? "可自带运行层" : "自带运行层受限"}
+          </span>
+        </div>
+      )}
+      {probe && <p className="security-note">{probe.execDetail}</p>}
       <div className="content-toolbar">
         <span className="content-hint">
           {reports === null

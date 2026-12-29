@@ -466,6 +466,20 @@ export type HandoffResult = {
   launched: boolean;
   message: string;
 };
+/* 本机运行条件探针：字段名与 src-tauri/src/device.rs 的 serde 输出保持一致。 */
+export type DeviceProbe = {
+  android: boolean;
+  abi: string;
+  bitness: number;
+  apiLevel: number;
+  model: string;
+  gpuHint: string;
+  ramTotalMib: number;
+  cpuCores: number;
+  selinux: string;
+  execOk: boolean;
+  execDetail: string;
+};
 export type AppInfo = {
   name: string;
   version: string;
@@ -613,6 +627,7 @@ export const api = {
   handoffInstancePack: (instanceId: string) =>
     invoke<HandoffResult>("handoff_instance_pack", { instanceId }),
   handoffShareFile: (path: string) => invoke<HandoffResult>("handoff_share_file", { path }),
+  deviceProbe: () => invoke<DeviceProbe>("device_probe"),
   pickFolder: () => invoke<string | null>("pick_folder"),
   pickJavaFile: () => invoke<string | null>("pick_java_file"),
   accounts: () => invoke<AccountView[]>("list_accounts"),

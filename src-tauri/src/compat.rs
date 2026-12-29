@@ -14,11 +14,13 @@
 //! 4. 性能/兼容模组注入：按 MC 版本与加载器给出应当自动补装的模组清单（只出数据，
 //!    下载复用现有 Modrinth 搜索与安装链路）。
 //!
-//! 所有函数都只吃字节、不碰文件系统，可在桌面上完整单测。
+//! 核心函数只吃字节、不碰文件系统，可在桌面上完整单测；`*_instance_*` 命令层
+//! 才负责定位实例目录并落盘。
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
+use std::path::Path;
 
 /// 原生库的指令集。`Unknown` 表示头部无法识别（可能是压缩包、脚本或占位文件）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -739,6 +741,16 @@ pub fn compat_mod_plan(declared: &[String], loader: Loader) -> Vec<CompatMod> {
         }
         Loader::Unknown => {}
     }
+    // 虚拟按键只能活在游戏自己的渲染 surface 里：启动器的 WebView 悬浮层无法把
+    // 键鼠事件送进另一个进程的 GL 上下文，触屏输入必须由模组承接。
+    if loader != Loader::Unknown {
+        plan.push(rendering(
+            "TouchController",
+            "touchcontroller",
+            "触屏虚拟按键与摇杆，替代注入不进游戏画面的悬浮键盘",
+            "LGPL-3.0",
+        ));
+    }
     plan
 }
 
@@ -768,16 +780,21 @@ pub(crate) fn analyze_instance_compat(
     instance_id: String,
 ) -> Result<Vec<CompatReport>, String> {
     let mods = crate::instance_root(&app, &instance_id)?.join("mods");
+    scan_dir(&mods)
+}
+
+/// `mods` 目录的体检；目录不存在返回空表。
+pub fn scan_dir(mods: &Path) -> Result<Vec<CompatReport>, String> {
     if !mods.is_dir() {
         return Ok(Vec::new());
     }
     let mut reports = Vec::new();
-    for entry in std::fs::read_dir(&mods).map_err(|e| e.to_string())? {
+    for entry in std::fs::read_dir(mods).map_err(|e| e.to_string())? {
         let path = entry.map_err(|e| e.to_string())?.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if !name.to_ascii_lowercase().ends_with(".jar") {
+        if !name.to_ascii_lowercase().ends_with(".jar") || !path.is_file() {
             continue;
         }
         // 整份读进内存：jar 内要来回扫 class，流式解压反而更慢。
@@ -786,6 +803,161 @@ pub(crate) fn analyze_instance_compat(
     }
     reports.sort_by(|a, b| a.file_name.cmp(&b.file_name));
     Ok(reports)
+}
+
+fn loader_from_setting(value: &str) -> Loader {
+    let lower = value.to_ascii_lowercase();
+    if lower.contains("neoforge") {
+        Loader::NeoForge
+    } else if lower.contains("forge") {
+        Loader::Forge
+    } else if lower.contains("quilt") {
+        Loader::Quilt
+    } else if lower.contains("fabric") {
+        Loader::Fabric
+    } else {
+        Loader::Unknown
+    }
+}
+
+/// 第 3 层的落地入口：以实例自身的 MC 版本/加载器为准，结合各 jar 声明的版本范围，
+/// 给出应补装的性能与兼容模组清单（只给查询词，下载复用现有 Modrinth 链路）。
+#[tauri::command]
+pub(crate) fn compat_suggestions(
+    app: tauri::AppHandle,
+    instance_id: String,
+) -> Result<Vec<CompatMod>, String> {
+    let instance = crate::read_instances(&app)?
+        .into_iter()
+        .find(|item| item.id == instance_id)
+        .ok_or_else(|| "实例不存在".to_string())?;
+    let mut declared = vec![format!("minecraft {}", instance.minecraft_version)];
+    let mut loader = loader_from_setting(&instance.loader);
+    for report in scan_dir(&std::path::PathBuf::from(&instance.directory).join("mods"))? {
+        declared.extend(report.declared_versions);
+        if loader == Loader::Unknown {
+            loader = report.loader;
+        }
+    }
+    let mut plan = compat_mod_plan(&declared, loader);
+    let mut seen = BTreeSet::new();
+    plan.retain(|item| seen.insert(item.query));
+    Ok(plan)
+}
+
+/// 单个 jar 的落盘处置结果。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompatOutcome {
+    pub file_name: String,
+    pub verdict: CompatVerdict,
+    /// 已就地改写。
+    pub changed: bool,
+    pub summary: Option<RewriteSummary>,
+    /// 改写前原文件的备份路径；没备份或没改动时为 `None`。
+    pub backup: Option<String>,
+    pub error: Option<String>,
+}
+
+/// 备份目录名。加载器只扫 `mods/*.jar`，子目录里的副本不会被当成模组加载。
+pub const BACKUP_DIR: &str = ".aurora-compat";
+
+/// 就地修复 `mods` 目录：剔除失效原生库、去掉失效签名，原件可选备份。
+/// 单个文件失败只记录在 `error` 里，不影响其余模组。
+pub fn apply_dir(mods: &Path, backup: bool) -> Result<Vec<CompatOutcome>, String> {
+    if !mods.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut jars = Vec::new();
+    for entry in std::fs::read_dir(mods).map_err(|e| e.to_string())? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        let is_jar = path.is_file()
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.to_ascii_lowercase().ends_with(".jar"))
+                .unwrap_or(false);
+        if is_jar {
+            jars.push(path);
+        }
+    }
+    jars.sort();
+    let backup_dir = mods.join(BACKUP_DIR);
+    let mut outcomes = Vec::new();
+    for path in jars {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        outcomes.push(rewrite_in_place(&path, &name, &backup_dir, backup));
+    }
+    outcomes.sort_by(|a, b| a.file_name.cmp(&b.file_name));
+    Ok(outcomes)
+}
+
+fn rewrite_in_place(path: &Path, name: &str, backup_dir: &Path, backup: bool) -> CompatOutcome {
+    let mut outcome = CompatOutcome {
+        file_name: name.to_string(),
+        verdict: CompatVerdict::Ready,
+        changed: false,
+        summary: None,
+        backup: None,
+        error: None,
+    };
+    let rewritten = (|| -> Result<Option<(Vec<u8>, RewriteSummary, CompatVerdict)>, String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("读取失败：{e}"))?;
+        let report = analyze_jar(name, &bytes)?;
+        let verdict = report.verdict;
+        match rewrite_jar(&bytes, &report, &[])? {
+            Some((next, summary)) => Ok(Some((next, summary, verdict))),
+            None => Ok(None),
+        }
+    })();
+    let (next, summary, verdict) = match rewritten {
+        Ok(Some(v)) => v,
+        Ok(None) => return outcome,
+        Err(e) => {
+            outcome.error = Some(e);
+            return outcome;
+        }
+    };
+    outcome.verdict = verdict;
+    if backup {
+        if let Err(e) = std::fs::create_dir_all(backup_dir) {
+            outcome.error = Some(format!("创建备份目录失败：{e}"));
+            return outcome;
+        }
+        let target = backup_dir.join(format!("{name}.bak"));
+        if let Err(e) = std::fs::copy(path, &target) {
+            outcome.error = Some(format!("备份失败：{e}"));
+            return outcome;
+        }
+        outcome.backup = Some(target.display().to_string());
+    }
+    // 先写临时文件再改名，中途失败也不会留下半截 jar；后缀不是 .jar，加载器会忽略。
+    let tmp = path.with_extension("jar.aurora-part");
+    let done = std::fs::write(&tmp, &next)
+        .map_err(|e| format!("写入临时文件失败：{e}"))
+        .and_then(|_| std::fs::rename(&tmp, path).map_err(|e| format!("替换失败：{e}")));
+    if let Err(e) = done {
+        let _ = std::fs::remove_file(&tmp);
+        outcome.error = Some(e);
+        return outcome;
+    }
+    outcome.changed = true;
+    outcome.summary = Some(summary);
+    outcome
+}
+
+/// 一键转换：对实例 `mods/` 就地改写，返回每份模组的处置结果。
+#[tauri::command]
+pub(crate) fn apply_instance_compat(
+    app: tauri::AppHandle,
+    instance_id: String,
+    backup: bool,
+) -> Result<Vec<CompatOutcome>, String> {
+    let mods = crate::instance_root(&app, &instance_id)?.join("mods");
+    apply_dir(&mods, backup)
 }
 
 #[cfg(test)]
@@ -888,8 +1060,8 @@ mod tests {
             .actions
             .iter()
             .any(|a| a.contains("lwjgl.dll") && a.contains("x86_64")));
-        // 1.21 Fabric 需要 Sodium + Iris + Memory Leak Fix
-        assert_eq!(compat_mod_plan(&report.declared_versions, Loader::Fabric).len(), 3);
+        // 1.21 Fabric 需要 Sodium + Iris + Memory Leak Fix + TouchController
+        assert_eq!(compat_mod_plan(&report.declared_versions, Loader::Fabric).len(), 4);
     }
 
     #[test]
@@ -944,10 +1116,56 @@ mod tests {
     }
 
     #[test]
+    fn apply_dir_rewrites_in_place_and_backs_up() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let dir = std::env::temp_dir().join(format!(
+            "aurora-compat-apply-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let jar = sample_jar(b"demo/DemoMod javax/swing/JFrame org/glfw/GLFW");
+        std::fs::write(dir.join("demo.jar"), &jar).unwrap();
+        // 不是 zip 的伪 jar：只标记错误，不能中断整批。
+        std::fs::write(dir.join("broken.jar"), elf(183)).unwrap();
+
+        let outcomes = apply_dir(&dir, true).unwrap();
+        assert_eq!(outcomes.len(), 2);
+        let demo = outcomes.iter().find(|o| o.file_name == "demo.jar").unwrap();
+        assert!(demo.changed);
+        assert_eq!(demo.verdict, CompatVerdict::Risky);
+        assert!(demo.error.is_none());
+        let broken = outcomes.iter().find(|o| o.file_name == "broken.jar").unwrap();
+        assert!(!broken.changed);
+        assert!(broken.error.is_some());
+
+        let backup = demo.backup.clone().unwrap();
+        assert_eq!(std::fs::read(&backup).unwrap(), jar);
+        let rewritten = std::fs::read(dir.join("demo.jar")).unwrap();
+        assert_ne!(rewritten, jar);
+        assert!(analyze_jar("demo.jar", &rewritten)
+            .unwrap()
+            .blocking_natives
+            .is_empty());
+
+        // 幂等：第二次没有可剔除的东西，就不该再动文件。
+        let again = apply_dir(&dir, true).unwrap();
+        let demo = again.iter().find(|o| o.file_name == "demo.jar").unwrap();
+        assert!(!demo.changed);
+        assert_eq!(std::fs::read(dir.join("demo.jar")).unwrap(), rewritten);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn version_plan_table() {
         let forge = Loader::Forge;
         let plan = compat_mod_plan(&["minecraftVersion=\"1.16.5\"".to_string()], forge);
         assert!(plan.iter().any(|m| m.query == "lwjgl3ify"), "1.16 Forge 需要 LWJGL3 替身");
+        assert!(
+            plan.iter().any(|m| m.query == "touchcontroller"),
+            "虚拟按键必须由模组承接"
+        );
         assert!(compat_mod_plan(&[], Loader::Fabric).is_empty(), "版本未知就不给建议");
         assert!(compat_mod_plan(&["java >=17".to_string()], Loader::Unknown).is_empty());
     }

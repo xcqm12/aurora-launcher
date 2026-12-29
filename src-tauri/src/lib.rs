@@ -8400,6 +8400,8 @@ pub fn run() {
             pick_folder,
             pick_java_file,
             compat::analyze_instance_compat,
+            compat::apply_instance_compat,
+            compat::compat_suggestions,
             list_accounts,
             add_offline_account,
             set_active_account,

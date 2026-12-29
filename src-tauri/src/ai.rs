@@ -1167,6 +1167,52 @@ mod tests {
     }
 
     #[test]
+    fn companion_upgrade_removes_only_its_own_old_jar() {
+        assert_eq!(
+            companion_jar_stem("aurora-companion-1.0.3.jar"),
+            "aurora-companion-"
+        );
+        assert_eq!(
+            companion_jar_stem("aurora-companion-forge-1.20.1-1.0.3.jar"),
+            "aurora-companion-forge-1.20.1-"
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "aurora-companion-prune-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        for name in [
+            "aurora-companion-1.0.2.jar",
+            "aurora-companion-1.0.1.jar",
+            "aurora-companion-1.0.3.jar",
+            "aurora-companion-1.0.0.jar.disabled",
+            "aurora-companion-forge-1.20.1-1.0.2.jar",
+            "geckolib-fabric-1.21-4.8.4.jar",
+        ] {
+            fs::write(dir.join(name), b"PK").expect("write");
+        }
+        let removed =
+            prune_legacy_companion_jars(&dir, "aurora-companion-1.0.3.jar").expect("prune");
+        assert_eq!(removed.len(), 2, "只应清掉同前缀旧包：{removed:?}");
+        assert!(removed.contains(&"aurora-companion-1.0.2.jar".to_string()));
+        assert!(removed.contains(&"aurora-companion-1.0.1.jar".to_string()));
+        for keep in [
+            "aurora-companion-1.0.3.jar",
+            "aurora-companion-1.0.0.jar.disabled",
+            "aurora-companion-forge-1.20.1-1.0.2.jar",
+            "geckolib-fabric-1.21-4.8.4.jar",
+        ] {
+            assert!(dir.join(keep).exists(), "{keep} 不该被动");
+        }
+        // 目录不存在时安静返回，不能让安装流程因此失败。
+        let missing = prune_legacy_companion_jars(&dir.join("nope"), "aurora-companion-1.0.3.jar")
+            .expect("missing dir is not an error");
+        assert!(missing.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn companion_package_follows_instance_loader_and_version() {
         // Fabric 1.21.1 → 1.21.1 包。
         let fabric = pick_companion_package("fabric", "1.21.1").expect("fabric 1.21.1 应命中");
@@ -1793,6 +1839,57 @@ pub(crate) fn pick_companion_package(
     })
 }
 
+/// 旧包文件名前缀：`aurora-companion-1.0.3.jar` → `aurora-companion-`，
+/// `aurora-companion-forge-1.20.1-1.0.3.jar` → `aurora-companion-forge-1.20.1-`。
+fn companion_jar_stem(filename: &str) -> String {
+    let bare = filename.trim_end_matches(".jar");
+    match bare.rsplit_once('-') {
+        Some((head, _)) => format!("{head}-"),
+        None => format!("{bare}-"),
+    }
+}
+
+/// 同一个 mod id 在 `mods/` 里出现两份，Fabric/Forge 会直接拒绝启动。
+/// 升级包换了文件名（1.0.2 → 1.0.3）时覆盖写不到一起，所以先把同前缀的旧 jar
+/// 请出去；只按该模组自己的文件名前缀匹配，别的模组与 `.disabled` 一概不碰。
+fn prune_legacy_companion_jars(
+    mods_dir: &std::path::Path,
+    filename: &str,
+) -> Result<Vec<String>, String> {
+    let stem = companion_jar_stem(filename);
+    let mut removed = Vec::new();
+    let entries = match fs::read_dir(mods_dir) {
+        Ok(entries) => entries,
+        Err(_) => return Ok(removed),
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|item| item.to_str()).map(str::to_string)
+        else {
+            continue;
+        };
+        if name == filename || !name.ends_with(".jar") || !name.starts_with(&stem) {
+            continue;
+        }
+        // 前缀之后必须正好是个版本号，否则 `aurora-companion-forge-…` 这种同门
+        // 别的名号会被 Fabric 包的安装顺手删掉。
+        let rest = &name[stem.len()..name.len() - 4];
+        let version_like = rest
+            .chars()
+            .next()
+            .map(|head| head.is_ascii_digit())
+            .unwrap_or(false)
+            && rest.chars().all(|ch| ch.is_ascii_digit() || ch == '.');
+        if !version_like {
+            continue;
+        }
+        fs::remove_file(&path)
+            .map_err(|e| format!("移除旧版 AI 伙伴模组 {name} 失败：{e}"))?;
+        removed.push(name);
+    }
+    Ok(removed)
+}
+
 pub async fn install_companion(
     app: &tauri::AppHandle,
     instance_id: &str,
@@ -1848,11 +1945,18 @@ pub async fn install_companion(
     let mods_dir = PathBuf::from(&instance.directory).join("mods");
     fs::create_dir_all(&mods_dir).map_err(|e| e.to_string())?;
     let target = mods_dir.join(package.filename);
+    let removed = prune_legacy_companion_jars(&mods_dir, package.filename)?;
     crate::write_atomic(&target, &bytes)?;
+    let note = if removed.is_empty() {
+        String::new()
+    } else {
+        format!("，已移除旧包 {}", removed.join("、"))
+    };
     Ok(format!(
-        "已安装 AI 伙伴（{}）到 {}；启动游戏后它会自动出现",
+        "已安装 AI 伙伴（{}）到 {}{}；启动游戏后它会自动出现",
         package.note,
-        target.display()
+        target.display(),
+        note
     ))
 }
 

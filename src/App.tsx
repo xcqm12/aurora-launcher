@@ -36,6 +36,7 @@ import {
   Search,
   Server as ServerIcon,
   Settings2,
+  Share2,
   ShieldCheck,
   Sparkles,
   Sun,
@@ -46,6 +47,7 @@ import {
 } from "lucide-react";
 import {
   api,
+  isAndroid,
   AccountView,
   AppInfo,
   DeviceCode,
@@ -1995,6 +1997,7 @@ function InstanceManager({
   const [memory, setMemory] = useState(instance.memory_mb);
   const [loaderVersion, setLoaderVersion] = useState(instance.loader_version ?? "");
   const [installLog, setInstallLog] = useState("");
+  const [handoffPath, setHandoffPath] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [catalog, setCatalog] = useState<LoaderCatalog | null>(null);
   const [catalogError, setCatalogError] = useState("");
@@ -2159,6 +2162,19 @@ function InstanceManager({
       onNotice(`整合包已导出：${result}`);
     });
 
+  const handoff = () =>
+    guard("handoff", async () => {
+      const result = await api.handoffInstancePack(instance.id);
+      setHandoffPath(result.path);
+      onNotice(`${result.message}（${result.files} 个文件，${formatSize(result.size)}）`);
+    });
+
+  const reshare = () =>
+    guard("reshare", async () => {
+      const result = await api.handoffShareFile(handoffPath);
+      onNotice(result.message);
+    });
+
   const tabs = managerTabs.map((item) => ({
     ...item,
     count: summaryCount(summary, item.id),
@@ -2305,15 +2321,32 @@ function InstanceManager({
             <section className="manager-section">
               <h4>整合包与世界</h4>
               <div className="manager-actions">
-                <button className="ghost-button" onClick={() => void importPack()} disabled={busy === "pack"}>
-                  {busy === "pack" ? <LoaderCircle className="spin" size={15} /> : <PackageOpen size={15} />} 导入整合包
-                </button>
-                <button className="ghost-button" onClick={() => void exportPack()} disabled={busy === "export"}>
-                  {busy === "export" ? <LoaderCircle className="spin" size={15} /> : <Download size={15} />} 导出整合包
-                </button>
+                {isAndroid ? (
+                  <>
+                    <button className="ghost-button" onClick={() => void handoff()} disabled={busy === "handoff"}>
+                      {busy === "handoff" ? <LoaderCircle className="spin" size={15} /> : <Share2 size={15} />} 交给手机运行层
+                    </button>
+                    {handoffPath && (
+                      <button className="ghost-button" onClick={() => void reshare()} disabled={busy === "reshare"}>
+                        {busy === "reshare" ? <LoaderCircle className="spin" size={15} /> : <RefreshCw size={15} />} 重新分享
+                      </button>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <button className="ghost-button" onClick={() => void importPack()} disabled={busy === "pack"}>
+                      {busy === "pack" ? <LoaderCircle className="spin" size={15} /> : <PackageOpen size={15} />} 导入整合包
+                    </button>
+                    <button className="ghost-button" onClick={() => void exportPack()} disabled={busy === "export"}>
+                      {busy === "export" ? <LoaderCircle className="spin" size={15} /> : <Download size={15} />} 导出整合包
+                    </button>
+                  </>
+                )}
               </div>
               <p className="security-note">
-                支持 .mrpack 与 CurseForge zip 导入；导出为 .mrpack，本地 mod 放入 overrides/mods。世界的导入/备份在「存档」页。
+                {isAndroid
+                  ? "Aurora 是 MIT，FCL / Zalith / Amethyst 都是 GPL / LGPL，不能内嵌进 APK，所以这里只「导出 + 交接」：打包成 .mrpack 后用系统 ACTION_VIEW 交给你已装的运行层导入。触屏虚拟按键要注入到运行层自己的渲染 Surface，请在运行层里装 TouchController 模组。手机端从系统文件选择器导入整合包还没接上。"
+                  : "支持 .mrpack 与 CurseForge zip 导入；导出为 .mrpack，本地 mod 放入 overrides/mods。世界的导入/备份在「存档」页。"}
               </p>
             </section>
           </div>

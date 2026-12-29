@@ -36,6 +36,11 @@ lofty = "0.25.5"
 [target.'cfg(not(target_os = "android"))'.dependencies]
 rfd = "0.15"
 
+# 交接给外部运行层要发 ACTION_VIEW intent；JavaVM/Context 由 tao 放进 ndk-context，见 src/handoff.rs
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+ndk-context = "0.1"
+
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]

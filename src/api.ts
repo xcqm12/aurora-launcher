@@ -1,5 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 
+// 交接给外部运行层只在安卓 WebView 里成立；桌面端仍走「导出整合包」+ 原生保存对话框。
+export const isAndroid = typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent);
+
 export type Instance = {
   id: string;
   name: string;
@@ -455,6 +458,14 @@ export type ImportResult = {
   loader_version?: string | null;
   minecraft?: string | null;
 };
+export type HandoffResult = {
+  path: string;
+  name: string;
+  size: number;
+  files: number;
+  launched: boolean;
+  message: string;
+};
 export type AppInfo = {
   name: string;
   version: string;
@@ -599,6 +610,9 @@ export const api = {
   pickPackFile: () => invoke<string | null>("pick_pack_file"),
   pickWorldFile: () => invoke<string | null>("pick_world_file"),
   pickExportFile: (defaultName: string) => invoke<string | null>("pick_export_file", { defaultName }),
+  handoffInstancePack: (instanceId: string) =>
+    invoke<HandoffResult>("handoff_instance_pack", { instanceId }),
+  handoffShareFile: (path: string) => invoke<HandoffResult>("handoff_share_file", { path }),
   pickFolder: () => invoke<string | null>("pick_folder"),
   pickJavaFile: () => invoke<string | null>("pick_java_file"),
   accounts: () => invoke<AccountView[]>("list_accounts"),

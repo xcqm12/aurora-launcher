@@ -30,8 +30,11 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 tokio = { version = "1", default-features = false, features = ["time", "process", "io-util", "macros", "rt"] }
 futures = "0.3"
 md-5 = "0.10"
-rfd = "0.15"
 lofty = "0.25.5"
+
+# rfd 没有 Android 后端，见 src/picker.rs
+[target.'cfg(not(target_os = "android"))'.dependencies]
+rfd = "0.15"
 
 [features]
 default = ["custom-protocol"]

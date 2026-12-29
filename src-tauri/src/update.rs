@@ -789,15 +789,18 @@ pub(crate) fn apply_update(app: tauri::AppHandle, path: String) -> Result<(), St
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = &target;
-        return Err("当前系统暂不支持自动安装更新，请手动安装下载的更新包".into());
+        Err("当前系统暂不支持自动安装更新，请手动安装下载的更新包".into())
     }
-    let handle = app.clone();
-    std::thread::spawn(move || {
-        // 给安装器留出接管时间；静默模式下它也会主动结束仍在运行的旧进程。
-        std::thread::sleep(std::time::Duration::from_millis(800));
-        handle.exit(0);
-    });
-    Ok(())
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        let handle = app.clone();
+        std::thread::spawn(move || {
+            // 给安装器留出接管时间；静默模式下它也会主动结束仍在运行的旧进程。
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            handle.exit(0);
+        });
+        Ok(())
+    }
 }
 
 /// Linux 安装包（deb/rpm）：外层 shell 保持当前用户身份，只有包管理器

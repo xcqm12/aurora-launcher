@@ -464,6 +464,53 @@ export type AppInfo = {
   region_locked: boolean;
 };
 
+/* 安卓兼容体检：字段名与 src-tauri/src/compat.rs 的 serde 输出保持一致。 */
+export type CompatNative = {
+  path: string;
+  size: number;
+  format: string;
+  arch: string;
+  usable: boolean;
+};
+export type CompatReference = { class: string; symbols: string[] };
+export type CompatMixin = {
+  config: string;
+  package: string;
+  desktop_input: CompatReference[];
+  client_count: number;
+  server_count: number;
+};
+export type CompatReport = {
+  file_name: string;
+  size: number;
+  loader: string;
+  declared_versions: string[];
+  signed: boolean;
+  natives: CompatNative[];
+  blocking_natives: CompatNative[];
+  awt: CompatReference[];
+  desktop_input: CompatReference[];
+  mixins: CompatMixin[];
+  verdict: "ready" | "rewritable" | "risky";
+  actions: string[];
+};
+export type CompatOutcome = {
+  file_name: string;
+  verdict: "ready" | "rewritable" | "risky";
+  changed: boolean;
+  summary: {
+    dropped_entries: string[];
+    replaced_entries: string[];
+    signature_stripped: boolean;
+    record_added: boolean;
+    output_size: number;
+  } | null;
+  backup: string | null;
+  error: string | null;
+};
+/* 建议补装的性能/兼容模组（只给查询词，下载走现有 Modrinth 链路）。 */
+export type CompatMod = { name: string; query: string; reason: string; license: string };
+
 export const api = {
   info: () => invoke<AppInfo>("app_info"),
   checkForUpdate: () => invoke<UpdateCheck>("check_for_update"),
@@ -609,6 +656,11 @@ export const api = {
     invoke<ModBackupInfo[]>("instance_mod_backups", { instanceId }),
   modRollback: (instanceId: string, backupIds: string[]) =>
     invoke<ModRollbackResult>("instance_mod_rollback", { instanceId, backupIds }),
+  compatScan: (instanceId: string) => invoke<CompatReport[]>("analyze_instance_compat", { instanceId }),
+  compatApply: (instanceId: string, backup: boolean) =>
+    invoke<CompatOutcome[]>("apply_instance_compat", { instanceId, backup }),
+  compatSuggestions: (instanceId: string) =>
+    invoke<CompatMod[]>("compat_suggestions", { instanceId }),
   worldBackups: (instanceId: string) =>
     invoke<WorldSnapshot[]>("instance_world_backups", { instanceId }),
   worldBackupNow: (instanceId: string, world: string) =>

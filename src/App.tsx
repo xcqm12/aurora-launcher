@@ -58,6 +58,9 @@ import {
   SavedPlaylist,
   ChangelogEntry,
   ConfigEntry,
+  CompatOutcome,
+  CompatReport,
+  CompatMod,
   ContentItem,
   ContentKind,
   ContentSummary,
@@ -1878,7 +1881,8 @@ type ManagerTab =
   | "screenshot"
   | "schematic"
   | "server"
-  | "config";
+  | "config"
+  | "compat";
 
 const managerTabs: { id: ManagerTab; label: string; icon: Icon }[] = [
   { id: "settings", label: "设置", icon: Settings2 },
@@ -1890,6 +1894,7 @@ const managerTabs: { id: ManagerTab; label: string; icon: Icon }[] = [
   { id: "schematic", label: "原理图", icon: MapIcon },
   { id: "server", label: "服务器", icon: ServerIcon },
   { id: "config", label: "配置", icon: FileText },
+  { id: "compat", label: "手机兼容", icon: ShieldCheck },
 ];
 
 function summaryCount(summary: ContentSummary | null, tab: ManagerTab): number | null {
@@ -2323,7 +2328,178 @@ function InstanceManager({
         )}
         {tab === "server" && <ServersPanel instanceId={instance.id} onNotice={onNotice} onChanged={() => void reloadSummary()} />}
         {tab === "config" && <ConfigPanel instanceId={instance.id} onNotice={onNotice} />}
+        {tab === "compat" && <CompatPanel instanceId={instance.id} onNotice={onNotice} />}
       </div>
+    </div>
+  );
+}
+
+const verdictLabel: Record<CompatReport["verdict"], string> = {
+  ready: "可直接用",
+  rewritable: "可自动转换",
+  risky: "需运行层配合",
+};
+
+function CompatPanel({
+  instanceId,
+  onNotice,
+}: {
+  instanceId: string;
+  onNotice: (message: string) => void;
+}) {
+  const [reports, setReports] = useState<CompatReport[] | null>(null);
+  const [outcomes, setOutcomes] = useState<CompatOutcome[] | null>(null);
+  const [busy, setBusy] = useState(true);
+  const [keepBackup, setKeepBackup] = useState(true);
+  const [plan, setPlan] = useState<CompatMod[] | null>(null);
+
+  const reload = useCallback(
+    async (clearOutcomes = true) => {
+      setBusy(true);
+      try {
+        // 建议清单失败不影响体检结果，手机端 GPU 差异大，这只是可选优化项。
+        const [reports, suggestions] = await Promise.all([
+          api.compatScan(instanceId),
+          api.compatSuggestions(instanceId).catch(() => [] as CompatMod[]),
+        ]);
+        setReports(reports);
+        setPlan(suggestions);
+        if (clearOutcomes) setOutcomes(null);
+      } catch (error) {
+        setReports([]);
+        onNotice(String(error));
+      } finally {
+        setBusy(false);
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [instanceId],
+  );
+
+  useEffect(() => {
+    void reload();
+  }, [reload]);
+
+  const counts = useMemo(() => {
+    const acc = { ready: 0, rewritable: 0, risky: 0 };
+    for (const item of reports ?? []) acc[item.verdict] += 1;
+    return acc;
+  }, [reports]);
+
+  const apply = async () => {
+    if (!window.confirm("将就地改写 mods/ 里的模组 jar：剔除手机上加载不了的桌面原生库、去掉随之失效的签名。继续？")) {
+      return;
+    }
+    setBusy(true);
+    try {
+      const list = await api.compatApply(instanceId, keepBackup);
+      const changed = list.filter((item) => item.changed).length;
+      const failed = list.filter((item) => item.error).length;
+      setOutcomes(list);
+      onNotice(`已改写 ${changed} 个模组${failed ? `，${failed} 个失败` : ""}`);
+    } catch (error) {
+      onNotice(String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="content-panel manager-scroll">
+      <div className="content-toolbar">
+        <span className="content-hint">
+          {reports === null
+            ? "正在体检…"
+            : `${reports.length} 个模组：${counts.ready} 可直接用 · ${counts.rewritable} 可自动转换 · ${counts.risky} 有风险`}
+        </span>
+        <div className="manager-actions">
+          <label className="chip" title="改写前把原 jar 备份到 mods/.aurora-compat/">
+            <input type="checkbox" checked={keepBackup} onChange={(e) => setKeepBackup(e.target.checked)} />
+            保留原件备份
+          </label>
+          <button className="ghost-button" onClick={() => void reload()} disabled={busy}>
+            <RefreshCw size={15} /> 重新体检
+          </button>
+          <button
+            className="primary-button"
+            onClick={() => void apply()}
+            disabled={busy || (counts.rewritable === 0 && counts.risky === 0)}
+          >
+            {busy ? <LoaderCircle className="spin" size={15} /> : <ShieldCheck size={15} />} 一键转换
+          </button>
+        </div>
+      </div>
+
+      {reports === null ? (
+        <div className="content-empty">正在扫描 mods/…</div>
+      ) : reports.length === 0 ? (
+        <div className="content-empty">这个实例还没有模组</div>
+      ) : (
+        <div className="content-list">
+          {reports.map((report) => {
+            const outcome = outcomes?.find((item) => item.file_name === report.file_name);
+            return (
+              <div className="content-row" key={report.file_name}>
+                <div className="content-main">
+                  <div className="content-name">
+                    {report.file_name}
+                    <span className={`pill mini compat-${report.verdict}`}>
+                      {verdictLabel[report.verdict]}
+                    </span>
+                    {report.loader !== "unknown" && <span className="pill mini">{report.loader}</span>}
+                    {report.signed && <span className="pill mini">已签名</span>}
+                  </div>
+                  <div className="content-meta">
+                    {(report.blocking_natives.length > 0 || report.natives.length > 0) && (
+                      <span>
+                        原生库 {report.natives.length}（手机端不可用 {report.blocking_natives.length}）
+                      </span>
+                    )}
+                    {report.awt.length > 0 && <span>AWT/Swing 界面 {report.awt.length}</span>}
+                    {report.desktop_input.length > 0 && (
+                      <span>桌面窗口/输入引用 {report.desktop_input.length}</span>
+                    )}
+                    {report.mixins.length > 0 && <span>mixin 配置 {report.mixins.length}</span>}
+                    {report.declared_versions.length > 0 && <span>{report.declared_versions.join("，")}</span>}
+                  </div>
+                  {report.actions.length > 0 && (
+                    <ul className="compat-actions">
+                      {report.actions.slice(0, 4).map((action) => (
+                        <li key={action}>{action}</li>
+                      ))}
+                    </ul>
+                  )}
+                  {outcome?.changed && (
+                    <div className="content-meta">
+                      已改写：剔除 {outcome.summary?.dropped_entries.length ?? 0} 项
+                      {outcome.summary?.signature_stripped ? "，去签名" : ""}
+                      {outcome.backup ? `，备份 ${outcome.backup}` : ""}
+                    </div>
+                  )}
+                  {outcome?.error && <div className="compat-error">{outcome.error}</div>}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+      {plan !== null && plan.length > 0 && (
+        <section className="manager-section">
+          <h4>手机端建议补装</h4>
+          <div className="chip-row">
+            {plan.map((item) => (
+              <span className="chip" key={item.query} title={`${item.reason} · ${item.license}`}>
+                {item.name} · {item.reason}
+              </span>
+            ))}
+          </div>
+          <p className="content-hint">到「资源 → 模组」按上面的名字搜索安装即可（版本要选与本实例一致的）。</p>
+        </section>
+      )}
+      <p className="security-note">
+        模组字节码本身不需要「翻译」，卡住手机端的是桌面原生库、AWT 配置界面和 mixin 目标。转换只处理前两类；
+        标为「需运行层配合」的模组依赖触屏输入替身，改写后仍可能在手机上崩溃，可用「保留原件备份」回滚。
+      </p>
     </div>
   );
 }

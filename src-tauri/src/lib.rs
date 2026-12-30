@@ -1,4 +1,5 @@
 mod ai;
+mod android_gl;
 mod android_runtime;
 mod auth;
 mod cache;
@@ -6929,6 +6930,18 @@ async fn android_runtime_selftest(
     android_runtime::self_test(&app).await
 }
 
+/// 起一次进程内 EGL 渲染探测页（里程碑一：Surface → ANativeWindow → 画得出帧）。
+#[tauri::command]
+fn android_gl_probe() -> Result<String, String> {
+    android_gl::start_gl_probe()
+}
+
+/// 读回上一次渲染探测的结论。
+#[tauri::command]
+fn android_gl_status() -> String {
+    android_gl::gl_probe_status()
+}
+
 #[tauri::command]
 fn device_probe(app: tauri::AppHandle) -> Result<device::DeviceProbe, String> {
     device::probe(&app)
@@ -8458,6 +8471,8 @@ pub fn run() {
             android_runtime_status,
             android_runtime_install,
             android_runtime_selftest,
+            android_gl_probe,
+            android_gl_status,
             device_probe,
             pick_pack_file,
             pick_world_file,

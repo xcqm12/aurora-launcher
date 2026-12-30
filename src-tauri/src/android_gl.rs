@@ -1,0 +1,427 @@
+//! 手机端进程内渲染的第一块砖：Kotlin 的 `Surface` → `ANativeWindow` → Rust 自己建 EGL 上下文画帧。
+//!
+//! 为什么不用 `GLSurfaceView`：它的渲染线程归框架管，而 Minecraft 的 LWJGL 后端要自己
+//! 持有 EGLDisplay / EGLContext，上下文还必须和 `eglMakeCurrent` 同线程绑定。所以这里从
+//! 一开始就是「Surface 交给 native，native 自己开线程」的形状，跑通一帧之后要换的只是
+//! 把 `glClear` 变成真游戏的命令流。
+//!
+//! 只依赖 NDK 里现成的 `libEGL` / `libGLESv2` / `libandroid`，不需要任何权限。
+
+/// EGL / GLES 的裸符号。手写声明而不是拉 `khronos-egl` + `gl` crate：
+/// 离线构建里多一个依赖就多一次解析风险，而这里用到的只有十几个函数。
+#[cfg(target_os = "android")]
+mod ffi {
+    use std::ffi::c_void;
+
+    pub type EGLDisplay = *mut c_void;
+    pub type EGLConfig = *mut c_void;
+    pub type EGLSurface = *mut c_void;
+    pub type EGLContext = *mut c_void;
+    pub type EGLBoolean = u32;
+    pub type EGLint = i32;
+    pub type GLenum = u32;
+
+    pub const EGL_NONE: i32 = 0x3038;
+    pub const EGL_RED_SIZE: i32 = 0x3021;
+    pub const EGL_GREEN_SIZE: i32 = 0x3022;
+    pub const EGL_BLUE_SIZE: i32 = 0x3023;
+    pub const EGL_ALPHA_SIZE: i32 = 0x3024;
+    pub const EGL_DEPTH_SIZE: i32 = 0x3025;
+    pub const EGL_STENCIL_SIZE: i32 = 0x3026;
+    pub const EGL_SURFACE_TYPE: i32 = 0x309D;
+    pub const EGL_WINDOW_BIT: i32 = 0x0004;
+    pub const EGL_RENDERABLE_TYPE: i32 = 0x30D0;
+    pub const EGL_OPENGL_ES3_BIT: i32 = 0x0040;
+    pub const EGL_CONTEXT_CLIENT_VERSION: i32 = 0x3098;
+    pub const EGL_OPENGL_ES_API: i32 = 0x30A0;
+    pub const EGL_WIDTH: i32 = 0x3057;
+    pub const EGL_HEIGHT: i32 = 0x3056;
+    pub const EGL_NO_CONTEXT: EGLContext = std::ptr::null_mut();
+    /// `eglGetDisplay` 失败时返回的是 EGL_NO_DISPLAY，即全 1 指针而不是 null。
+    pub const EGL_NO_DISPLAY: EGLDisplay = -1_isize as *mut c_void;
+
+    pub const GL_COLOR_BUFFER_BIT: GLenum = 0x0000_4000;
+    pub const GL_VERSION: GLenum = 0x1F02;
+    pub const GL_RENDERER: GLenum = 0x1F01;
+
+    #[link(name = "EGL")]
+    extern "C" {
+        pub fn eglGetDisplay(native_display_type: *mut c_void) -> EGLDisplay;
+        pub fn eglInitialize(dpy: EGLDisplay, major: *mut EGLint, minor: *mut EGLint) -> EGLBoolean;
+        pub fn eglTerminate(dpy: EGLDisplay) -> EGLBoolean;
+        pub fn eglBindAPI(api: EGLint) -> EGLBoolean;
+        pub fn eglChooseConfig(
+            dpy: EGLDisplay,
+            attrib_list: *const EGLint,
+            configs: *mut EGLConfig,
+            config_size: EGLint,
+            num_config: *mut EGLint,
+        ) -> EGLBoolean;
+        pub fn eglCreateContext(
+            dpy: EGLDisplay,
+            config: EGLConfig,
+            share_context: EGLContext,
+            attrib_list: *const EGLint,
+        ) -> EGLContext;
+        pub fn eglDestroyContext(dpy: EGLDisplay, ctx: EGLContext) -> EGLBoolean;
+        pub fn eglCreateWindowSurface(
+            dpy: EGLDisplay,
+            config: EGLConfig,
+            win: *mut c_void,
+            attrib_list: *const EGLint,
+        ) -> EGLSurface;
+        pub fn eglDestroySurface(dpy: EGLDisplay, surface: EGLSurface) -> EGLBoolean;
+        pub fn eglMakeCurrent(
+            dpy: EGLDisplay,
+            draw: EGLSurface,
+            read: EGLSurface,
+            ctx: EGLContext,
+        ) -> EGLBoolean;
+        pub fn eglSwapBuffers(dpy: EGLDisplay, surface: EGLSurface) -> EGLBoolean;
+        pub fn eglQuerySurface(
+            dpy: EGLDisplay,
+            surface: EGLSurface,
+            attribute: EGLint,
+            value: *mut EGLint,
+        ) -> EGLBoolean;
+        pub fn eglGetError() -> EGLint;
+    }
+
+    #[link(name = "GLESv2")]
+    extern "C" {
+        pub fn glClearColor(red: f32, green: f32, blue: f32, alpha: f32);
+        pub fn glClear(mask: GLenum);
+        pub fn glViewport(x: i32, y: i32, width: i32, height: i32);
+        pub fn glGetString(name: GLenum) -> *const u8;
+        pub fn glFinish();
+    }
+
+    #[link(name = "android")]
+    extern "C" {
+        pub fn ANativeWindow_from_surface(env: *mut c_void, surface: *mut c_void) -> *mut c_void;
+        pub fn ANativeWindow_release(window: *mut c_void);
+    }
+}
+
+#[cfg(target_os = "android")]
+use std::ffi::c_void;
+#[cfg(target_os = "android")]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "android")]
+use std::sync::{Arc, Mutex};
+
+/// 渲染线程退出（含提前失败）都要放掉窗口，交给 Drop 兜住。
+#[cfg(target_os = "android")]
+struct Window(*mut c_void);
+
+#[cfg(target_os = "android")]
+unsafe impl Send for Window {}
+
+#[cfg(target_os = "android")]
+impl Drop for Window {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { ffi::ANativeWindow_release(self.0) };
+        }
+    }
+}
+
+/// 当前那次探测的停止位；`surfaceDestroyed` 只置位，不越线程去动 EGL。
+#[cfg(target_os = "android")]
+static STOP: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+
+/// 最近一次探测的结论。前端用命令读回来显示，出问题时不必去翻 logcat。
+#[cfg(target_os = "android")]
+static REPORT: Mutex<String> = Mutex::new(String::new());
+
+#[cfg(target_os = "android")]
+fn set_report(text: String) {
+    let mut slot = REPORT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    *slot = text;
+}
+
+#[cfg(target_os = "android")]
+fn stop_current() {
+    let previous = STOP.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+    if let Some(stop) = previous {
+        stop.store(true, Ordering::SeqCst);
+    }
+}
+
+/// 把 `glGetString` 的以 0 结尾的字节串读成 String。
+#[cfg(target_os = "android")]
+fn gl_text(name: ffi::GLenum) -> String {
+    let ptr = unsafe { ffi::glGetString(name) };
+    if ptr.is_null() {
+        return "—".into();
+    }
+    let mut len = 0usize;
+    while unsafe { *ptr.add(len) } != 0 {
+        len += 1;
+    }
+    String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(ptr, len) }).into_owned()
+}
+
+#[cfg(target_os = "android")]
+fn egl_error(code: ffi::EGLint) -> String {
+    let known = match code {
+        0x3000 => "EGL_SUCCESS",
+        0x3001 => "EGL_NOT_INITIALIZED",
+        0x3002 => "EGL_BAD_ACCESS",
+        0x3003 => "EGL_BAD_ALLOC",
+        0x3004 => "EGL_BAD_ATTRIBUTE",
+        0x3005 => "EGL_BAD_CONFIG",
+        0x3006 => "EGL_BAD_CONTEXT",
+        0x3007 => "EGL_BAD_CURRENT_SURFACE",
+        0x3008 => "EGL_BAD_DISPLAY",
+        0x3009 => "EGL_BAD_MATCH",
+        0x300B => "EGL_BAD_NATIVE_WINDOW",
+        0x300D => "EGL_BAD_SURFACE",
+        _ => "未知错误",
+    };
+    format!("{known}(0x{code:04X})")
+}
+
+/// Kotlin `SurfaceHolder.Callback.surfaceCreated` 的落点。
+///
+/// 这里只「取 ANativeWindow + 起线程」：EGL 上下文必须和 `eglMakeCurrent` 同线程，
+/// 在 JNI 调用线程上建好再交给渲染线程是错的。
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_aurora_launcher_MinecraftActivity_nativeSurfaceCreated(
+    env: jni::JNIEnv<'_>,
+    _class: jni::objects::JClass<'_>,
+    surface: jni::objects::JObject<'_>,
+) {
+    if surface.is_null() {
+        set_report("surfaceCreated 收到空 Surface".into());
+        return;
+    }
+    let raw = ffi::ANativeWindow_from_surface(
+        env.get_native_interface() as *mut std::ffi::c_void,
+        surface.as_raw() as *mut std::ffi::c_void,
+    );
+    if raw.is_null() {
+        set_report("ANativeWindow_from_surface 返回空指针".into());
+        return;
+    }
+    stop_current();
+    // 先包成 Window 再交给线程：裸指针本身不是 Send，且起线程失败时靠 Drop 归还引用计数。
+    let window = Window(raw);
+    let stop = Arc::new(AtomicBool::new(false));
+    *STOP.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(stop.clone());
+    if std::thread::Builder::new()
+        .name("aurora-gl".into())
+        .spawn(move || render_probe(window, stop))
+        .is_err()
+    {
+        set_report("起不来渲染线程".into());
+    }
+}
+
+/// `surfaceChanged`：宽高从 `EGL_WIDTH` / `EGL_HEIGHT` 现问，这里不需要留。
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_com_aurora_launcher_MinecraftActivity_nativeSurfaceChanged(
+    _env: jni::JNIEnv<'_>,
+    _class: jni::objects::JClass<'_>,
+    _width: i32,
+    _height: i32,
+) {
+}
+
+/// `surfaceDestroyed`：Surface 没了还继续 swap 会被系统杀掉，只能停线程。
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_com_aurora_launcher_MinecraftActivity_nativeSurfaceDestroyed(
+    _env: jni::JNIEnv<'_>,
+    _class: jni::objects::JClass<'_>,
+) {
+    stop_current();
+}
+
+/// 建上下文、连画几帧、把结论写进 `REPORT`。跑通之后这里换成真实游戏循环。
+#[cfg(target_os = "android")]
+fn render_probe(window: Window, stop: Arc<AtomicBool>) {
+    let fail = |stage: &str| {
+        set_report(format!("{stage} 失败：{}", egl_error(unsafe { ffi::eglGetError() })));
+    };
+
+    let dpy = unsafe { ffi::eglGetDisplay(std::ptr::null_mut()) };
+    if dpy.is_null() || dpy == ffi::EGL_NO_DISPLAY {
+        set_report("eglGetDisplay 拿不到默认 display".into());
+        return;
+    }
+    let (mut major, mut minor) = (0_i32, 0_i32);
+    if unsafe { ffi::eglInitialize(dpy, &mut major, &mut minor) } != 1 {
+        return fail("eglInitialize");
+    }
+    if unsafe { ffi::eglBindAPI(ffi::EGL_OPENGL_ES_API) } != 1 {
+        return fail("eglBindAPI");
+    }
+
+    let attrs = [
+        ffi::EGL_SURFACE_TYPE,
+        ffi::EGL_WINDOW_BIT,
+        ffi::EGL_RED_SIZE,
+        8,
+        ffi::EGL_GREEN_SIZE,
+        8,
+        ffi::EGL_BLUE_SIZE,
+        8,
+        ffi::EGL_ALPHA_SIZE,
+        8,
+        ffi::EGL_DEPTH_SIZE,
+        24,
+        ffi::EGL_STENCIL_SIZE,
+        8,
+        ffi::EGL_RENDERABLE_TYPE,
+        ffi::EGL_OPENGL_ES3_BIT,
+        ffi::EGL_NONE,
+    ];
+    let mut config: ffi::EGLConfig = std::ptr::null_mut();
+    let mut found = 0_i32;
+    if unsafe { ffi::eglChooseConfig(dpy, attrs.as_ptr(), &mut config, 1, &mut found) } != 1
+        || found < 1
+    {
+        return fail("eglChooseConfig");
+    }
+
+    let ctx_attrs = [ffi::EGL_CONTEXT_CLIENT_VERSION, 3, ffi::EGL_NONE];
+    let ctx = unsafe { ffi::eglCreateContext(dpy, config, ffi::EGL_NO_CONTEXT, ctx_attrs.as_ptr()) };
+    if ctx.is_null() {
+        return fail("eglCreateContext(GLES 3)");
+    }
+    let surface = unsafe { ffi::eglCreateWindowSurface(dpy, config, window.0, std::ptr::null()) };
+    if surface.is_null() {
+        return fail("eglCreateWindowSurface");
+    }
+    if unsafe { ffi::eglMakeCurrent(dpy, surface, surface, ctx) } != 1 {
+        return fail("eglMakeCurrent");
+    }
+
+    let (mut w, mut h) = (0_i32, 0_i32);
+    unsafe {
+        ffi::eglQuerySurface(dpy, surface, ffi::EGL_WIDTH, &mut w);
+        ffi::eglQuerySurface(dpy, surface, ffi::EGL_HEIGHT, &mut h);
+        ffi::glViewport(0, 0, w, h);
+    }
+    let version = gl_text(ffi::GL_VERSION);
+    let renderer = gl_text(ffi::GL_RENDERER);
+
+    // 三帧不同颜色：截图能分辨「黑屏（没画）」和「画了但没上屏」。
+    const FRAMES: [(f32, f32, f32); 3] = [(0.10, 0.72, 0.55), (0.94, 0.55, 0.13), (0.20, 0.42, 0.92)];
+    let mut drawn = 0usize;
+    let mut bad_swap = 0usize;
+    for (index, (r, g, b)) in FRAMES.iter().enumerate() {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        unsafe {
+            ffi::glClearColor(*r, *g, *b, 1.0);
+            ffi::glClear(ffi::GL_COLOR_BUFFER_BIT);
+        }
+        // 只算「交换成功」的帧——清屏画进后台缓冲没人看见，和没画一样。
+        if unsafe { ffi::eglSwapBuffers(dpy, surface) } == 1 {
+            drawn = index + 1;
+        } else {
+            bad_swap += 1;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(700));
+    }
+    unsafe { ffi::glFinish() };
+
+    let tail = if bad_swap == 0 {
+        String::new()
+    } else {
+        format!(" · {} 次上屏失败", bad_swap)
+    };
+    set_report(format!(
+        "EGL {major}.{minor} · {version} · {renderer} · 输出 {w}x{h} · 已上屏 {drawn}/{} 帧{tail}",
+        FRAMES.len()
+    ));
+
+    // 探测结束就摘掉上下文；真游戏循环接管时这段换成退出清理。
+    unsafe {
+        ffi::eglMakeCurrent(dpy, std::ptr::null_mut(), std::ptr::null_mut(), ffi::EGL_NO_CONTEXT);
+        ffi::eglDestroySurface(dpy, surface);
+        ffi::eglDestroyContext(dpy, ctx);
+        ffi::eglTerminate(dpy);
+    }
+}
+
+/// 读回上一次探测的结论。桌面端没有 Surface 可接，直接给说明。
+pub fn gl_probe_status() -> String {
+    #[cfg(target_os = "android")]
+    {
+        REPORT
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        "桌面端不需要进程内渲染，这条探测只在安卓上有效".into()
+    }
+}
+
+/// 起 `MinecraftActivity`，走的是和交接一样的 ndk-context + `startActivity` 链路。
+#[cfg(target_os = "android")]
+pub fn start_gl_probe() -> Result<String, String> {
+    use jni::objects::{JObject, JValue};
+    use jni::sys::jobject;
+
+    let ctx = ndk_context::android_context();
+    let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }.map_err(|e| format!("拿不到 JavaVM：{e}"))?;
+    let mut guard = vm
+        .attach_current_thread()
+        .map_err(|e| format!("无法附着 JVM 线程：{e}"))?;
+    let env = &mut *guard;
+    let context = unsafe { JObject::from_raw(ctx.context() as jobject) };
+    if context.is_null() {
+        return Err("Android Context 还没就绪".into());
+    }
+
+    let action = env
+        .new_string("android.intent.action.VIEW")
+        .map_err(|e| e.to_string())?;
+    let intent = env
+        .new_object(
+            "android/content/Intent",
+            "(Ljava/lang/String;)V",
+            &[JValue::Object(action.as_ref())],
+        )
+        .map_err(|e| e.to_string())?;
+    let class = env
+        .new_string("com.aurora.launcher.MinecraftActivity")
+        .map_err(|e| e.to_string())?;
+    // setClassName(Context, String) 这个重载自己取包名，省一次 getPackageName。
+    if env
+        .call_method(
+            &intent,
+            "setClassName",
+            "(Landroid/content/Context;Ljava/lang/String;)Landroid/content/Intent;",
+            &[JValue::Object(&context), JValue::Object(class.as_ref())],
+        )
+        .is_err()
+    {
+        crate::handoff::take_exception(env);
+        return Err("Intent.setClassName 调用失败".into());
+    }
+    // 交出去的是 Application Context，它启动 Activity 必须带 NEW_TASK。
+    env.call_method(&intent, "addFlags", "(I)Landroid/content/Intent;", &[JValue::Int(0x1000_0000)])
+        .map_err(|e| e.to_string())?;
+    env.call_method(
+        &context,
+        "startActivity",
+        "(Landroid/content/Intent;)V",
+        &[JValue::Object(&intent)],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok("已打开渲染探测页，等两秒再点一次看结论".into())
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn start_gl_probe() -> Result<String, String> {
+    Err("桌面端没有 Surface 可接".into())
+}

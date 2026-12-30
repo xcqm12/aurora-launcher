@@ -66,41 +66,69 @@ const MRPACK_MIMES: [&str; 3] = [
 const SHARED_SUBDIR: &str = "Download/Aurora/";
 
 /// 交接的两条出路：系统里有人认领，或者根本没有运行层。
+///
+/// `note` 带的是探测本身失败的原因——探测不出来时我们照样弹选择器（不能反过来弄丢交接），
+/// 但用户看到的「没人接」和「问不出来」得能区分开。
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 enum Handoff {
-    /// `startActivity` 已发出；`mime` 是命中的类型，`saved` 表示共享下载目录那份有没有写成。
-    Launched(&'static str, bool),
-    /// 没有任何 App 认领 `.mrpack`；`Err` 是写共享目录失败的原因。
-    NoRuntime(Result<(), String>),
+    /// `startActivity` 已发出；`mime` 是命中的类型，`saved` 表示共享下载目录那份写成了。
+    Launched {
+        mime: &'static str,
+        saved: bool,
+        note: String,
+    },
+    /// 没有任何 App 认领 `.mrpack`；`saved` 是写共享目录的结果。
+    NoRuntime { saved: Result<(), String>, note: String },
+}
+
+/// 只在探测本身出问题时追加，正常路径不想让用户看到内部术语。
+fn diagnostic(note: &str) -> String {
+    if note.is_empty() {
+        String::new()
+    } else {
+        format!("（探测：{note}）")
+    }
 }
 
 fn describe(share: Handoff, file_name: &str) -> (bool, String) {
     match share {
-        Handoff::Launched(mime, saved) => (
-            true,
-            if saved {
-                format!(
-                    "已交给系统选择运行层（{mime}），挑 FCL / Zalith / Amethyst 后在导入页确认 {file_name}；\
-                     列表里没有就在运行层的整合包导入页手动选「下载/Aurora/{file_name}」"
-                )
+        Handoff::Launched {
+            mime,
+            saved,
+            note,
+        } => {
+            let tail = if saved {
+                format!("列表里没有就在运行层的整合包导入页手动选「下载/Aurora/{file_name}」")
             } else {
+                "共享下载目录那份没写成，列表里没有就重新导出一次".to_string()
+            };
+            (
+                true,
                 format!(
-                    "已交给系统选择运行层（{mime}），挑 FCL / Zalith / Amethyst 后在导入页确认 {file_name}；\
-                     共享下载目录那份没写成，列表里没有就重新导出一次"
-                )
-            },
-        ),
-        Handoff::NoRuntime(Ok(())) => (
-            false,
-            format!(
-                "手机里还没有能接收 .mrpack 的运行层。已把包写到「下载/Aurora/{file_name}」，\
-                 装好 FCL / Zalith / Amethyst 后在它的整合包导入页选这个文件"
+                    "已交给系统选择运行层（{mime}），挑 FCL / Zalith / Amethyst 后在导入页确认 \
+                     {file_name}；{tail}{}",
+                    diagnostic(&note)
+                ),
+            )
+        }
+        Handoff::NoRuntime { saved, note } => match saved {
+            Ok(()) => (
+                false,
+                format!(
+                    "手机里还没有能接收 .mrpack 的运行层。已把包写到「下载/Aurora/{file_name}」，\
+                     装好 FCL / Zalith / Amethyst 后在它的整合包导入页选这个文件{}",
+                    diagnostic(&note)
+                ),
             ),
-        ),
-        Handoff::NoRuntime(Err(e)) => (
-            false,
-            format!("手机里还没有能接收 .mrpack 的运行层，也没能写进共享下载目录（{e}）；先装 FCL / Zalith / Amethyst 再点一次"),
-        ),
+            Err(e) => (
+                false,
+                format!(
+                    "手机里还没有能接收 .mrpack 的运行层，也没能写进共享下载目录（{e}）；\
+                     先装 FCL / Zalith / Amethyst 再点一次{}",
+                    diagnostic(&note)
+                ),
+            ),
+        },
     }
 }
 
@@ -172,84 +200,77 @@ macro_rules! j {
     };
 }
 
-/// 探测用的调用失败也不能把异常留着，否则后面的 `startActivity` 全部连坐。
-#[cfg(target_os = "android")]
-macro_rules! probe {
-    ($env:expr, $expr:expr) => {
-        match $expr {
-            Ok(value) => value,
-            Err(_) => {
-                take_exception($env);
-                return None;
-            }
-        }
-    };
-}
-
 /// `Context.getPackageManager` 在 ContextImpl 里只是读字段，比 `getSystemService("package")`
-/// 可靠——Redmi 9A 的 MIUI 12 上后者从工作线程调用会返回 null。
+/// 可靠——Redmi 9A 的 MIUI 上后者从工作线程调用会返回 null。两条都试过才认输。
 #[cfg(target_os = "android")]
 fn package_manager<'e>(
     env: &mut jni::JNIEnv<'e>,
     context: &jni::objects::JObject<'_>,
-) -> Option<jni::objects::JObject<'e>> {
+) -> Result<jni::objects::JObject<'e>, String> {
     use jni::objects::{JObject, JValue};
 
-    // 先走 getPackageManager：ContextImpl 里它只是读一个字段。
-    let direct = probe!(
+    let direct = j!(
         env,
-        env.call_method(context, "getPackageManager", "()Landroid/content/PackageManager;", &[])
+        env.call_method(context, "getPackageManager", "()Landroid/content/PackageManager;", &[]),
+        "getPackageManager"
     );
-    if let Ok(pm) = direct.l() {
-        if !pm.is_null() {
-            return Some(pm);
+    match direct.l() {
+        Ok(pm) if !pm.is_null() => return Ok(pm),
+        Ok(_) => {}
+        Err(err) => {
+            take_exception(env);
+            return Err(format!("getPackageManager 取值：{err}"));
         }
     }
-    take_exception(env);
 
-    // 兜底再试 SERVICE 名，个别 ROM 只认这条。
-    let name = probe!(env, env.new_string("package"));
-    let via_service = probe!(
+    let svc = j!(env, env.new_string("package"), "构造 SERVICE 名");
+    let via_service = j!(
         env,
         env.call_method(
             context,
             "getSystemService",
             "(Ljava/lang/String;)Ljava/lang/Object;",
-            &[JValue::Object(name.as_ref())],
-        )
+            &[JValue::Object(svc.as_ref())],
+        ),
+        "getSystemService(package)"
     );
-    let pm: JObject = probe!(env, via_service.l());
-    (!pm.is_null()).then_some(pm)
+    let pm: JObject = j!(env, via_service.l(), "PackageManager 取值");
+    if pm.is_null() {
+        return Err("getPackageManager 和 getSystemService(package) 都返回 null".into());
+    }
+    Ok(pm)
 }
 
-/// 有多少 App 声明能接这个 Intent。`None` = 问不成，按「可能有人接」处理，别把唯一出路关掉。
+/// 有多少 App 声明能接这个 Intent。`Err` = 问不成，调用方按「可能有人接」处理。
 ///
 /// Android 11+ 的包可见性会过滤掉清单 `<queries>` 里没登记的目标，所以 `gen/android`
-/// 的清单必须声明 `.mrpack` 的 mimeType，这个计数才当得了真。
+/// 的清单声明了 `.mrpack` 的三种 mimeType，这个计数才当得了真。
 #[cfg(target_os = "android")]
 fn resolver_count(
     env: &mut jni::JNIEnv<'_>,
     context: &jni::objects::JObject<'_>,
     intent: &jni::objects::JObject<'_>,
-) -> Option<i32> {
+) -> Result<i32, String> {
     use jni::objects::{JObject, JValue};
 
     let pm = package_manager(env, context)?;
-    let list_value = probe!(
+    let list_value = j!(
         env,
         env.call_method(
             &pm,
             "queryIntentActivities",
             "(Landroid/content/Intent;I)Ljava/util/List;",
             &[JValue::Object(intent), JValue::Int(0)],
-        )
+        ),
+        "queryIntentActivities"
     );
-    let list: JObject = probe!(env, list_value.l());
+    let list: JObject = j!(env, list_value.l(), "List 取值");
     if list.is_null() {
-        return Some(0);
+        return Ok(0);
     }
-    let size = probe!(env, env.call_method(&list, "size", "()I", &[]));
-    Some(probe!(env, size.i()))
+    let size = j!(env, env.call_method(&list, "size", "()I", &[]), "List.size");
+    let n = j!(env, size.i(), "List.size 取值");
+    Ok(n)
 }
 
 /// 往共享下载目录写一份：运行层的文件选择页只认真实文件，不认 `content://`。
@@ -456,9 +477,10 @@ fn share_file(path: &str, title: &str) -> Result<Handoff, String> {
         "Intent.addFlags(GRANT_READ)"
     );
 
-    // 问不成（`None`）时按「有人接」处理：探测只是免得弹一个空选择器，不该反过来弄丢交接。
+    // 问不成时按「有人接」处理：探测只是免得弹一个空选择器，不该反过来弄丢交接。
     let mut claimed = true;
     let mut picked = MRPACK_MIMES[0];
+    let mut note = String::new();
     for mime in MRPACK_MIMES {
         let mime_arg = j!(env, env.new_string(mime), "构造 mimeType");
         j!(
@@ -473,10 +495,15 @@ fn share_file(path: &str, title: &str) -> Result<Handoff, String> {
         );
         picked = mime;
         match resolver_count(env, &context, &intent) {
-            Some(0) => claimed = false,
-            // 有人接，或者压根问不成——两种都要把选择器弹出去。
-            _ => {
+            Ok(0) => claimed = false,
+            Ok(_) => {
                 claimed = true;
+                note.clear();
+                break;
+            }
+            Err(err) => {
+                claimed = true;
+                note = err;
                 break;
             }
         }
@@ -489,7 +516,7 @@ fn share_file(path: &str, title: &str) -> Result<Handoff, String> {
     let saved = save_to_downloads(env, &context, path, &file_name);
     // 确认零命中才自己说清楚缺什么；系统那个空弹窗只会显示「没有应用可执行此操作」。
     if !claimed {
-        return Ok(Handoff::NoRuntime(saved));
+        return Ok(Handoff::NoRuntime { saved, note });
     }
 
     let title_arg = j!(env, env.new_string(title), "构造选择面板标题");
@@ -505,7 +532,14 @@ fn share_file(path: &str, title: &str) -> Result<Handoff, String> {
     );
     let chooser: JObject = j!(env, chooser_value.l(), "chooser 取值");
     if chooser.is_null() {
-        return Ok(Handoff::NoRuntime(saved));
+        return Ok(Handoff::NoRuntime {
+            saved,
+            note: if note.is_empty() {
+                "createChooser 返回空 Intent".into()
+            } else {
+                note
+            },
+        });
     }
     // 交出去的是 Application Context，Android 要求它启动 Activity 必须带 NEW_TASK。
     j!(
@@ -528,11 +562,22 @@ fn share_file(path: &str, title: &str) -> Result<Handoff, String> {
         let detail = take_exception(env);
         // 计数说有人接但系统仍找不到目标（可见性过滤、ROM 差异），退回下载目录那条路。
         if detail.contains("ActivityNotFoundException") {
-            return Ok(Handoff::NoRuntime(saved));
+            return Ok(Handoff::NoRuntime {
+                saved,
+                note: if note.is_empty() {
+                    "系统也报 ActivityNotFoundException".into()
+                } else {
+                    note
+                },
+            });
         }
         return Err(format!("startActivity：{err} / {detail}"));
     }
-    Ok(Handoff::Launched(picked, saved.is_ok()))
+    Ok(Handoff::Launched {
+        mime: picked,
+        saved: saved.is_ok(),
+        note,
+    })
 }
 /// 把挂起的 Java 异常读成一行文字并清除；没有异常时返回空串。
 #[cfg(target_os = "android")]
@@ -562,25 +607,76 @@ mod tests {
 
     #[test]
     fn no_runtime_names_the_shared_folder_and_stays_unlaunched() {
-        let (launched, message) = describe(Handoff::NoRuntime(Ok(())), "我的新世界.mrpack");
+        let (launched, message) = describe(
+            Handoff::NoRuntime {
+                saved: Ok(()),
+                note: String::new(),
+            },
+            "我的新世界.mrpack",
+        );
         assert!(!launched, "没装运行层时不能谎称已交接");
         assert!(message.contains("下载/Aurora/我的新世界.mrpack"), "{message}");
         assert!(message.contains("FCL"), "{message}");
+        assert!(!message.contains("探测："), "正常结论里不该掺内部术语：{message}");
 
-        let (launched, message) = describe(Handoff::NoRuntime(Err("Android 9 不支持".into())), "a.mrpack");
+        let (launched, message) = describe(
+            Handoff::NoRuntime {
+                saved: Err("Android 9 不支持".into()),
+                note: String::new(),
+            },
+            "a.mrpack",
+        );
         assert!(!launched);
         assert!(message.contains("Android 9 不支持"), "{message}");
     }
 
     #[test]
     fn launched_only_when_the_chooser_actually_went_out() {
-        let (launched, message) = describe(Handoff::Launched("application/x-modrinth-modpack", true), "a.mrpack");
+        let (launched, message) = describe(
+            Handoff::Launched {
+                mime: "application/x-modrinth-modpack",
+                saved: true,
+                note: String::new(),
+            },
+            "a.mrpack",
+        );
         assert!(launched);
         assert!(message.contains("application/x-modrinth-modpack"), "{message}");
         assert!(message.contains("下载/Aurora/a.mrpack"), "{message}");
 
-        let (_, message) = describe(Handoff::Launched("application/zip", false), "a.mrpack");
+        let (_, message) = describe(
+            Handoff::Launched {
+                mime: "application/zip",
+                saved: false,
+                note: String::new(),
+            },
+            "a.mrpack",
+        );
         assert!(!message.contains("下载/Aurora/a.mrpack"), "没写成共享目录就不该指那条路：{message}");
+    }
+
+    /// 探测问不成时仍然会把选择器弹出去，但提示要能看出「是问不出来，不是真没人接」。
+    #[test]
+    fn probe_failure_is_surfaced_without_changing_the_outcome() {
+        let (launched, message) = describe(
+            Handoff::Launched {
+                mime: "application/x-modrinth-modpack",
+                saved: false,
+                note: "queryIntentActivities：java.lang.SecurityException".into(),
+            },
+            "a.mrpack",
+        );
+        assert!(launched);
+        assert!(message.contains("探测：queryIntentActivities"), "{message}");
+
+        let (_, message) = describe(
+            Handoff::NoRuntime {
+                saved: Ok(()),
+                note: "getPackageManager 返回 null".into(),
+            },
+            "a.mrpack",
+        );
+        assert!(message.contains("探测：getPackageManager 返回 null"), "{message}");
     }
 
     #[test]

@@ -1771,8 +1771,28 @@ function MultiplayerCard({ onNotice }: { onNotice: (message: string) => void }) 
 }
 
 /// 手机端进游戏要靠外部运行层：Aurora 是 MIT，FCL / Zalith / Amethyst 都是 copyleft，
-/// 内嵌或 fork 会把 APK 变成 GPL，所以这里只写「装哪个、文件在哪、怎么导入」。
-function RuntimeGuide() {
+/// 内嵌或 fork 会把 APK 变成 GPL，所以这里只写「装哪个、文件在哪、怎么导入」，
+/// 外加进程内渲染那条自研路线的进度和探测入口。
+function RuntimeGuide({ onNotice }: { onNotice: (text: string) => void }) {
+  const [glStatus, setGlStatus] = useState("");
+  const [glBusy, setGlBusy] = useState(false);
+
+  const probeGl = async () => {
+    setGlBusy(true);
+    try {
+      const opened = await api.androidGlProbe();
+      // 渲染线程每帧歇 700ms 好让截图分辨，等它跑完再读结论。
+      await new Promise((resolve) => setTimeout(resolve, 3200));
+      const report = (await api.androidGlStatus()) || opened;
+      setGlStatus(report);
+      onNotice(report);
+    } catch (error) {
+      onNotice(String(error));
+    } finally {
+      setGlBusy(false);
+    }
+  };
+
   return (
     <div className="content-panel">
       <div className="content-toolbar">
@@ -1791,6 +1811,12 @@ function RuntimeGuide() {
         用法：在实例上点「交给手机运行层」，包会同时写进 <b>下载/Aurora/</b>；装好运行层后在它的整合包导入页选这个文件。
         触屏虚拟按键要装在运行层里（TouchController 模组），启动器无法替它注入。
       </p>
+      <div className="content-toolbar">
+        <button className="icon-button" onClick={probeGl} disabled={glBusy} title="开一个 SurfaceView，让 Rust 自己建 EGL 画三帧">
+          {glBusy ? <LoaderCircle className="spin" size={15} /> : <Play size={15} />} 渲染自测
+        </button>
+        {glStatus && <span className="content-hint">{glStatus}</span>}
+      </div>
     </div>
   );
 }
@@ -1886,7 +1912,7 @@ function Instances({
         </button>
       </section>
 
-      {isAndroid && <RuntimeGuide />}
+      {isAndroid && <RuntimeGuide onNotice={onNotice} />}
 
       {instances.length === 0 ? (
         <div className="empty-state">

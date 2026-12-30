@@ -46,6 +46,14 @@
             </intent-filter>
         </activity>
 
+        <!-- 进程内渲染探测页：只由本 App 自己 startActivity，不对外暴露。
+             configChanges 里带 orientation/screenSize，转屏不会重建 Surface。 -->
+        <activity
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode"
+            android:exported="false"
+            android:name=".MinecraftActivity"
+            android:screenOrientation="sensorLandscape" />
+
         <provider
           android:name="androidx.core.content.FileProvider"
           android:authorities="${applicationId}.fileprovider"

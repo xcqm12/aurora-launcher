@@ -3292,7 +3292,9 @@ button:disabled {
   }
 
   .manager-modal {
+    height: 100vh;
     height: 100dvh;
+    max-height: 100vh;
     max-height: 100dvh;
     margin: 0;
     border: none;
@@ -3312,7 +3314,10 @@ button:disabled {
 /* ===== 横版（手机转屏 / 矮宽窗口）=====
    上面那段是给竖屏用的：侧栏整条铺满宽度，正文堆在它下面。横屏时屏幕只有三百多
    CSS 像素高，这么排等于把正文推到两次滚动之后，而且 Minecraft 本身就是横屏玩的，
-   启动器转成横版才接得上。所以这里把侧栏收回左栏，正文走右侧独立滚动。 */
+   启动器转成横版才接得上。所以这里把侧栏收回左栏，正文走右侧独立滚动。
+
+   高度一律写成「vh 在前、dvh 在后」两条：老 WebView（真机这台是 Chromium 97）不认识
+   dvh，会把整条声明丢掉，只留 dvh 的话等于没写。 */
 @media (max-width: 1079px) and (orientation: landscape) {
   body {
     overflow: hidden;
@@ -3320,7 +3325,9 @@ button:disabled {
 
   .app-shell {
     flex-direction: row;
+    height: 100vh;
     height: 100dvh;
+    min-height: 100vh;
     min-height: 100dvh;
     overflow: hidden;
   }
@@ -3328,9 +3335,12 @@ button:disabled {
   .sidebar {
     flex: none;
     width: 196px;
+    height: 100vh;
     height: 100dvh;
-    /* 四边都留安全区：横屏时三键导航条在右边，刘海在左，侧栏底部还可能压到手势条。 */
-    padding: 10px calc(8px + env(safe-area-inset-right, 0px))
+    /* 四边都留安全区：横屏时状态栏压在左上角、三键导航条在右边，刘海在左。
+       env() 在部分 ROM 上读不到值，所以顶部另给 12px 底量，不至于让品牌字被时钟盖住。 */
+    padding: calc(12px + env(safe-area-inset-top, 0px))
+      calc(8px + env(safe-area-inset-right, 0px))
       calc(10px + env(safe-area-inset-bottom, 0px)) calc(8px + env(safe-area-inset-left, 0px));
     border-right: 1px solid rgba(255, 255, 255, 0.06);
     border-bottom: none;
@@ -3347,15 +3357,41 @@ button:disabled {
 
   /* 正文只在右栏里滚，不再撑开整页；右边让出导航条的位置。 */
   .main-content {
+    height: 100vh;
     height: 100dvh;
-    padding: 12px calc(14px + env(safe-area-inset-right, 0px)) 24px;
-    padding-top: calc(12px + env(safe-area-inset-top, 0px));
+    padding: calc(12px + env(safe-area-inset-top, 0px))
+      calc(14px + env(safe-area-inset-right, 0px)) 24px 14px;
     overflow-y: auto;
   }
 
   .topbar {
     gap: 10px;
     margin-bottom: 14px;
+  }
+
+  /* 竖屏那套 40px 触控高度放横屏里太奢侈：一屏只塞得下五项，剩下的要靠滚。
+     收到 34px 后手指照样按得到，侧栏也不用滚了。 */
+  .side-section {
+    gap: 2px;
+    margin-bottom: 10px;
+  }
+
+  .side-title {
+    padding-bottom: 3px;
+  }
+
+  .side-button {
+    min-height: 34px;
+    gap: 9px;
+    padding: 5px 10px;
+    font-size: 13px;
+  }
+
+  .brand-mark {
+    width: 34px;
+    height: 34px;
+    border-radius: 11px;
+    font-size: 19px;
   }
 
   /* 横屏有横向空间，列表和筛选恢复两列，别浪费掉一半宽度 */
@@ -3372,7 +3408,8 @@ button:disabled {
   .modal,
   .modal.wide {
     width: min(92vw, 720px);
-    max-height: 88dvh;
+    max-height: 92vh;
+    max-height: 92dvh;
     border: 1px solid var(--line);
     border-radius: 14px;
   }
@@ -3380,7 +3417,9 @@ button:disabled {
   .modal.wide.manager-modal {
     width: min(94vw, 860px);
     max-width: 94vw;
-    height: 88dvh;
-    max-height: 88dvh;
+    height: 92vh;
+    height: 92dvh;
+    max-height: 92vh;
+    max-height: 92dvh;
   }
 }

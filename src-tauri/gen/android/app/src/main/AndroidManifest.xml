@@ -10,11 +10,15 @@
         android:label="@string/app_name"
         android:theme="@style/Theme.aurora_launcher"
         android:usesCleartextTraffic="${usesCleartextTraffic}">
+        <!-- 启动器固定横屏：桌面版本来就是「侧栏 + 正文」的宽布局，竖屏只能把它压成上下堆叠，
+             而玩 Minecraft 时手机本来就是横着的，启动器跟着横版才接得上。
+             configChanges 里已经有 orientation/screenSize，转屏不会重建 Activity，前端只是重排。 -->
         <activity
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode"
             android:launchMode="singleTask"
             android:label="@string/main_activity_title"
             android:name=".MainActivity"
+            android:screenOrientation="sensorLandscape"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

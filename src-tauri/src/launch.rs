@@ -2312,35 +2312,41 @@ mod tests {
     }
 
     #[test]
-    fn rules_respect_windows_and_features() {
+    fn rules_respect_host_os_and_features() {
+        // host_os_name 从这一版起跟着宿主平台走（安卓的 JVM 把 os.name 报成 Linux，
+        // 只认 windows 会把 linux 专属库整批判掉），所以断言也必须按宿主算：写死
+        // "windows" 的话，同一份正确实现在 GitHub 的 Linux runner 上就是红的。
         let features = HashMap::new();
-        let windows = vec![Rule {
+        let here = host_os_name();
+        // Mojang 的 os.name 只有 windows / osx / linux，取一个不是宿主的就够。
+        let other = if here == "linux" { "windows" } else { "linux" };
+        let rule = |action: &str, name: &str| Rule {
+            action: action.into(),
+            os: Some(OsRule {
+                name: Some(name.into()),
+                arch: None,
+            }),
+            features: None,
+        };
+        assert!(rules_allow(&Some(vec![rule("allow", here)]), &features));
+        assert!(!rules_allow(&Some(vec![rule("allow", other)]), &features));
+        assert!(!rules_allow(&Some(vec![rule("disallow", here)]), &features));
+        // feature 规则与宿主无关：最后一条匹配的说了算，和官方 launcher 一致。
+        let mut demo = HashMap::new();
+        demo.insert("is_demo_user".to_string(), true);
+        assert!(rules_allow(
+            &Some(vec![Rule {
+                action: "allow".into(),
+                os: None,
+                features: Some(demo.clone()),
+            }]),
+            &demo,
+        ));
+        assert!(!rules_allow(&Some(vec![Rule {
             action: "allow".into(),
-            os: Some(OsRule {
-                name: Some("windows".into()),
-                arch: None,
-            }),
-            features: None,
-        }];
-        assert!(rules_allow(&Some(windows), &features));
-        let linux = vec![Rule {
-            action: "allow".into(),
-            os: Some(OsRule {
-                name: Some("linux".into()),
-                arch: None,
-            }),
-            features: None,
-        }];
-        assert!(!rules_allow(&Some(linux), &features));
-        let disallow = vec![Rule {
-            action: "disallow".into(),
-            os: Some(OsRule {
-                name: Some("windows".into()),
-                arch: None,
-            }),
-            features: None,
-        }];
-        assert!(!rules_allow(&Some(disallow), &features));
+            os: None,
+            features: Some(demo),
+        }]), &features,));
     }
 
     #[test]

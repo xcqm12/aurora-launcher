@@ -637,9 +637,11 @@ nav a.link.cur::after{width:100%}
       </div>
       <div class="dl">
         <span class="tag">Android arm64 · 实验</span>
-        <h4>APK（arm64-v8a）</h4>
-        <small>15.0 MiB · 正式版签名 · minSdk 24 / targetSdk 37。后端已整体过 aarch64 交叉编译，实例管理与模组「手机兼容」转换器可用；触屏注入要落在渲染 Surface 那一层，需配合外部运行层与 TouchController 模组。<b>尚未在真机验证</b>，遇到问题请回帖。</small>
-        <a class="btn btn-primary" href="download/Aurora-Launcher-0.7.5.4-arm64-release.apk">下载 APK</a>
+        <h4>APK（arm64-v8a / armeabi-v7a）</h4>
+        <small>正式版签名 · minSdk 24 / targetSdk 37 · <code>versionCode=7005</code>，覆盖安装不掉存档。后端已整体过 Android 交叉编译，实例管理与模组「手机兼容」转换器可用；新增两条运行层路线——导出 <code>.mrpack</code> 交给外部运行层，或在 App 进程内 <code>dlopen libjvm.so</code> + <code>JNI_CreateJavaVM</code> 起 JVM（运行层包从本站 <code>download/runtimes/android/</code> 取，约 53–56 MiB，安装位置在 实例 → 手机兼容）。触屏注入要落在渲染 Surface 那一层，需配合 TouchController 模组。<b>进程内起 JVM 尚未在真机验证</b>，遇到问题请回帖。</small>
+        <a class="btn btn-primary" href="download/Aurora-Launcher-0.7.5.4-jvm-selftest-universal-release.apk">下载 APK（双 ABI 21.4 MiB）</a>
+        <a class="btn btn-ghost" href="download/Aurora-Launcher-0.7.5.4-jvm-selftest-arm64-release.apk">仅 arm64 15.1 MiB</a>
+        <a class="btn btn-ghost" href="download/Aurora-Launcher-0.7.5.4-jvm-selftest-armv7-release.apk">仅 armv7 12.2 MiB</a>
         <a class="btn btn-ghost" href="https://github.com/xcqm12/aurora-launcher/releases/tag/v0.7.5.4">GitHub Release</a>
       </div>
     </div>

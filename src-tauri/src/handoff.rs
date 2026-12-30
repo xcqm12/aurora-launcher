@@ -273,6 +273,54 @@ fn resolver_count(
     Ok(n)
 }
 
+/// `.mrpack` 探测器问出来的三种结果。
+///
+/// `Broken` 和 `Empty` 必须分开：前者是「问不出来」，弹自己的 chooser 就是用户在 selftest9
+/// 看到的空面板；后者才是真的没人接，该直接说清楚缺什么。
+#[cfg(target_os = "android")]
+enum Probe {
+    /// 至少一个 App 声明能接，可以安全弹选择器。
+    Found,
+    /// 三种 mimeType 都问到了确定的零。
+    Empty,
+    /// 探测调用本身失败（MIUI 的 PackageManager 在工作线程上会抛异常）。
+    Broken,
+}
+
+/// 把 Intent 直接交给系统，让系统自己挑目标或报错。
+///
+/// 探测失败时走这条路：`startActivity` 在同一个 Context 上是验证过能用的（渲染自测页就是这么
+/// 打开的），它抛 `ActivityNotFoundException` 就等价于「没人接」，比我们的探测可信。
+/// 有人接时系统会弹自己的「用哪个应用打开」，那个列表来自框架，不会被我们的包可见性弄空。
+#[cfg(target_os = "android")]
+fn start_intent(
+    env: &mut jni::JNIEnv<'_>,
+    context: &jni::objects::JObject<'_>,
+    intent: &jni::objects::JObject<'_>,
+) -> Result<(), String> {
+    use jni::objects::JValue;
+
+    // Application Context 起 Activity 必须带 NEW_TASK；GRANT_READ 在调用方已经挂好了。
+    if env
+        .call_method(intent, "addFlags", "(I)Landroid/content/Intent;", &[JValue::Int(0x1000_0000)])
+        .is_err()
+    {
+        let detail = take_exception(env);
+        return Err(if detail.is_empty() {
+            "Intent.addFlags(NEW_TASK) 调用失败".into()
+        } else {
+            format!("Intent.addFlags(NEW_TASK) 调用失败：{detail}")
+        });
+    }
+    match env.call_method(context, "startActivity", "(Landroid/content/Intent;)V", &[JValue::Object(intent)]) {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            let detail = take_exception(env);
+            Err(format!("startActivity：{err} / {detail}"))
+        }
+    }
+}
+
 /// 往共享下载目录写一份：运行层的文件选择页只认真实文件，不认 `content://`。
 ///
 /// 走 MediaStore 而不是直接写路径——Android 10 起分区存储生效，公共目录只能由 MediaStore
@@ -477,8 +525,9 @@ fn share_file(path: &str, title: &str) -> Result<Handoff, String> {
         "Intent.addFlags(GRANT_READ)"
     );
 
-    // 问不成时按「有人接」处理：探测只是免得弹一个空选择器，不该反过来弄丢交接。
-    let mut claimed = true;
+    // 探测有三种结果，「问不出来」必须和「问到了、确实没人接」分开：前者不能弹空选择器
+    // （selftest9 就是栽在这里），但也不能干脆不交接。
+    let mut outcome = Probe::Empty;
     let mut picked = MRPACK_MIMES[0];
     let mut note = String::new();
     for mime in MRPACK_MIMES {
@@ -495,14 +544,14 @@ fn share_file(path: &str, title: &str) -> Result<Handoff, String> {
         );
         picked = mime;
         match resolver_count(env, &context, &intent) {
-            Ok(0) => claimed = false,
+            Ok(0) => outcome = Probe::Empty,
             Ok(_) => {
-                claimed = true;
+                outcome = Probe::Found;
                 note.clear();
                 break;
             }
             Err(err) => {
-                claimed = true;
+                outcome = Probe::Broken;
                 note = err;
                 break;
             }
@@ -515,8 +564,22 @@ fn share_file(path: &str, title: &str) -> Result<Handoff, String> {
         .unwrap_or_default();
     let saved = save_to_downloads(env, &context, path, &file_name);
     // 确认零命中才自己说清楚缺什么；系统那个空弹窗只会显示「没有应用可执行此操作」。
-    if !claimed {
+    if let Probe::Empty = outcome {
         return Ok(Handoff::NoRuntime { saved, note });
+    }
+
+    // 探测本身报错时不能弹 chooser——那正是用户看到的空面板。改成把 VIEW 意图直接交给系统：
+    // 没人接会抛 ActivityNotFoundException，我们据此报「没有运行层」；有人接则系统自己弹
+    // 「用哪个应用打开」，那个列表非空，不会误导。
+    if let Probe::Broken = outcome {
+        return match start_intent(env, &context, &intent) {
+            Ok(()) => Ok(Handoff::Launched { mime: picked, saved: saved.is_ok(), note }),
+            Err(err) if err.contains("ActivityNotFoundException") => Ok(Handoff::NoRuntime {
+                saved,
+                note: format!("{note}；系统也报 ActivityNotFoundException"),
+            }),
+            Err(err) => Err(err),
+        };
     }
 
     let title_arg = j!(env, env.new_string(title), "构造选择面板标题");
@@ -580,25 +643,55 @@ fn share_file(path: &str, title: &str) -> Result<Handoff, String> {
     })
 }
 /// 把挂起的 Java 异常读成一行文字并清除；没有异常时返回空串。
+///
+/// 顺序是「取出 → 先清 → 再 toString」：JNI 规范里异常挂着时只有 `ExceptionOccurred` /
+/// `ExceptionClear` 这批函数保证可用，`CallObjectMethod` 属于「未定义行为」，MIUI 上直接
+/// 失败——selftest9 读回来的 detail 因此是空的，只知道抛了异常，不知道抛的哪一种。
 #[cfg(target_os = "android")]
 pub(crate) fn take_exception(env: &mut jni::JNIEnv<'_>) -> String {
     use jni::objects::JString;
-    if !env.exception_check().unwrap_or(false) {
+
+    let throwable = match env.exception_occurred() {
+        Ok(value) => value,
+        Err(_) => return String::new(),
+    };
+    if throwable.is_null() {
+        let _ = env.exception_clear();
         return String::new();
     }
-    let mut detail = String::new();
-    if let Ok(throwable) = env.exception_occurred() {
-        if let Ok(value) = env.call_method(&throwable, "toString", "()Ljava/lang/String;", &[]) {
-            if let Ok(obj) = value.l() {
+    let _ = env.exception_clear();
+    // toString 给的是「类名: message」，比只报类名多一句人话；它自己再抛异常就退回类名。
+    if let Ok(value) = env.call_method(&throwable, "toString", "()Ljava/lang/String;", &[]) {
+        if let Ok(obj) = value.l() {
+            if !obj.is_null() {
                 let as_string: &JString = (&obj).into();
                 if let Ok(text) = env.get_string(as_string) {
-                    detail = String::from(text);
+                    let detail = String::from(text);
+                    let _ = env.exception_clear();
+                    return detail;
                 }
             }
         }
     }
     let _ = env.exception_clear();
-    detail
+    match env.get_object_class(&throwable) {
+        Ok(class) => match env.call_method(&class, "getName", "()Ljava/lang/String;", &[]) {
+            Ok(value) => match value.l() {
+                Ok(obj) => {
+                    let as_string: &JString = (&obj).into();
+                    let name = env
+                        .get_string(as_string)
+                        .map(|s| String::from(s))
+                        .unwrap_or_default();
+                    let _ = env.exception_clear();
+                    name
+                }
+                Err(_) => String::new(),
+            },
+            Err(_) => String::new(),
+        },
+        Err(_) => String::new(),
+    }
 }
 
 #[cfg(test)]

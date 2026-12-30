@@ -32,6 +32,7 @@ mod ffi {
     pub const EGL_WINDOW_BIT: i32 = 0x0004;
     pub const EGL_RENDERABLE_TYPE: i32 = 0x30D0;
     pub const EGL_OPENGL_ES3_BIT: i32 = 0x0040;
+    pub const EGL_OPENGL_ES2_BIT: i32 = 0x0020;
     pub const EGL_CONTEXT_CLIENT_VERSION: i32 = 0x3098;
     pub const EGL_OPENGL_ES_API: i32 = 0x30A0;
     pub const EGL_WIDTH: i32 = 0x3057;
@@ -263,37 +264,115 @@ fn render_probe(window: Window, stop: Arc<AtomicBool>) {
         return fail("eglBindAPI");
     }
 
-    let attrs = [
-        ffi::EGL_SURFACE_TYPE,
-        ffi::EGL_WINDOW_BIT,
-        ffi::EGL_RED_SIZE,
-        8,
-        ffi::EGL_GREEN_SIZE,
-        8,
-        ffi::EGL_BLUE_SIZE,
-        8,
-        ffi::EGL_ALPHA_SIZE,
-        8,
-        ffi::EGL_DEPTH_SIZE,
-        24,
-        ffi::EGL_STENCIL_SIZE,
-        8,
-        ffi::EGL_RENDERABLE_TYPE,
-        ffi::EGL_OPENGL_ES3_BIT,
-        ffi::EGL_NONE,
+    // 候选 config 从「桌面端最想要的那套」往下退：退到哪一档才成功，就说明这台机器的限制在哪。
+    // 一次性要 RGBA8888 + 深度 24 + 模板 8 + ES3，在 PowerVR 上直接 eglChooseConfig 就回来了。
+    let candidates: [(&str, &[i32], i32); 4] = [
+        (
+            "ES3+D24+S8",
+            &[
+                ffi::EGL_SURFACE_TYPE,
+                ffi::EGL_WINDOW_BIT,
+                ffi::EGL_RED_SIZE,
+                8,
+                ffi::EGL_GREEN_SIZE,
+                8,
+                ffi::EGL_BLUE_SIZE,
+                8,
+                ffi::EGL_ALPHA_SIZE,
+                8,
+                ffi::EGL_DEPTH_SIZE,
+                24,
+                ffi::EGL_STENCIL_SIZE,
+                8,
+                ffi::EGL_RENDERABLE_TYPE,
+                ffi::EGL_OPENGL_ES3_BIT,
+                ffi::EGL_NONE,
+            ][..],
+            3,
+        ),
+        (
+            "ES3+D16",
+            &[
+                ffi::EGL_SURFACE_TYPE,
+                ffi::EGL_WINDOW_BIT,
+                ffi::EGL_RED_SIZE,
+                8,
+                ffi::EGL_GREEN_SIZE,
+                8,
+                ffi::EGL_BLUE_SIZE,
+                8,
+                ffi::EGL_ALPHA_SIZE,
+                8,
+                ffi::EGL_DEPTH_SIZE,
+                16,
+                ffi::EGL_RENDERABLE_TYPE,
+                ffi::EGL_OPENGL_ES3_BIT,
+                ffi::EGL_NONE,
+            ][..],
+            3,
+        ),
+        (
+            "ES3+RGB565",
+            &[
+                ffi::EGL_SURFACE_TYPE,
+                ffi::EGL_WINDOW_BIT,
+                ffi::EGL_RED_SIZE,
+                5,
+                ffi::EGL_GREEN_SIZE,
+                6,
+                ffi::EGL_BLUE_SIZE,
+                5,
+                ffi::EGL_RENDERABLE_TYPE,
+                ffi::EGL_OPENGL_ES3_BIT,
+                ffi::EGL_NONE,
+            ][..],
+            3,
+        ),
+        (
+            "ES2+RGB565",
+            &[
+                ffi::EGL_SURFACE_TYPE,
+                ffi::EGL_WINDOW_BIT,
+                ffi::EGL_RED_SIZE,
+                5,
+                ffi::EGL_GREEN_SIZE,
+                6,
+                ffi::EGL_BLUE_SIZE,
+                5,
+                ffi::EGL_RENDERABLE_TYPE,
+                ffi::EGL_OPENGL_ES2_BIT,
+                ffi::EGL_NONE,
+            ][..],
+            2,
+        ),
     ];
-    let mut config: ffi::EGLConfig = std::ptr::null_mut();
-    let mut found = 0_i32;
-    if unsafe { ffi::eglChooseConfig(dpy, attrs.as_ptr(), &mut config, 1, &mut found) } != 1
-        || found < 1
-    {
-        return fail("eglChooseConfig");
+    let mut rejected = String::new();
+    let mut chosen: Option<(&str, ffi::EGLConfig, i32)> = None;
+    for (label, attrs, version) in candidates {
+        let mut config: ffi::EGLConfig = std::ptr::null_mut();
+        let mut found = 0_i32;
+        let ret = unsafe { ffi::eglChooseConfig(dpy, attrs.as_ptr(), &mut config, 1, &mut found) };
+        if ret == 1 && found >= 1 && !config.is_null() {
+            chosen = Some((label, config, version));
+            break;
+        }
+        // 返回 TRUE 但 num_config=0 是「没有这种 config」，和报错是两件事，混在一起就看不出该退哪。
+        let why = if ret == 1 {
+            "无匹配".to_string()
+        } else {
+            egl_error(unsafe { ffi::eglGetError() })
+        };
+        rejected.push_str(&format!("{label}={why} "));
     }
+    let (label, config, gles) = match chosen {
+        Some(picked) => picked,
+        None => return set_report(format!("eglChooseConfig 四档候选全不行：{rejected}")),
+    };
 
-    let ctx_attrs = [ffi::EGL_CONTEXT_CLIENT_VERSION, 3, ffi::EGL_NONE];
+    let ctx_attrs = [ffi::EGL_CONTEXT_CLIENT_VERSION, gles, ffi::EGL_NONE];
     let ctx = unsafe { ffi::eglCreateContext(dpy, config, ffi::EGL_NO_CONTEXT, ctx_attrs.as_ptr()) };
     if ctx.is_null() {
-        return fail("eglCreateContext(GLES 3)");
+        return fail(&format!("eglCreateContext(GLES {gles}, {label})"));
     }
     let surface = unsafe { ffi::eglCreateWindowSurface(dpy, config, window.0, std::ptr::null()) };
     if surface.is_null() {
@@ -339,8 +418,14 @@ fn render_probe(window: Window, stop: Arc<AtomicBool>) {
     } else {
         format!(" · {} 次上屏失败", bad_swap)
     };
+    // 退过档就把退路写出来，否则下次换机器看不出是配置挑高了还是根本不支持。
+    let fallback = if rejected.is_empty() {
+        String::new()
+    } else {
+        format!(" · 退到 {label}（{}）", rejected.trim_end())
+    };
     set_report(format!(
-        "EGL {major}.{minor} · {version} · {renderer} · 输出 {w}x{h} · 已上屏 {drawn}/{} 帧{tail}",
+        "EGL {major}.{minor} · {version} · {renderer} · 输出 {w}x{h} · 已上屏 {drawn}/{} 帧{tail}{fallback}",
         FRAMES.len()
     ));
 

@@ -479,6 +479,8 @@ export type DeviceProbe = {
   selinux: string;
   execOk: boolean;
   execDetail: string;
+  dlopenOk: boolean;
+  dlopenDetail: string;
 };
 export type AppInfo = {
   name: string;

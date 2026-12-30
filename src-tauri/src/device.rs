@@ -31,6 +31,10 @@ pub struct DeviceProbe {
     /// 能否执行应用私有目录里 `chmod 755` 的文件。
     pub exec_ok: bool,
     pub exec_detail: String,
+    /// 能否 dlopen 应用私有目录里的共享库。进程内起 JVM（dlopen libjli + JLI_Launch）只看这条，
+    /// 跟 exec 是两条独立判定。
+    pub dlopen_ok: bool,
+    pub dlopen_detail: String,
 }
 
 /// 与 compat.rs 的 `NativeArch::label` 用同一套说法。
@@ -147,6 +151,73 @@ fn exec_probe(dir: &Path) -> (bool, String) {
     }
 }
 
+/// bionic 的 RTLD_NOW；dlopen 在 Android 上就是 libc 里的符号，不必额外依赖 libc crate。
+#[cfg(target_os = "android")]
+mod ffi {
+    use std::os::raw::{c_char, c_int, c_void};
+
+    pub const RTLD_NOW: c_int = 0x0002;
+
+    extern "C" {
+        pub fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
+        pub fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        pub fn dlclose(handle: *mut c_void) -> c_int;
+        pub fn dlerror() -> *mut c_char;
+    }
+}
+
+/// 复制一个依赖干净的系统库到应用私有目录再 dlopen：FCL 那条"进程内起 JVM"的路线只需要
+/// linker 允许从数据目录加载，跟能不能 exec 无关，所以这两件事要分开测。
+#[cfg(target_os = "android")]
+fn dlopen_probe(dir: &Path) -> (bool, String) {
+    use std::ffi::{CStr, CString};
+
+    let candidates: &[&str] = if cfg!(target_pointer_width = "64") {
+        &["/system/lib64/libz.so", "/apex/com.android.runtime/lib64/bionic/libz.so"]
+    } else {
+        &["/system/lib/libz.so", "/apex/com.android.runtime/lib/bionic/libz.so"]
+    };
+    let Some(source) = candidates.iter().map(Path::new).find(|path| path.exists()) else {
+        return (false, "找不到可复制的系统库，dlopen 探针没测成。".to_string());
+    };
+    if let Err(error) = fs::create_dir_all(dir) {
+        return (false, detail("建探针目录", &error.to_string()));
+    }
+    let target = dir.join("libauroraprobe.so");
+    if let Err(error) = fs::copy(source, &target) {
+        return (false, detail("复制探针库", &error.to_string()));
+    }
+    let outcome = (|path: &Path| -> (bool, String) {
+        let Ok(c_path) = CString::new(path.to_string_lossy().as_ref()) else {
+            return (false, "探针路径里有 NUL，无法传给 dlopen。".to_string());
+        };
+        let handle = unsafe { ffi::dlopen(c_path.as_ptr(), ffi::RTLD_NOW) };
+        if handle.is_null() {
+            let message = unsafe { CStr::from_ptr(ffi::dlerror()) }
+                .to_string_lossy()
+                .to_string();
+            return (false, format!("dlopen 被拒：{message}"));
+        }
+        let symbol = CString::new("uncompress").map(|name| unsafe { ffi::dlsym(handle, name.as_ptr()) });
+        unsafe { ffi::dlclose(handle) };
+        match symbol {
+            Ok(pointer) if !pointer.is_null() => (
+                true,
+                "可以从应用私有目录 dlopen 共享库：进程内起 JVM 这条路 linker 没堵。".to_string(),
+            ),
+            Ok(_) => (false, "库加载了但取不到符号，linker 可能只放行了部分路径。".to_string()),
+            Err(_) => (false, "符号名里有 NUL，探针没测成。".to_string()),
+        }
+    })(&target);
+    let _ = fs::remove_file(&target);
+    outcome
+}
+
+#[cfg(not(target_os = "android"))]
+fn dlopen_probe(_dir: &Path) -> (bool, String) {
+    (false, "桌面端不做这个探针。".to_string())
+}
+
 #[cfg(target_os = "android")]
 mod android {
     use jni::objects::JString;
@@ -248,6 +319,7 @@ pub fn probe(app: &tauri::AppHandle) -> Result<DeviceProbe, String> {
     } else {
         (false, "桌面端不做这个探针。".to_string())
     };
+    let (dlopen_ok, dlopen_detail) = dlopen_probe(&dir);
     let info = android::collect();
     Ok(DeviceProbe {
         android,
@@ -267,6 +339,8 @@ pub fn probe(app: &tauri::AppHandle) -> Result<DeviceProbe, String> {
         selinux: selinux_mode(),
         exec_ok,
         exec_detail,
+        dlopen_ok,
+        dlopen_detail,
     })
 }
 

@@ -98,7 +98,10 @@ mod ffi {
 
     #[link(name = "android")]
     extern "C" {
-        pub fn ANativeWindow_from_surface(env: *mut c_void, surface: *mut c_void) -> *mut c_void;
+        /// 驼峰不是笔误：`android/native_window_jni.h` 里就叫 `ANativeWindow_fromSurface`。
+        /// 写成下划线版本照样链接得过（NDK stub 里有的话）或至少编译得过，但真机上
+        /// `System.loadLibrary` 会直接 `cannot locate symbol` —— 整个启动器一个字节都起不来。
+        pub fn ANativeWindow_fromSurface(env: *mut c_void, surface: *mut c_void) -> *mut c_void;
         pub fn ANativeWindow_release(window: *mut c_void);
     }
 }
@@ -197,12 +200,12 @@ pub unsafe extern "system" fn Java_com_aurora_launcher_MinecraftActivity_nativeS
         set_report("surfaceCreated 收到空 Surface".into());
         return;
     }
-    let raw = ffi::ANativeWindow_from_surface(
+    let raw = ffi::ANativeWindow_fromSurface(
         env.get_native_interface() as *mut std::ffi::c_void,
         surface.as_raw() as *mut std::ffi::c_void,
     );
     if raw.is_null() {
-        set_report("ANativeWindow_from_surface 返回空指针".into());
+        set_report("ANativeWindow_fromSurface 拿不到窗口（Surface 无效）".into());
         return;
     }
     stop_current();

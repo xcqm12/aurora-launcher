@@ -2468,12 +2468,21 @@ function CompatPanel({
       {probe && (
         <div className="content-toolbar">
           <span className="content-hint">{probeSummary(probe)}</span>
+          <span className={`pill mini compat-${probe.dlopenOk ? "ready" : "risky"}`}>
+            {probe.dlopenOk ? "可进程内起 JVM" : "进程内 JVM 受限"}
+          </span>
           <span className={`pill mini compat-${probe.execOk ? "ready" : "risky"}`}>
-            {probe.execOk ? "可自带运行层" : "自带运行层受限"}
+            {probe.execOk ? "可执行自带程序" : "exec 受限"}
           </span>
         </div>
       )}
-      {probe && <p className="security-note">{probe.execDetail}</p>}
+      {probe && (
+        <p className="security-note">
+          {probe.dlopenDetail}
+          <br />
+          {probe.execDetail}
+        </p>
+      )}
       <div className="content-toolbar">
         <span className="content-hint">
           {reports === null

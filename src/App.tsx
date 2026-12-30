@@ -1770,6 +1770,31 @@ function MultiplayerCard({ onNotice }: { onNotice: (message: string) => void }) 
   );
 }
 
+/// 手机端进游戏要靠外部运行层：Aurora 是 MIT，FCL / Zalith / Amethyst 都是 copyleft，
+/// 内嵌或 fork 会把 APK 变成 GPL，所以这里只写「装哪个、文件在哪、怎么导入」。
+function RuntimeGuide() {
+  return (
+    <div className="content-panel">
+      <div className="content-toolbar">
+        <span className="eyebrow">ANDROID RUNTIME</span>
+        <span className="pill mini compat-risky">需外部运行层</span>
+      </div>
+      <p className="security-note">
+        进程内起 JVM 已经通过自测，但渲染 Surface 还没接上，所以现在仍要把 <b>.mrpack</b> 交给手机上的运行层。
+        <br />
+        <b>FCL</b> —— 界面最接近桌面端，GPL，有 32 位包，Redmi 9A 这类机器可用。
+        <br />
+        <b>Zalith</b> —— FCL 的社区分支，GPL，更新更勤，同样支持 32 位。
+        <br />
+        <b>Amethyst</b> —— 已归档的 Pojav Launcher 的后继维护版，LGPL。
+        <br />
+        用法：在实例上点「交给手机运行层」，包会同时写进 <b>下载/Aurora/</b>；装好运行层后在它的整合包导入页选这个文件。
+        触屏虚拟按键要装在运行层里（TouchController 模组），启动器无法替它注入。
+      </p>
+    </div>
+  );
+}
+
 function Instances({
   instances,
   activeId,
@@ -1833,7 +1858,11 @@ function Instances({
     setBusy(instance.id);
     try {
       const result = await api.handoffInstancePack(instance.id);
-      onNotice(`已交给手机运行层：${result.message}（${result.files} 个文件，${formatSize(result.size)}）`);
+      onNotice(
+        result.launched
+          ? `已交给手机运行层：${result.message}（${result.files} 个文件，${formatSize(result.size)}）`
+          : `${result.message}（${result.files} 个文件，${formatSize(result.size)}）`,
+      );
     } catch (error) {
       onNotice(String(error));
     } finally {
@@ -1856,6 +1885,8 @@ function Instances({
           <Plus size={17} /> 新建实例
         </button>
       </section>
+
+      {isAndroid && <RuntimeGuide />}
 
       {instances.length === 0 ? (
         <div className="empty-state">
@@ -2421,7 +2452,7 @@ function InstanceManager({
               </div>
               <p className="security-note">
                 {isAndroid
-                  ? "Aurora 是 MIT，FCL / Zalith / Amethyst 都是 GPL / LGPL，不能内嵌进 APK，所以这里只「导出 + 交接」：打包成 .mrpack 后用系统 ACTION_VIEW 交给你已装的运行层导入。触屏虚拟按键要注入到运行层自己的渲染 Surface，请在运行层里装 TouchController 模组。手机端从系统文件选择器导入整合包还没接上。"
+                  ? "Aurora 是 MIT，FCL / Zalith / Amethyst 都是 GPL / LGPL，不能内嵌进 APK，所以这里只「导出 + 交接」：打包成 .mrpack 后用系统 ACTION_VIEW 交给已装的运行层，同时在「下载/Aurora/」留一份，手机里没装运行层时也能手动导入。触屏虚拟按键要注入到运行层自己的渲染 Surface，请在运行层里装 TouchController 模组。"
                   : "支持 .mrpack 与 CurseForge zip 导入；导出为 .mrpack，本地 mod 放入 overrides/mods。世界的导入/备份在「存档」页。"}
               </p>
             </section>

@@ -53,13 +53,54 @@ pub fn slug(name: &str) -> String {
     }
 }
 
-fn describe(share: Result<(), String>, file_name: &str) -> (bool, String) {
+/// 候选 mimeType：Modrinth 官方类型 → 历史别名 → zip（部分运行层只登记了压缩包）。
+#[cfg(target_os = "android")]
+const MRPACK_MIMES: [&str; 3] = [
+    "application/x-modrinth-modpack",
+    "application/x-mrpack",
+    "application/zip",
+];
+
+/// 共享目录里的相对位置，运行层的文件选择页按这个路径找。
+#[cfg(target_os = "android")]
+const SHARED_SUBDIR: &str = "Aurora/";
+
+/// 交接的两条出路：系统里有人认领，或者根本没有运行层。
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+enum Handoff {
+    /// `startActivity` 已发出；`mime` 是命中的类型，`saved` 表示共享下载目录那份有没有写成。
+    Launched(&'static str, bool),
+    /// 没有任何 App 认领 `.mrpack`；`Err` 是写共享目录失败的原因。
+    NoRuntime(Result<(), String>),
+}
+
+fn describe(share: Handoff, file_name: &str) -> (bool, String) {
     match share {
-        Ok(()) => (
+        Handoff::Launched(mime, saved) => (
             true,
-            format!("已交给系统选择运行层，挑 FCL / Zalith / Amethyst 后在导入页确认 {file_name}"),
+            if saved {
+                format!(
+                    "已交给系统选择运行层（{mime}），挑 FCL / Zalith / Amethyst 后在导入页确认 {file_name}；\
+                     列表里没有就在运行层的整合包导入页手动选「下载/Aurora/{file_name}」"
+                )
+            } else {
+                format!(
+                    "已交给系统选择运行层（{mime}），挑 FCL / Zalith / Amethyst 后在导入页确认 {file_name}；\
+                     共享下载目录那份没写成，列表里没有就重新导出一次"
+                )
+            },
         ),
-        Err(e) => (false, format!("整合包已导出，但交接没成功：{e}")),
+        Handoff::NoRuntime(Ok(())) => (
+            false,
+            format!(
+                "手机里还没有能接收 .mrpack 的运行层。已把包写到「下载/Aurora/{file_name}」，\
+                 装好 FCL / Zalith / Amethyst 后在它的整合包导入页选这个文件"
+            ),
+        ),
+        Handoff::NoRuntime(Err(e)) => (
+            false,
+            format!("手机里还没有能接收 .mrpack 的运行层，也没能写进共享下载目录（{e}）；先装 FCL / Zalith / Amethyst 再点一次"),
+        ),
     }
 }
 
@@ -69,10 +110,7 @@ pub fn export_and_share(app: tauri::AppHandle, instance_id: String) -> Result<Ha
     let file_name = format!("{}.mrpack", slug(&name));
     let target = handoff_dir(&app)?.join(&file_name);
     let summary = crate::packs::export_pack_to(app.clone(), instance_id, target.display().to_string())?;
-    let (launched, message) = describe(
-        share_file(&summary.path, "application/x-mrpack", "用哪个运行层打开"),
-        &file_name,
-    );
+    let (launched, message) = describe(share_file(&summary.path, "用哪个运行层打开")?, &file_name);
     Ok(HandoffResult {
         path: summary.path,
         name,
@@ -95,7 +133,7 @@ pub fn share_existing(path: String) -> Result<HandoffResult, String> {
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default();
     let (launched, message) = describe(
-        share_file(&path, "application/x-mrpack", "用哪个运行层打开"),
+        share_file(&path, "用哪个运行层打开")?,
         &file
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
@@ -112,13 +150,216 @@ pub fn share_existing(path: String) -> Result<HandoffResult, String> {
 }
 
 #[cfg(not(target_os = "android"))]
-fn share_file(_path: &str, _mime: &str, _title: &str) -> Result<(), String> {
+fn share_file(_path: &str, _title: &str) -> Result<Handoff, String> {
     Err("桌面端没有外部运行层可交接，请直接用「导出整合包」拿到 .mrpack 再导入".into())
 }
 
+/// Java 侧异常会一直挂着，后续每个 JNI 调用都连坐失败，报错前必须先读走并清掉。
 #[cfg(target_os = "android")]
-fn share_file(path: &str, mime: &str, title: &str) -> Result<(), String> {
-    use jni::objects::{JObject, JString, JValue};
+macro_rules! j {
+    ($env:expr, $expr:expr, $what:expr) => {
+        match $expr {
+            Ok(value) => value,
+            Err(err) => {
+                let detail = take_exception($env);
+                return Err(if detail.is_empty() {
+                    format!("{}：{}", $what, err)
+                } else {
+                    format!("{}：{} / {}", $what, err, detail)
+                });
+            }
+        }
+    };
+}
+
+/// 有多少 App 声明能接这个 Intent；0 就是手机里没装运行层。
+#[cfg(target_os = "android")]
+fn resolver_count(
+    env: &mut jni::JNIEnv<'_>,
+    context: &jni::objects::JObject<'_>,
+    intent: &jni::objects::JObject<'_>,
+) -> Result<i32, String> {
+    use jni::objects::{JObject, JValue};
+
+    let svc = j!(env, env.new_string("package"), "构造 SERVICE 名");
+    let pm_value = j!(
+        env,
+        env.call_method(
+            context,
+            "getSystemService",
+            "(Ljava/lang/String;)Ljava/lang/Object;",
+            &[JValue::Object(svc.as_ref())],
+        ),
+        "getSystemService(package)"
+    );
+    let pm: JObject = j!(env, pm_value.l(), "PackageManager 取值");
+    if pm.is_null() {
+        return Err("拿不到 PackageManager".into());
+    }
+    let list_value = j!(
+        env,
+        env.call_method(
+            &pm,
+            "queryIntentActivities",
+            "(Landroid/content/Intent;I)Ljava/util/List;",
+            &[JValue::Object(intent), JValue::Int(0)],
+        ),
+        "queryIntentActivities"
+    );
+    let list: JObject = j!(env, list_value.l(), "List 取值");
+    if list.is_null() {
+        return Ok(0);
+    }
+    let size = j!(env, env.call_method(&list, "size", "()I", &[]), "List.size");
+    let n = j!(env, size.i(), "List.size 取值");
+    Ok(n)
+}
+
+/// 往共享下载目录写一份：运行层的文件选择页只认真实文件，不认 `content://`。
+///
+/// 走 MediaStore 而不是直接写路径——Android 10 起分区存储生效，公共目录只能由 MediaStore
+/// 代发，好处是不需要任何存储权限。
+#[cfg(target_os = "android")]
+fn save_to_downloads(
+    env: &mut jni::JNIEnv<'_>,
+    context: &jni::objects::JObject<'_>,
+    path: &str,
+    display_name: &str,
+) -> Result<(), String> {
+    use jni::objects::{JObject, JValue};
+
+    let sdk_field = j!(
+        env,
+        env.get_static_field("android/os/Build$VERSION", "SDK_INT", "I"),
+        "读 SDK_INT"
+    );
+    let sdk = j!(env, sdk_field.i(), "SDK_INT 取值");
+    if sdk < 29 {
+        return Err("Android 10 以下写不进共享下载目录".into());
+    }
+
+    let values = j!(env, env.new_object("android/content/ContentValues", "()V", &[]), "new ContentValues");
+    for (key, value) in [
+        ("_display_name", display_name),
+        ("mime_type", "application/x-modrinth-modpack"),
+        ("relative_path", SHARED_SUBDIR),
+    ] {
+        let k = j!(env, env.new_string(key), "构造列名");
+        let v = j!(env, env.new_string(value), "构造列值");
+        j!(
+            env,
+            env.call_method(
+                &values,
+                "put",
+                "(Ljava/lang/String;Ljava/lang/String;)Z",
+                &[JValue::Object(k.as_ref()), JValue::Object(v.as_ref())],
+            ),
+            "ContentValues.put"
+        );
+    }
+
+    let base_value = j!(
+        env,
+        env.get_static_field(
+            "android/provider/MediaStore$Downloads",
+            "EXTERNAL_CONTENT_URI",
+            "Landroid/net/Uri;",
+        ),
+        "读 MediaStore.Downloads"
+    );
+    let base: JObject = j!(env, base_value.l(), "Downloads Uri 取值");
+    let resolver_value = j!(
+        env,
+        env.call_method(context, "getContentResolver", "()Landroid/content/ContentResolver;", &[]),
+        "getContentResolver"
+    );
+    let resolver: JObject = j!(env, resolver_value.l(), "ContentResolver 取值");
+    let target_value = j!(
+        env,
+        env.call_method(
+            &resolver,
+            "insert",
+            "(Landroid/net/Uri;Landroid/content/ContentValues;)Landroid/net/Uri;",
+            &[JValue::Object(&base), JValue::Object(&values)],
+        ),
+        "MediaStore.insert"
+    );
+    let target: JObject = j!(env, target_value.l(), "insert 返回的 Uri 取值");
+    if target.is_null() {
+        return Err("MediaStore.insert 返回空 Uri".into());
+    }
+
+    let mode = j!(env, env.new_string("w"), "构造写入模式");
+    let pfd_value = j!(
+        env,
+        env.call_method(
+            &resolver,
+            "openOutputStream",
+            "(Landroid/net/Uri;Ljava/lang/String;)Landroid/os/ParcelFileDescriptor;",
+            &[JValue::Object(&target), JValue::Object(mode.as_ref())],
+        ),
+        "openOutputStream"
+    );
+    let pfd: JObject = j!(env, pfd_value.l(), "ParcelFileDescriptor 取值");
+    let fd_value = j!(
+        env,
+        env.call_method(&pfd, "getFileDescriptor", "()Ljava/io/FileDescriptor;", &[]),
+        "getFileDescriptor"
+    );
+    let fd: JObject = j!(env, fd_value.l(), "FileDescriptor 取值");
+    let out = j!(
+        env,
+        env.new_object(
+            "java/io/FileOutputStream",
+            "(Ljava/io/FileDescriptor;)V",
+            &[JValue::Object(&fd)],
+        ),
+        "new FileOutputStream"
+    );
+
+    let bytes = std::fs::read(path).map_err(|e| format!("读整合包失败：{e}"))?;
+    let mut written = 0usize;
+    while written < bytes.len() {
+        let end = (written + 512 * 1024).min(bytes.len());
+        let chunk = j!(env, env.byte_array_from_slice(&bytes[written..end]), "构造写入块");
+        j!(
+            env,
+            env.call_method(&out, "write", "([B)V", &[JValue::Object(chunk.as_ref())]),
+            "FileOutputStream.write"
+        );
+        written = end;
+    }
+    j!(env, env.call_method(&out, "close", "()V", &[]), "关闭输出流");
+    Ok(())
+}
+
+/// FileProvider 的 authority 是 `${applicationId}.fileprovider`，只能问运行时。
+#[cfg(target_os = "android")]
+fn fileprovider_authority<'a>(
+    env: &mut jni::JNIEnv<'a>,
+    context: &jni::objects::JObject<'_>,
+) -> Result<jni::objects::JObject<'a>, String> {
+    use jni::objects::{JObject, JString};
+
+    let pkg_value = j!(
+        env,
+        env.call_method(context, "getPackageName", "()Ljava/lang/String;", &[]),
+        "getPackageName"
+    );
+    let pkg: JObject = j!(env, pkg_value.l(), "getPackageName 取值");
+    let pkg_ref: &JString = (&pkg).into();
+    let pkg_text = String::from(j!(env, env.get_string(pkg_ref), "读包名"));
+    let authority = j!(
+        env,
+        env.new_string(format!("{pkg_text}.fileprovider")),
+        "构造 FileProvider authority"
+    );
+    Ok(authority.into())
+}
+
+#[cfg(target_os = "android")]
+fn share_file(path: &str, title: &str) -> Result<Handoff, String> {
+    use jni::objects::{JObject, JValue};
     use jni::sys::jobject;
 
     // tao 在 ANativeActivity_onCreate 里把 JavaVM + Application Context 存进 ndk-context。
@@ -129,72 +370,40 @@ fn share_file(path: &str, mime: &str, title: &str) -> Result<(), String> {
         .map_err(|e| format!("无法附着 JVM 线程：{e}"))?;
     let env = &mut *guard;
 
-    // Java 侧异常会一直挂着，后续每个 JNI 调用都连坐失败，报错前必须先读走并清掉。
-    macro_rules! java {
-        ($expr:expr, $what:expr) => {
-            match $expr {
-                Ok(value) => value,
-                Err(err) => {
-                    let detail = take_exception(env);
-                    return Err(if detail.is_empty() {
-                        format!("{}：{}", $what, err)
-                    } else {
-                        format!("{}：{} / {}", $what, err, detail)
-                    });
-                }
-            }
-        };
-    }
-
     let context = unsafe { JObject::from_raw(ctx.context() as jobject) };
     if context.is_null() {
         return Err("Android Context 还没就绪".into());
     }
 
-    let authority = {
-        let pkg = java!(
-            java!(
-                env.call_method(&context, "getPackageName", "()Ljava/lang/String;", &[]),
-                "getPackageName"
-            )
-            .l(),
-            "getPackageName 取值"
-        );
-        let pkg_ref: &JString = (&pkg).into();
-        let pkg_text = String::from(java!(env.get_string(pkg_ref), "读包名"));
-        java!(
-            env.new_string(format!("{pkg_text}.fileprovider")),
-            "构造 FileProvider authority"
-        )
-    };
-    let file_arg = java!(env.new_string(path), "构造 File 路径");
-    let file = java!(
+    let authority = fileprovider_authority(env, &context)?;
+    let file_arg = j!(env, env.new_string(path), "构造 File 路径");
+    let file = j!(
+        env,
         env.new_object("java/io/File", "(Ljava/lang/String;)V", &[JValue::Object(file_arg.as_ref())]),
         "new File"
     );
-    let uri = java!(
-        java!(
-            env.call_static_method(
-                "androidx/core/content/FileProvider",
-                "getUriForFile",
-                "(Landroid/content/Context;Ljava/lang/String;Ljava/io/File;)Landroid/net/Uri;",
-                &[
-                    JValue::Object(&context),
-                    JValue::Object(authority.as_ref()),
-                    JValue::Object(&file),
-                ],
-            ),
-            "FileProvider.getUriForFile"
-        )
-        .l(),
-        "Uri 取值"
+    let uri_value = j!(
+        env,
+        env.call_static_method(
+            "androidx/core/content/FileProvider",
+            "getUriForFile",
+            "(Landroid/content/Context;Ljava/lang/String;Ljava/io/File;)Landroid/net/Uri;",
+            &[
+                JValue::Object(&context),
+                JValue::Object(&authority),
+                JValue::Object(&file),
+            ],
+        ),
+        "FileProvider.getUriForFile"
     );
+    let uri: JObject = j!(env, uri_value.l(), "Uri 取值");
     if uri.is_null() {
         return Err("FileProvider 返回空 Uri：文件不在 cache-path 允许的目录里".into());
     }
 
-    let action = java!(env.new_string("android.intent.action.VIEW"), "构造 action");
-    let intent = java!(
+    let action = j!(env, env.new_string("android.intent.action.VIEW"), "构造 action");
+    let intent = j!(
+        env,
         env.new_object(
             "android/content/Intent",
             "(Ljava/lang/String;)V",
@@ -202,45 +411,61 @@ fn share_file(path: &str, mime: &str, title: &str) -> Result<(), String> {
         ),
         "new Intent(ACTION_VIEW)"
     );
-    let mime_arg = java!(env.new_string(mime), "构造 mimeType");
-    java!(
-        env.call_method(
-            &intent,
-            "setDataAndType",
-            "(Landroid/net/Uri;Ljava/lang/String;)Landroid/content/Intent;",
-            &[JValue::Object(&uri), JValue::Object(mime_arg.as_ref())],
-        ),
-        "Intent.setDataAndType"
-    );
-    java!(
-        env.call_method(
-            &intent,
-            "addFlags",
-            "(I)Landroid/content/Intent;",
-            &[JValue::Int(0x0000_0001)],
-        ),
+    // 读权限挂在 Intent 上，运行层才拿得到 content://。
+    j!(
+        env,
+        env.call_method(&intent, "addFlags", "(I)Landroid/content/Intent;", &[JValue::Int(0x0000_0001)]),
         "Intent.addFlags(GRANT_READ)"
     );
 
-    let title_arg = java!(env.new_string(title), "构造选择面板标题");
-    let chooser = java!(
-        java!(
-            env.call_static_method(
-                "android/content/Intent",
-                "createChooser",
-                "(Landroid/content/Intent;Ljava/lang/CharSequence;)Landroid/content/Intent;",
-                &[JValue::Object(&intent), JValue::Object(title_arg.as_ref())],
+    let mut picked: Option<&'static str> = None;
+    for mime in MRPACK_MIMES {
+        let mime_arg = j!(env, env.new_string(mime), "构造 mimeType");
+        j!(
+            env,
+            env.call_method(
+                &intent,
+                "setDataAndType",
+                "(Landroid/net/Uri;Ljava/lang/String;)Landroid/content/Intent;",
+                &[JValue::Object(&uri), JValue::Object(mime_arg.as_ref())],
             ),
-            "Intent.createChooser"
-        )
-        .l(),
-        "chooser 取值"
+            "Intent.setDataAndType"
+        );
+        if resolver_count(env, &context, &intent)? > 0 {
+            picked = Some(mime);
+            break;
+        }
+    }
+
+    let file_name = std::path::Path::new(path)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let saved = save_to_downloads(env, &context, path, &file_name);
+    let mime = match picked {
+        Some(mime) => mime,
+        // 零命中时系统弹窗只会显示「没有应用可执行此操作」，不如自己说清楚缺什么。
+        None => return Ok(Handoff::NoRuntime(saved)),
+    };
+
+    let title_arg = j!(env, env.new_string(title), "构造选择面板标题");
+    let chooser_value = j!(
+        env,
+        env.call_static_method(
+            "android/content/Intent",
+            "createChooser",
+            "(Landroid/content/Intent;Ljava/lang/CharSequence;)Landroid/content/Intent;",
+            &[JValue::Object(&intent), JValue::Object(title_arg.as_ref())],
+        ),
+        "Intent.createChooser"
     );
+    let chooser: JObject = j!(env, chooser_value.l(), "chooser 取值");
     if chooser.is_null() {
-        return Err("系统没有能接收 .mrpack 的 App（先装 FCL / Zalith / Amethyst）".into());
+        return Ok(Handoff::NoRuntime(saved));
     }
     // 交出去的是 Application Context，Android 要求它启动 Activity 必须带 NEW_TASK。
-    java!(
+    j!(
+        env,
         env.call_method(
             &chooser,
             "addFlags",
@@ -249,18 +474,13 @@ fn share_file(path: &str, mime: &str, title: &str) -> Result<(), String> {
         ),
         "chooser.addFlags(NEW_TASK)"
     );
-    java!(
-        env.call_method(
-            &context,
-            "startActivity",
-            "(Landroid/content/Intent;)V",
-            &[JValue::Object(&chooser)],
-        ),
+    j!(
+        env,
+        env.call_method(&context, "startActivity", "(Landroid/content/Intent;)V", &[JValue::Object(&chooser)]),
         "startActivity"
     );
-    Ok(())
+    Ok(Handoff::Launched(mime, saved.is_ok()))
 }
-
 /// 把挂起的 Java 异常读成一行文字并清除；没有异常时返回空串。
 #[cfg(target_os = "android")]
 pub(crate) fn take_exception(env: &mut jni::JNIEnv<'_>) -> String {
@@ -285,7 +505,30 @@ pub(crate) fn take_exception(env: &mut jni::JNIEnv<'_>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::slug;
+    use super::{describe, slug, Handoff};
+
+    #[test]
+    fn no_runtime_names_the_shared_folder_and_stays_unlaunched() {
+        let (launched, message) = describe(Handoff::NoRuntime(Ok(())), "我的新世界.mrpack");
+        assert!(!launched, "没装运行层时不能谎称已交接");
+        assert!(message.contains("下载/Aurora/我的新世界.mrpack"), "{message}");
+        assert!(message.contains("FCL"), "{message}");
+
+        let (launched, message) = describe(Handoff::NoRuntime(Err("Android 9 不支持".into())), "a.mrpack");
+        assert!(!launched);
+        assert!(message.contains("Android 9 不支持"), "{message}");
+    }
+
+    #[test]
+    fn launched_only_when_the_chooser_actually_went_out() {
+        let (launched, message) = describe(Handoff::Launched("application/x-modrinth-modpack", true), "a.mrpack");
+        assert!(launched);
+        assert!(message.contains("application/x-modrinth-modpack"), "{message}");
+        assert!(message.contains("下载/Aurora/a.mrpack"), "{message}");
+
+        let (_, message) = describe(Handoff::Launched("application/zip", false), "a.mrpack");
+        assert!(!message.contains("下载/Aurora/a.mrpack"), "没写成共享目录就不该指那条路：{message}");
+    }
 
     #[test]
     fn slug_keeps_readable_names() {

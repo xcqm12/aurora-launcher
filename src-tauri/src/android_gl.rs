@@ -146,6 +146,24 @@ static STOP: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 #[cfg(target_os = "android")]
 static REPORT: Mutex<String> = Mutex::new(String::new());
 
+/// 排在「Surface 已就绪、EGL 已 current」那条线程上跑的活儿（进程内启动游戏）。
+/// 游戏必须在这条线程上调 `eglMakeCurrent` 之后启动，所以队列只有渲染线程自己取。
+#[cfg(target_os = "android")]
+static PENDING: Mutex<Option<Box<dyn FnOnce() -> String + Send>>> = Mutex::new(None);
+
+#[cfg(target_os = "android")]
+fn pending_job() -> Option<Box<dyn FnOnce() -> String + Send>> {
+    PENDING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+}
+
+#[cfg(target_os = "android")]
+fn clear_pending() {
+    *PENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+}
+
 #[cfg(target_os = "android")]
 fn set_report(text: String) {
     let mut slot = REPORT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -410,6 +428,23 @@ fn render_probe(window: Window, stop: Arc<AtomicBool>) {
     let version = gl_text(ffi::GL_VERSION);
     let renderer = gl_text(ffi::GL_RENDERER);
 
+    // 排了队就先办正事：这条线程已经 EGL current，进程内启动游戏要的前提到这一步才算齐。
+    if let Some(job) = pending_job() {
+        // 活儿是同步的，跑完才拆上下文——游戏自己会留着这个 current。
+        let outcome = job();
+        set_report(format!(
+            "EGL {major}.{minor} · {version} · {renderer} · 输出 {w}x{h} · {outcome}"
+        ));
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        unsafe {
+            ffi::eglMakeCurrent(dpy, std::ptr::null_mut(), std::ptr::null_mut(), ffi::EGL_NO_CONTEXT);
+            ffi::eglDestroySurface(dpy, surface);
+            ffi::eglDestroyContext(dpy, ctx);
+            ffi::eglTerminate(dpy);
+        }
+        return;
+    }
+
     // 三帧不同颜色：截图能分辨「黑屏（没画）」和「画了但没上屏」。
     const FRAMES: [(f32, f32, f32); 3] = [(0.10, 0.72, 0.55), (0.94, 0.55, 0.13), (0.20, 0.42, 0.92)];
     let mut drawn = 0usize;
@@ -477,7 +512,7 @@ pub fn gl_probe_status() -> String {
 
 /// 起 `MinecraftActivity`，走的是和交接一样的 ndk-context + `startActivity` 链路。
 #[cfg(target_os = "android")]
-pub fn start_gl_probe() -> Result<String, String> {
+fn launch_activity() -> Result<String, String> {
     use jni::objects::{JObject, JValue};
     use jni::sys::jobject;
 
@@ -528,7 +563,30 @@ pub fn start_gl_probe() -> Result<String, String> {
         &[JValue::Object(&intent)],
     )
     .map_err(|e| e.to_string())?;
-    Ok("已打开渲染探测页，等两秒再点一次看结论".into())
+    Ok("已打开 Surface 页".into())
+}
+
+/// 单纯画三帧的探测入口。先清队列，免得把上一次没跑成的启动任务捎带上。
+#[cfg(target_os = "android")]
+pub fn start_gl_probe() -> Result<String, String> {
+    clear_pending();
+    launch_activity()
+}
+
+/// 把「启动游戏」这件活儿排到 Surface 线程上执行：那条线程的 EGL 上下文已经 current，
+/// 游戏里 GLFW 之外的一切 GL 调用都要求在这个前提下发生。
+/// 活儿同步跑完，返回值就是给人看的那句话（写进 REPORT，不用翻 logcat）。
+#[cfg(target_os = "android")]
+pub(crate) fn boot_on_surface<F>(job: F) -> Result<String, String>
+where
+    F: FnOnce() -> String + Send + 'static,
+{
+    *PENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Box::new(job));
+    if let Err(error) = launch_activity() {
+        clear_pending();
+        return Err(error);
+    }
+    Ok("已打开进程内启动页，Surface 就绪后自动开始".into())
 }
 
 #[cfg(not(target_os = "android"))]

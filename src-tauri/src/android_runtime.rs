@@ -286,6 +286,21 @@ fn release_os_arch(path: &Path) -> Option<String> {
     None
 }
 
+/// 已装好的自带运行层的 java 目录。没装时把原因带回去，启动机器就能说清「先装运行层」
+/// 而不是抛一个看不懂的 JNI 错误。
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn installed_java_home(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let root = runtime_root(app)?;
+    let Some(entry) = read_marker(&root) else {
+        return Err("还没装自带运行层，先在 ANDROID RUNTIME 卡片点「安装运行层」".to_string());
+    };
+    let java_home = install_dir(&root, &entry).join("java");
+    if !java_home.is_dir() {
+        return Err(format!("运行层目录不见了：{}", java_home.display()));
+    }
+    Ok(java_home)
+}
+
 fn read_marker(root: &Path) -> Option<IndexEntry> {
     let text = fs::read_to_string(marker_path(root)).ok()?;
     serde_json::from_str::<IndexEntry>(&text).ok()
@@ -531,7 +546,10 @@ fn heap_mib() -> u64 {
 /// 起（或复用）进程内 JVM。`java_home` 必须是解包目录下的 `java`，libjvm 会从自己的
 /// 加载路径反推它，所以这个值只用于显式覆盖 `-Djava.home`。
 #[cfg(target_os = "android")]
-fn ensure_jvm(java_home: &Path, extra_opts: &[String]) -> Result<&'static jni::JavaVM, String> {
+pub(crate) fn ensure_jvm(
+    java_home: &Path,
+    extra_opts: &[String],
+) -> Result<&'static jni::JavaVM, String> {
     // 只缓存成功。OnceLock 里存 Err 会把第一次失败（运行层没装、架构不符、
     // flags 写错）永久钉死，之后修好了也起不来，只能杀进程。
     if let Some(handle) = JVM.get() {
@@ -738,7 +756,7 @@ fn describe_jint(code: i32) -> String {
 
 /// 属性读取失败不致命，但必须能在报告里看出"是取不到值"而不是"值本来为空"。
 #[cfg(target_os = "android")]
-fn property(vm: &jni::JavaVM, key: &str) -> String {
+pub(crate) fn property(vm: &jni::JavaVM, key: &str) -> String {
     let Ok(mut env) = vm.attach_current_thread() else {
         return String::new();
     };

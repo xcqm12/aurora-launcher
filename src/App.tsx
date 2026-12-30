@@ -1800,8 +1800,10 @@ function RuntimeGuide({ onNotice }: { onNotice: (text: string) => void }) {
         <span className="pill mini compat-risky">需外部运行层</span>
       </div>
       <p className="security-note">
-        进程内起 JVM 与渲染 Surface 都已在真机跑通（PowerVR 上 OpenGL ES 3.2、三帧全部上屏），
-        但还没接上真正的游戏启动管线，所以现在仍要把 <b>.mrpack</b> 交给手机上的运行层。
+        进程内起 JVM 与渲染 Surface 都已在真机跑通（PowerVR 上 OpenGL ES 3.2、三帧全部上屏）。
+        实例上的「进程内启动」把 <b>真 classpath → URLClassLoader → Minecraft 的 main</b> 这条链接上了，
+        分阶段结论写进该实例的日志；卡点不在 Rust 侧，而是 LWJGL 没有安卓原生库、也没有桌面 GL 3.3，
+        所以现在真要玩游戏仍要把 <b>.mrpack</b> 交给手机上的运行层。
         <br />
         <b>FCL</b> —— 界面最接近桌面端，GPL，有 32 位包，Redmi 9A 这类机器可用。
         <br />
@@ -1959,15 +1961,25 @@ function Instances({
                 </p>
                 <div className="instance-actions">
                   {isAndroid ? (
-                    <button
-                      className="launch-button"
-                      onClick={() => void handoff(instance)}
-                      disabled={busy === instance.id}
-                      title="打包 .mrpack 并交给已装的外部运行层启动"
-                    >
-                      {busy === instance.id ? <LoaderCircle className="spin" size={15} /> : <Share2 size={15} />}
-                      交给手机运行层
-                    </button>
+                    <>
+                      <button
+                        className="launch-button"
+                        onClick={() => void handoff(instance)}
+                        disabled={busy === instance.id}
+                        title="打包 .mrpack 并交给已装的外部运行层启动"
+                      >
+                        {busy === instance.id ? <LoaderCircle className="spin" size={15} /> : <Share2 size={15} />}
+                        交给手机运行层
+                      </button>
+                      <button
+                        className="icon-button"
+                        onClick={() => void launch(instance)}
+                        disabled={busy === instance.id}
+                        title="在启动器进程里起 JVM 直接跑这个游戏版本：真 classpath → URLClassLoader → main，分阶段结论写进实例日志"
+                      >
+                        <Flame size={15} /> 进程内启动
+                      </button>
+                    </>
                   ) : (
                     <button className="launch-button" onClick={() => void launch(instance)} disabled={busy === instance.id}>
                       {busy === instance.id ? <LoaderCircle className="spin" size={15} /> : <Play size={15} />}

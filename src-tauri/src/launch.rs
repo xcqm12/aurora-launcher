@@ -316,15 +316,35 @@ fn load_version(ctx: &LaunchContext, id: &str, depth: usize) -> Result<VersionJs
     Ok(version)
 }
 
+/// Mojang 的 rules 只认 windows / osx / linux 三个 os.name。以前这里硬编码 windows：
+/// 桌面端没错，但安卓的 JVM 把 os.name 报成 Linux，只有 linux allow 规则的库会被判掉，
+/// classpath 直接少一截，报出来的错像是「游戏坏了」而不是「我们算错了规则」。
+fn host_os_name() -> &'static str {
+    match std::env::consts::OS {
+        "android" => "linux",
+        "macos" => "osx",
+        other => other,
+    }
+}
+
+/// 规则里的 `os.arch` 只有 `x86_64` 这一个值，含义是「要 64 位」。
+fn host_arch_token() -> &'static str {
+    if cfg!(target_pointer_width = "64") {
+        "x86_64"
+    } else {
+        "x86"
+    }
+}
+
 fn rule_matches(rule: &Rule, features: &HashMap<String, bool>) -> bool {
     if let Some(os) = &rule.os {
         if let Some(name) = &os.name {
-            if name != "windows" {
+            if name != host_os_name() {
                 return false;
             }
         }
         if let Some(arch) = &os.arch {
-            if arch != "x86_64" {
+            if arch != host_arch_token() {
                 return false;
             }
         }
@@ -376,7 +396,7 @@ fn collect_args(items: &[Value], features: &HashMap<String, bool>) -> Vec<String
                         .get("os")
                         .and_then(|os| os.get("name"))
                         .and_then(|value| value.as_str())
-                        .map(|name| name == "windows")
+                        .map(|name| name == host_os_name())
                         .unwrap_or(true)
                         && rule
                             .get("features")
@@ -461,8 +481,19 @@ fn library_artifact(library: &Library, classifier: Option<&str>) -> Option<Artif
 }
 
 fn native_classifier(library: &Library) -> Option<String> {
-    let template = library.natives.as_ref()?.get("windows")?;
-    Some(template.replace("${arch}", "64"))
+    native_classifier_at(library, "windows")
+}
+
+/// `${arch}` 在桌面是 64，armv7 的安卓机是 32——写死 64 会让 32 位机器去找
+/// 一个根本不存在的 `natives-macos64` 之类分类器。
+fn native_classifier_at(library: &Library, os_key: &str) -> Option<String> {
+    let template = library.natives.as_ref()?.get(os_key)?;
+    let arch = if cfg!(target_pointer_width = "64") {
+        "64"
+    } else {
+        "32"
+    };
+    Some(template.replace("${arch}", arch))
 }
 
 fn resolve_existing(ctx: &LaunchContext, relative: &str) -> Option<PathBuf> {
@@ -1299,6 +1330,250 @@ fn build_asset_items(parsed: &AssetObjects, assets_root: &Path) -> Vec<DownloadI
         let _ = name;
     }
     items
+}
+
+/// 安卓进程内启动的「只读计划」：把版本 JSON 的 mainClass、真实 classpath、缺的库、
+/// natives 与 Java 要求算出来，一个字节都不下载。
+///
+/// 桌面端的 `prepare` 是「补齐再启动」，手机上第一步要回答的是「这台机器到底缺哪几块」——
+/// 少了安卓原生库这种事，边下载边启动只会把它伪装成游戏崩溃，读不出结论。
+#[derive(Debug, Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AndroidPlan {
+    pub version_id: String,
+    pub main_class: String,
+    /// 版本 JSON 的 javaVersion.majorVersion，缺失时按 17。
+    pub required_java: u32,
+    pub runtime_component: String,
+    pub client_jar: String,
+    /// 绝对路径，只放磁盘上真实存在的那些。
+    pub classpath: Vec<String>,
+    /// 缺的库：maven 坐标（原版 jar 写成「xxx.jar（原版客户端）」）。
+    pub missing: Vec<String>,
+    pub native_jobs: Vec<NativeJob>,
+    /// 这个平台压根没有对应原生包的库（LWJGL 全线都在这里面）。
+    pub missing_natives: Vec<String>,
+    /// natives 用的 os 键：android / linux / none。
+    pub natives_key: String,
+    pub natives_dir: String,
+    pub game_args: Vec<String>,
+    pub asset_index: String,
+    pub assets_ready: bool,
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NativeJob {
+    pub jar: String,
+    pub exclude: Vec<String>,
+}
+
+/// 安卓该按哪个 os 键取 natives。判据是「JSON 里有没有人给 android 留过条目」，
+/// 而不是 cfg!(android)：Pojav 系的加载器要是提供了 android 分类器，这里就自动改用它们。
+fn android_natives_key(libraries: &[Library]) -> &'static str {
+    let has = |key: &str| {
+        libraries
+            .iter()
+            .any(|library| library.natives.as_ref().is_some_and(|n| n.contains_key(key)))
+    };
+    if has("android") {
+        "android"
+    } else if has("linux") {
+        "linux"
+    } else {
+        "none"
+    }
+}
+
+pub(crate) fn plan_android(ctx: &LaunchContext) -> Result<AndroidPlan, String> {
+    let version = load_version(ctx, &ctx.version_id, 0)?;
+    let main_class = version
+        .main_class
+        .clone()
+        .ok_or_else(|| format!("版本 {} 的 JSON 里没有 mainClass", ctx.version_id))?;
+    let required_java = version
+        .java_version
+        .as_ref()
+        .map(|value| value.major_version)
+        .unwrap_or(17);
+    let runtime_component = version
+        .java_version
+        .as_ref()
+        .and_then(|value| value.component.clone())
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| crate::runtime::component_for_major(required_java).to_string());
+    let libraries = version.libraries.clone().unwrap_or_default();
+    let mut plan = AndroidPlan {
+        version_id: ctx.version_id.clone(),
+        main_class,
+        required_java,
+        runtime_component,
+        natives_key: android_natives_key(&libraries).to_string(),
+        natives_dir: ctx
+            .game_dir
+            .join("natives")
+            .join(&ctx.version_id)
+            .display()
+            .to_string(),
+        ..Default::default()
+    };
+
+    let client_jar_id = version
+        .client_jar_id
+        .clone()
+        .unwrap_or_else(|| ctx.version_id.clone());
+    if json_provides_client(&version) {
+        match existing_version_file(ctx, &client_jar_id, &format!("{client_jar_id}.jar")) {
+            Some(path) => plan.client_jar = path.display().to_string(),
+            None => plan
+                .missing
+                .push(format!("{client_jar_id}.jar（原版客户端）")),
+        }
+    }
+
+    let features: HashMap<String, bool> = HashMap::new();
+    for library in libraries {
+        if !rules_allow(&library.rules, &features) {
+            continue;
+        }
+        if let Some(artifact) = library_artifact(&library, None) {
+            let relative = artifact
+                .path
+                .clone()
+                .or_else(|| maven_path(&library.name))
+                .ok_or_else(|| format!("无法解析库路径：{}", library.name))?;
+            match resolve_existing(ctx, &relative) {
+                Some(path) => plan.classpath.push(path.display().to_string()),
+                None => plan.missing.push(library.name.clone()),
+            }
+        }
+        // 没有 android 分类器时退回 linux：只为把「缺哪些 .so」列全，能不能加载由
+        // natives_key != android 那条说明兜着。
+        let classifier = native_classifier_at(&library, &plan.natives_key)
+            .or_else(|| native_classifier_at(&library, "linux"));
+        let Some(classifier) = classifier else { continue };
+        if let Some(artifact) = library_artifact(&library, Some(&classifier)) {
+            let relative = artifact
+                .path
+                .clone()
+                .or_else(|| maven_path(&format!("{}:{classifier}", library.name)))
+                .ok_or_else(|| format!("无法解析 natives 路径：{}", library.name))?;
+            match resolve_existing(ctx, &relative) {
+                Some(path) => plan.native_jobs.push(NativeJob {
+                    jar: path.display().to_string(),
+                    exclude: library
+                        .extract
+                        .as_ref()
+                        .and_then(|value| value.exclude.clone())
+                        .unwrap_or_default(),
+                }),
+                None => plan.missing_natives.push(library.name.clone()),
+            }
+        }
+    }
+
+    plan.asset_index = version
+        .asset_index
+        .as_ref()
+        .map(|value| value.id.clone())
+        .or_else(|| version.assets.clone())
+        .unwrap_or_default();
+    plan.assets_ready = !plan.asset_index.is_empty()
+        && ctx.assets_root
+            .join("indexes")
+            .join(format!("{}.json", plan.asset_index))
+            .exists();
+
+    // classpath 用「:」拼：进程内启动把数组交给 main(String[])，没有 shell 参与，
+    // 而 os.name=Linux 的运行层也只认冒号。
+    let mut entries = Vec::with_capacity(plan.classpath.len() + 1);
+    if json_provides_client(&version) && !plan.client_jar.is_empty() {
+        entries.push(plan.client_jar.clone());
+    }
+    entries.extend(plan.classpath.iter().cloned());
+    let classpath = entries.join(":");
+
+    let mut placeholders: HashMap<&str, String> = HashMap::new();
+    placeholders.insert("auth_player_name", ctx.username.clone());
+    placeholders.insert("version_name", ctx.version_id.clone());
+    placeholders.insert("game_directory", ctx.instance_dir.display().to_string());
+    placeholders.insert("assets_root", ctx.assets_root.display().to_string());
+    placeholders.insert("assets_index_name", plan.asset_index.clone());
+    placeholders.insert("auth_uuid", ctx.uuid.clone());
+    placeholders.insert("auth_access_token", ctx.access_token.clone());
+    placeholders.insert("clientid", ctx.client_id.clone());
+    placeholders.insert("auth_xuid", ctx.xuid.clone());
+    placeholders.insert("user_type", ctx.user_type.clone());
+    placeholders.insert(
+        "version_type",
+        version
+            .version_type
+            .clone()
+            .unwrap_or_else(|| "release".into()),
+    );
+    placeholders.insert("natives_directory", plan.natives_dir.clone());
+    placeholders.insert("launcher_name", "Aurora".into());
+    placeholders.insert("launcher_version", env!("CARGO_PKG_VERSION").into());
+    placeholders.insert("classpath", classpath);
+    placeholders.insert("classpath_separator", ":".into());
+    placeholders.insert("library_directory", ctx.libraries_root.display().to_string());
+    placeholders.insert("user_properties", "{}".into());
+    placeholders.insert("resolution_width", ctx.window_width.to_string());
+    placeholders.insert("resolution_height", ctx.window_height.to_string());
+    if let Some(game_args) = version
+        .arguments
+        .as_ref()
+        .and_then(|value| value.game.as_ref())
+    {
+        for arg in collect_args(game_args, &features) {
+            plan.game_args.push(replace_placeholders(&arg, &placeholders));
+        }
+    } else if let Some(legacy) = &version.minecraft_arguments {
+        for arg in legacy.split_whitespace() {
+            plan.game_args.push(replace_placeholders(arg, &placeholders));
+        }
+    }
+
+    if plan.natives_key != "android" {
+        plan.notes.push(
+            "版本 JSON 没给任何库留 android 原生包，能拿到的只有 glibc 版 linux .so，bionic 加载不了。"
+                .to_string(),
+        );
+    }
+    if !plan.missing.is_empty() {
+        plan.notes.push(format!(
+            "版本没装完整：缺 {} 个库，先在「安装包」页面重装这个游戏版本或加载器。",
+            plan.missing.len()
+        ));
+    }
+    if !plan.assets_ready {
+        plan.notes.push(format!(
+            "资源索引 {} 还没下载，进游戏会先报缺资源。",
+            if plan.asset_index.is_empty() {
+                "未知"
+            } else {
+                &plan.asset_index
+            }
+        ));
+    }
+    Ok(plan)
+}
+
+/// 把计划里的 natives 解压出来。安卓上这一步多半空转（没有 android 包），
+/// 但这条落盘路径要先跑通——将来接自制的 libglfw.so 就靠它。
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn unpack_android_natives(
+    plan: &AndroidPlan,
+    report: &(dyn Fn(&str) + Send + Sync),
+) -> Result<usize, String> {
+    let dir = Path::new(&plan.natives_dir);
+    let mut done = 0usize;
+    for job in &plan.native_jobs {
+        extract_natives(Path::new(&job.jar), dir, &job.exclude, report)?;
+        done += 1;
+    }
+    Ok(done)
 }
 
 pub async fn prepare(
@@ -2308,4 +2583,158 @@ mod tests {
         assert!(args[1].starts_with("-Dauthlibinjector.yggdrasil.prefetched="));
         assert!(authlib_args(None).is_empty());
     }
+
+    fn scratch_context(name: &str) -> (PathBuf, LaunchContext) {
+        let root = std::env::temp_dir().join(format!("aurora-plan-{name}"));
+        let _ = fs::remove_dir_all(&root);
+        let game_dir = root.join("game");
+        let instance_dir = root.join("instance");
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::create_dir_all(&instance_dir).unwrap();
+        let context = LaunchContext {
+            instance_dir,
+            game_dir: game_dir.clone(),
+            assets_root: game_dir.join("assets"),
+            libraries_root: game_dir.join("libraries"),
+            shared_root: None,
+            version_id: "26.4.1".into(),
+            java: None,
+            memory_mb: 1024,
+            username: "Steve".into(),
+            uuid: "0".repeat(32),
+            access_token: "0".into(),
+            user_type: "msa".into(),
+            client_id: String::new(),
+            xuid: String::new(),
+            authlib: None,
+            ai_args: Vec::new(),
+            download_source: "official".into(),
+            proxy: String::new(),
+            pipeline: "native".into(),
+            jvm_optimize: false,
+            jvm_gc: "default".into(),
+            extra_jvm_args: String::new(),
+            extra_game_args: String::new(),
+            runtime_root: None,
+            runtime_mode: "auto".into(),
+            window_width: 1280,
+            window_height: 720,
+            fullscreen: false,
+        };
+        (root, context)
+    }
+
+    #[test]
+    fn android_plan_lists_gaps_without_touching_network() {
+        let (root, ctx) = scratch_context("gaps");
+        let version_dir = ctx.game_dir.join("versions").join("26.4.1");
+        fs::create_dir_all(&version_dir).unwrap();
+        fs::write(
+            version_dir.join("26.4.1.json"),
+            r#"{
+              "id": "26.4.1",
+              "mainClass": "net.minecraft.client.main.Main",
+              "javaVersion": { "majorVersion": 25, "component": "java-runtime-epsilon" },
+              "assetIndex": { "id": "26", "url": "https://example.com/26.json" },
+              "arguments": {
+                "game": ["--username", "${auth_player_name}", "--assets", "${assets_index_name}"],
+                "jvm": ["-Xmx1G"]
+              },
+              "libraries": [
+                { "name": "com.example:here:1.0",
+                  "downloads": { "artifact": { "path": "com/example/here/1.0/here-1.0.jar", "url": "https://example.com/a" } } },
+                { "name": "com.example:gone:1.0",
+                  "downloads": { "artifact": { "path": "com/example/gone/1.0/gone-1.0.jar", "url": "https://example.com/b" } } },
+                { "name": "org.lwjgl:lwjgl:3.4.3-mojang",
+                  "natives": { "linux": "natives-linux" },
+                  "downloads": { "classifiers": { "natives-linux": { "path": "org/lwjgl/lwjgl/3.4.3-mojang/lwjgl-3.4.3-mojang-natives-linux.jar", "url": "https://example.com/c" } } } }
+              ],
+              "downloads": { "client": { "path": "net/minecraft/client/26.4.1/client-26.4.1.jar", "url": "https://example.com/client" } }
+            }"#,
+        )
+        .unwrap();
+        // 只把「磁盘上真有」的那一个 jar 放上去，其余必须出现在 missing 里。
+        let here = ctx.libraries_root.join("com/example/here/1.0/here-1.0.jar");
+        fs::create_dir_all(here.parent().unwrap()).unwrap();
+        fs::write(&here, b"jar").unwrap();
+
+        let plan = plan_android(&ctx).unwrap();
+        assert_eq!(plan.main_class, "net.minecraft.client.main.Main");
+        assert_eq!(plan.required_java, 25);
+        assert_eq!(plan.runtime_component, "java-runtime-epsilon");
+        assert_eq!(plan.classpath, vec![here.display().to_string()]);
+        assert!(plan.missing.iter().any(|name| name == "com.example:gone:1.0"));
+        assert!(plan
+            .missing
+            .iter()
+            .any(|name| name.starts_with("26.4.1.jar（原版客户端）")));
+        // Mojang 没提供 android 原生包，只能退到 linux 并把它记成缺口。
+        assert_eq!(plan.natives_key, "linux");
+        assert!(plan.native_jobs.is_empty());
+        assert_eq!(plan.missing_natives, vec!["org.lwjgl:lwjgl:3.4.3-mojang"]);
+        assert!(!plan.assets_ready);
+        assert_eq!(
+            plan.game_args,
+            vec!["--username", "Steve", "--assets", "26"]
+        );
+        assert!(plan
+            .notes
+            .iter()
+            .any(|note| note.contains("android 原生包") && note.contains("bionic")));
+        assert_eq!(unpack_android_natives(&plan, &|_| {}).unwrap(), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn android_plan_joins_classpath_with_colon_and_uses_existing_jars() {
+        let (root, ctx) = scratch_context("colon");
+        let version_dir = ctx.game_dir.join("versions").join("26.4.1");
+        fs::create_dir_all(&version_dir).unwrap();
+        fs::write(version_dir.join("26.4.1.jar"), b"client").unwrap();
+        fs::write(version_dir.join("26.4.1.json"),
+            r#"{
+              "id": "26.4.1",
+              "mainClass": "net.minecraft.client.main.Main",
+              "assets": "26",
+              "arguments": { "game": ["--classpath", "${classpath}", "--sep", "${classpath_separator}"] },
+              "libraries": [
+                { "name": "com.example:here:1.0",
+                  "downloads": { "artifact": { "path": "com/example/here/1.0/here-1.0.jar", "url": "https://example.com/a" } } },
+                { "name": "org.lwjgl:lwjgl:3.4.3-mojang",
+                  "natives": { "android": "natives-android" },
+                  "downloads": { "classifiers": { "natives-android": { "path": "org/lwjgl/lwjgl/3.4.3-mojang/lwjgl-3.4.3-mojang-natives-android.jar", "url": "https://example.com/c" } } } }
+              ],
+              "downloads": { "client": { "path": "net/minecraft/client/26.4.1/client-26.4.1.jar", "url": "https://example.com/client" } }
+            }"#).unwrap();
+        let jar = ctx.libraries_root.join("com/example/here/1.0/here-1.0.jar");
+        fs::create_dir_all(jar.parent().unwrap()).unwrap();
+        fs::write(&jar, b"jar").unwrap();
+        let native = ctx
+            .libraries_root
+            .join("org/lwjgl/lwjgl/3.4.3-mojang/lwjgl-3.4.3-mojang-natives-android.jar");
+        fs::create_dir_all(native.parent().unwrap()).unwrap();
+        // 空 zip（只有中央目录结束记录）：解出 0 个文件，但这条落盘路径必须走通。
+        let mut empty_zip = vec![0u8; 22];
+        empty_zip[..4].copy_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        fs::write(&native, empty_zip).unwrap();
+        fs::create_dir_all(ctx.assets_root.join("indexes")).unwrap();
+        fs::write(ctx.assets_root.join("indexes").join("26.json"), "{}").unwrap();
+
+        let plan = plan_android(&ctx).unwrap();
+        // 加载器给了 android 分类器时不再退回 linux，也不写那条「没有安卓原生库」的提示。
+        assert_eq!(plan.natives_key, "android");
+        assert!(plan.notes.iter().all(|note| !note.contains("bionic")));
+        assert!(plan.assets_ready);
+        let joined = format!("{}:{}", version_dir.join("26.4.1.jar").display(), jar.display());
+        assert_eq!(plan.game_args, vec!["--classpath", &joined, "--sep", ":"]);
+        assert_eq!(plan.native_jobs.len(), 1);
+        assert_eq!(
+            unpack_android_natives(&plan, &|_| {}).unwrap(),
+            1,
+            "natives 解压要落在计划里的目录"
+        );
+        assert!(Path::new(&plan.natives_dir).is_dir());
+        let _ = fs::remove_dir_all(&root);
+    }
 }
+

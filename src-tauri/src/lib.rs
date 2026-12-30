@@ -1,4 +1,5 @@
 mod ai;
+mod android_boot;
 mod android_gl;
 mod android_runtime;
 mod auth;
@@ -6476,6 +6477,101 @@ async fn recover_from_startup_crash(
     }
 }
 
+fn android_boot_log(app: &tauri::AppHandle, state: &LaunchState, instance_id: &str, line: &str) {
+    state.push_log(instance_id, line);
+    // 安卓上 stdout/stderr 会被系统转进 logcat，这条是 adb 侧唯一能逐字读到分阶段结论的通道；
+    // 界面日志面板要翻页，长行读不全。
+    eprintln!("[aurora-boot] {line}");
+    let _ = app.emit(
+        "game-log",
+        GameLogPayload {
+            instance_id: instance_id.to_string(),
+            line: line.to_string(),
+        },
+    );
+}
+
+/// 安卓的进程内启动：真 classpath → URLClassLoader → 在 EGL 已 current 的 Surface 线程上
+/// 反射调 Minecraft 的 `main`。它既不下载也不 exec（APK 里不允许），目的就是把这条链走到
+/// 哪一步、第一次真实报错是什么，原样写进实例日志。
+///
+/// 排队之后必须等：命令线程返回时 Surface 还没建，Java 侧的分阶段结论要过一两秒才落。
+async fn android_launch_in_process(
+    app: &tauri::AppHandle,
+    state: &LaunchState,
+    instance_id: &str,
+    context: launch::LaunchContext,
+) -> Result<String, String> {
+    state.set_status(instance_id, "preparing");
+    let app_clone = app.clone();
+    // 起 JVM 是几十到几百毫秒的 dlopen + 建堆，放到 blocking 线程池里，别占着异步 worker。
+    let attempt = tauri::async_runtime::spawn_blocking(move || {
+        android_boot::attempt(&app_clone, &context)
+    })
+    .await
+    .map_err(|error| format!("启动任务线程中断：{error}"))?;
+    android_boot_log(
+        app,
+        state,
+        instance_id,
+        &format!("【进程内启动·{}】{}", attempt.stage, attempt.message),
+    );
+    if let Some(plan) = attempt.plan.as_ref() {
+        android_boot_log(
+            app,
+            state,
+            instance_id,
+            &format!(
+                "计划：mainClass {} · 要求 Java {} · jar {} 条（缺 {}）· natives 可解压 {} 个（缺原生包 {}）· 游戏参数 {} 个 · 资源 {} · natives 目录 {}",
+                plan.main_class,
+                plan.required_java,
+                plan.classpath.len() + if plan.client_jar.is_empty() { 0 } else { 1 },
+                plan.missing.len(),
+                plan.native_jobs.len(),
+                plan.missing_natives.len(),
+                plan.game_args.len(),
+                if plan.assets_ready { "已就绪" } else { "未下载" },
+                plan.natives_dir,
+            ),
+        );
+        if !plan.missing.is_empty() {
+            android_boot_log(
+                app,
+                state,
+                instance_id,
+                &format!("缺的库：{}", plan.missing.iter().take(8).cloned().collect::<Vec<_>>().join("、")),
+            );
+        }
+        for note in &plan.notes {
+            android_boot_log(app, state, instance_id, &format!("提示：{note}"));
+        }
+    }
+    if !attempt.ok {
+        state.set_status(instance_id, "exited");
+        return Err(attempt.message);
+    }
+    let mut chain = String::new();
+    for _ in 0..30 {
+        chain = android_boot::last_result();
+        if !chain.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    state.set_status(instance_id, "exited");
+    if chain.is_empty() {
+        android_boot_log(
+            app,
+            state,
+            instance_id,
+            "没等到 Surface 线程的结论：页面没打开，或 main 还占着那条线程。",
+        );
+        return Err("已排队进程内启动，但没等到 Java 侧结论。".to_string());
+    }
+    android_boot_log(app, state, instance_id, &format!("【Java 链】{chain}"));
+    Err(format!("进程内启动链已跑完，结论见实例日志：{chain}"))
+}
+
 #[tauri::command]
 async fn launch_instance(
     app: tauri::AppHandle,
@@ -6533,8 +6629,8 @@ async fn launch_instance_inner(
         .launch_version_id
         .clone()
         .unwrap_or_else(|| instance.minecraft_version.clone());
-    // 安卓 APK 里没有可执行的 JVM：targetSdk 29 之后连自己 data 目录里的文件都不
-    // 允许 execve，渲染 Surface 也在外部运行层那边，所以这里只做「装好 + 交接」。
+    // 安卓 APK 不能 execve 自己 data 目录里的 java（targetSdk 29+），所以那边从来不起子进程：
+    // 要么把 .mrpack 交给外部运行层，要么走进程内启动链（下面 context 建好之后分支出去）。
     // 先查版本文件，否则空实例也会被交接走，运行层拿到的只是一具壳。
     if cfg!(target_os = "android") {
         let json = game_dir
@@ -6548,10 +6644,6 @@ async fn launch_instance_inner(
                 json.display()
             ));
         }
-        return Err(format!(
-            "实例「{}」（{version_id}）已经装好，但这个安卓包还不能在本机跑游戏：进程内 JVM 只通了自测，渲染 Surface 还没接上。请在「整合包与世界」里点「交给手机运行层」，把 .mrpack 交给外部运行层启动。",
-            instance.name
-        ));
     }
     ensure_forge_install_files(&instance, &libraries_root)?;
     let context = launch::LaunchContext {
@@ -6584,6 +6676,9 @@ async fn launch_instance_inner(
         runtime_root: Some(data_dir(&app)?.join("runtime")),
         runtime_mode: settings.runtime_mode.clone(),
     };
+    if cfg!(target_os = "android") {
+        return android_launch_in_process(&app, &state, &instance_id, context).await;
+    }
     state.set_status(&instance_id, "preparing");
     state.push_log(&instance_id, "[Aurora] 开始准备启动文件");
     let report_state = state.clone();

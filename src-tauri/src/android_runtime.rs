@@ -42,7 +42,8 @@ const HEAP_MAX_MIB: u64 = 1536;
 /// 堆开太大换不来帧率，只会让 OOM killer 先杀进程（报出来还像"堆不够"）。
 const NATIVE_MIN_MIB: u64 = 512;
 
-/// 一个进程内的内存分配结果，三块加起来等于机身可见内存。
+/// 一个进程内的内存分配结果。64 位上三块加起来等于机身可见内存；32 位上地址空间先
+/// 见底，所以会留一段谁都拿不到的余量。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct MemPlan {
     heap_mib: u64,
@@ -479,8 +480,19 @@ fn set_env(key: &str, value: &str) {
 /// 把可见内存切成「堆 / native / 系统预留」三份。以前只按 total/3 给堆，等于默认
 /// native 不要钱：手机上真正先崩的是 GL 侧，而自检报出来的却是 Java 堆上限，
 /// 排查方向会被带偏。预留按 1/5 起步、下限 384 MiB，堆最多拿到 1536 MiB。
+/// 32 位另算：那里的天花板是地址空间而不是物理内存。
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 fn plan_memory(total: u64) -> MemPlan {
+    plan_memory_at(total, std::mem::size_of::<usize>() == 4)
+}
+
+/// 32 位进程的地址空间由内核决定（ARMv7 默认 ~3 GiB），4 GB 物理内存也借不来。
+/// 堆 + native 压在 1792 MiB 以内，堆本身封顶 768 MiB：真机（4 GB armv7）按物理内存
+/// 算会得到 堆 1020 / native 2040，这套数字装不进地址空间，只是把 OOM 推迟到游戏里。
+const LP32_HEAP_MAX_MIB: u64 = 768;
+const LP32_BUDGET_MAX_MIB: u64 = 1792;
+
+fn plan_memory_at(total: u64, lp32: bool) -> MemPlan {
     if total == 0 {
         // 读不到 /proc/meminfo（桌面端自检、极少见的内核限制）时按最小堆走。
         return MemPlan {
@@ -493,12 +505,21 @@ fn plan_memory(total: u64) -> MemPlan {
     let pool = total - reserve_mib;
     // 小内存机上 512 MiB 的 native 下限都要让位，否则堆会被压成 0。
     let native_floor = NATIVE_MIN_MIB.min(pool / 2);
-    let heap_cap = pool - native_floor;
-    let heap_mib = (pool / 3)
-        .clamp(HEAP_MIN_MIB.min(heap_cap), HEAP_MAX_MIB.min(heap_cap));
+    let heap_ceiling = if lp32 {
+        LP32_HEAP_MAX_MIB.min(LP32_BUDGET_MAX_MIB - NATIVE_MIN_MIB)
+    } else {
+        HEAP_MAX_MIB
+    };
+    let heap_cap = (pool - native_floor).min(heap_ceiling);
+    let heap_mib = (pool / 3).clamp(HEAP_MIN_MIB.min(heap_cap), heap_cap);
+    let native_mib = if lp32 {
+        (pool - heap_mib).min(LP32_BUDGET_MAX_MIB - heap_mib)
+    } else {
+        pool - heap_mib
+    };
     MemPlan {
         heap_mib,
-        native_mib: pool - heap_mib,
+        native_mib,
         reserve_mib,
     }
 }
@@ -824,7 +845,8 @@ fn boot_report(abi: &str, java_home: &Path, home_text: String) -> Result<BootRep
         .map(|bytes| bytes / 1048576)
         .unwrap_or(0);
     let processors = runtime_processors(vm).unwrap_or(0);
-    let plan = plan_memory(crate::device::ram_total_mib());
+    let total_mib = crate::device::ram_total_mib();
+    let plan = plan_memory(total_mib);
     let java_version = property(vm, "java.version");
     let java_home_prop = property(vm, "java.home");
     let os_arch = property(vm, "os.arch");
@@ -841,9 +863,18 @@ fn boot_report(abi: &str, java_home: &Path, home_text: String) -> Result<BootRep
         (false, _) => String::new(),
     };
     let ok = smoke_ok && !java_version.is_empty();
+    // 32 位上分掉的三份小于可见内存，不说明的话会被当成算错了账。
+    let addr_note = if plan.heap_mib + plan.native_mib + plan.reserve_mib < total_mib {
+        format!(
+            "，32 位地址空间封顶，另有 {} MiB 可见内存不规划",
+            total_mib - plan.heap_mib - plan.native_mib - plan.reserve_mib
+        )
+    } else {
+        String::new()
+    };
     let message = if ok {
         format!(
-            "进程内 JVM 可用：Java {java_version}，os.arch {os_arch}{identity}，堆上限 {} MiB（预算 堆 {} / native {} / 预留 {} MiB）。",
+            "进程内 JVM 可用：Java {java_version}，os.arch {os_arch}{identity}，堆上限 {} MiB（预算 堆 {} / native {} / 预留 {} MiB{addr_note}）。",
             max_memory_mib, plan.heap_mib, plan.native_mib, plan.reserve_mib
         )
     } else {
@@ -1028,6 +1059,29 @@ mod tests {
     fn heap_stays_inside_the_clamped_band() {
         // 桌面 CI 没有 /proc/meminfo，ram 读不到时必须落到下限而不是 0。
         assert_eq!(heap_mib(), HEAP_MIN_MIB);
+    }
+
+    #[test]
+    fn lp32_plans_against_the_address_space_not_the_ram() {
+        // 真机那台 4 GB armv7 按物理内存算会给出 堆 1020 / native 2040，
+        // 32 位地址空间根本装不下，只是把 OOM 推迟到游戏里。
+        let plan = plan_memory_at(4096, true);
+        assert!(
+            plan.heap_mib + plan.native_mib <= LP32_BUDGET_MAX_MIB,
+            "{plan:?}"
+        );
+        assert!(plan.heap_mib <= LP32_HEAP_MAX_MIB, "{plan:?}");
+        assert!(plan.native_mib >= NATIVE_MIN_MIB, "{plan:?}");
+        // 同内存的 64 位机不受这条限制。
+        let lp64 = plan_memory_at(4096, false);
+        assert!(lp64.heap_mib > plan.heap_mib, "{lp64:?} !> {plan:?}");
+        // 小内存的 32 位机不能让地址上限把堆压成 0，分账也不能超过可见内存。
+        let tiny = plan_memory_at(1024, true);
+        assert!(tiny.heap_mib >= HEAP_MIN_MIB, "{tiny:?}");
+        assert!(
+            tiny.heap_mib + tiny.native_mib + tiny.reserve_mib <= 1024,
+            "{tiny:?}"
+        );
     }
 
     #[test]

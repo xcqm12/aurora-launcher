@@ -3273,14 +3273,25 @@ button:disabled {
     gap: 12px;
   }
 
-  /* 实例管理铺满屏幕，页签与工具条靠换行适配 */
+  /* 实例管理铺满屏幕，页签与工具条靠换行适配。
+     选择器必须写成 .modal.wide.manager-modal：元素带这三个 class，而 .modal.wide 的
+     特异性比 .manager-modal 高，光写后者时 100vw 从来没生效过——真机上面板被居中的
+     遮罩层往右推了半截溢出宽度，右边按钮和文字全被屏幕边缘切掉。 */
   .modal.wide {
     width: 100%;
   }
 
-  .manager-modal {
+  .modal.wide.manager-modal {
     width: 100vw;
     max-width: 100vw;
+  }
+
+  /* 遮罩层是居中网格，只要页面还有一点横向溢出，面板就会整体右移被切，所以先禁掉横向滚动。 */
+  body {
+    overflow-x: hidden;
+  }
+
+  .manager-modal {
     height: 100dvh;
     max-height: 100dvh;
     margin: 0;

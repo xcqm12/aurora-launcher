@@ -3389,6 +3389,17 @@ button:disabled {
     margin-bottom: 14px;
   }
 
+  /* 横屏只有 360 CSS px 高，页眉那两行占掉四分之一；小一号，正文多露一行。 */
+  .topbar h1 {
+    margin-top: 3px;
+    font-size: 21px;
+  }
+
+  .topbar .eyebrow {
+    font-size: 9px;
+    letter-spacing: 1.6px;
+  }
+
   /* 竖屏那套 40px 触控高度放横屏里太奢侈：一屏只塞得下五项，剩下的要靠滚。
      收到 34px 后手指照样按得到，侧栏也不用滚了。 */
   .side-section {

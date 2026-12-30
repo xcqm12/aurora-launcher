@@ -64,6 +64,8 @@ import {
   CompatReport,
   CompatMod,
   DeviceProbe,
+  AndroidRuntimeStatus,
+  AndroidBootReport,
   ContentItem,
   ContentKind,
   ContentSummary,
@@ -2403,6 +2405,10 @@ function CompatPanel({
   const [keepBackup, setKeepBackup] = useState(true);
   const [plan, setPlan] = useState<CompatMod[] | null>(null);
   const [probe, setProbe] = useState<DeviceProbe | null>(null);
+  const [runtime, setRuntime] = useState<AndroidRuntimeStatus | null>(null);
+  const [boot, setBoot] = useState<AndroidBootReport | null>(null);
+  const [runtimeBusy, setRuntimeBusy] = useState<"install" | "boot" | null>(null);
+  const [runtimeProgress, setRuntimeProgress] = useState<ResourceProgressPayload | null>(null);
 
   const reload = useCallback(
     async (clearOutcomes = true) => {
@@ -2438,6 +2444,49 @@ function CompatPanel({
       .then(setProbe)
       .catch(() => setProbe(null));
   }, []);
+
+  useEffect(() => {
+    if (!isAndroid) return;
+    api
+      .androidRuntimeStatus()
+      .then(setRuntime)
+      .catch(() => setRuntime(null));
+    const unlisten = listen<ResourceProgressPayload>("resource-progress", (event) => {
+      if (event.payload.filename.includes("aurora-android-jre")) {
+        setRuntimeProgress(event.payload);
+      }
+    });
+    return () => {
+      void unlisten.then((fn) => fn());
+    };
+  }, []);
+
+  const installRuntime = async () => {
+    setRuntimeBusy("install");
+    setRuntimeProgress(null);
+    try {
+      setRuntime(await api.androidRuntimeInstall());
+      onNotice("自带运行层已安装");
+    } catch (error) {
+      onNotice(String(error));
+    } finally {
+      setRuntimeBusy(null);
+      setRuntimeProgress(null);
+    }
+  };
+
+  const bootSelfTest = async () => {
+    setRuntimeBusy("boot");
+    try {
+      const report = await api.androidRuntimeSelftest();
+      setBoot(report);
+      onNotice(report.ok ? "进程内 JVM 自检通过" : `自检失败：${report.message}`);
+    } catch (error) {
+      onNotice(String(error));
+    } finally {
+      setRuntimeBusy(null);
+    }
+  };
 
   const counts = useMemo(() => {
     const acc = { ready: 0, rewritable: 0, risky: 0 };
@@ -2481,6 +2530,71 @@ function CompatPanel({
           {probe.dlopenDetail}
           <br />
           {probe.execDetail}
+        </p>
+      )}
+      {probe?.android && (
+        <div className="content-toolbar">
+          <span className="content-hint">
+            {runtimeProgress
+              ? `下载自带运行层 ${Math.round((runtimeProgress.downloaded / Math.max(runtimeProgress.total, 1)) * 100)}%`
+              : (runtime?.message ?? "正在读取自带运行层状态…")}
+          </span>
+          <div className="manager-actions">
+            <button
+              className="ghost-button"
+              onClick={() => void installRuntime()}
+              disabled={runtimeBusy !== null || !runtime?.supported}
+            >
+              {runtimeBusy === "install" ? (
+                <LoaderCircle className="spin" size={15} />
+              ) : (
+                <Download size={15} />
+              )}{" "}
+              {runtime?.installed ? "重装运行层" : "安装运行层"}
+            </button>
+            <button
+              className="ghost-button"
+              onClick={() => void bootSelfTest()}
+              disabled={runtimeBusy !== null || !runtime?.installed}
+            >
+              {runtimeBusy === "boot" ? (
+                <LoaderCircle className="spin" size={15} />
+              ) : (
+                <Play size={15} />
+              )}{" "}
+              进程内起 JVM 自检
+            </button>
+          </div>
+        </div>
+      )}
+      {boot && (
+        <p className="security-note">
+          {boot.message}
+          {boot.dlopenDetail && (
+            <>
+              <br />
+              dlopen：{boot.dlopenDetail}
+            </>
+          )}
+          {boot.createDetail && (
+            <>
+              <br />
+              JNI_CreateJavaVM：{boot.createDetail}
+            </>
+          )}
+          {boot.smokeDetail && (
+            <>
+              <br />
+              Java 侧：{boot.smokeDetail}
+            </>
+          )}
+          {boot.ok && (
+            <>
+              <br />
+              java.home：{boot.javaHomeProp} · os.arch {boot.osArch} · {boot.processors} 核 · 堆上限{" "}
+              {boot.maxMemoryMib} MiB
+            </>
+          )}
         </p>
       )}
       <div className="content-toolbar">

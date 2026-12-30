@@ -59,7 +59,7 @@ fn read_first_line(path: &Path) -> Option<String> {
         })
 }
 
-fn ram_total_mib() -> u64 {
+pub(crate) fn ram_total_mib() -> u64 {
     // /proc/meminfo 首行形如 "MemTotal:       15728640 kB"
     fs::read_to_string("/proc/meminfo")
         .ok()

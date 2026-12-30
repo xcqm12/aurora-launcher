@@ -518,6 +518,9 @@ pub(crate) fn mirror_url_at(base: &str, original: &str, version_id: &str) -> Opt
         }
         // libraries 与 Forge：/maven/...（Forge 官方 URL 自带 /maven/ 前缀）
         "libraries.minecraft.net" => Some(format!("{base}/maven{path}")),
+        // Fabric 的库和 installer jar 都在它自己的 maven 上，BMCLAPI 兼容镜像
+        // 把它并入 /maven/（实测重定向到教育网节点后 200，字节数一致）。
+        "maven.fabricmc.net" => Some(format!("{base}/maven{path}")),
         "maven.minecraftforge.net" => Some(format!("{base}{path}")),
         // NeoForge：镜像布局去掉 /releases 前缀，补 /maven/
         "maven.neoforged.net" => Some(format!(
@@ -559,6 +562,7 @@ pub(crate) fn mirror_url(original: &str, version_id: &str) -> Option<String> {
             }
         }
         "libraries.minecraft.net" => Some(format!("https://bmclapi2.bangbang93.com/maven{path}")),
+        "maven.fabricmc.net" => Some(format!("https://bmclapi2.bangbang93.com/maven{path}")),
         // BMCLAPI also mirrors the Forge/NeoForge maven repositories (verified
         // by redirect to their mirror nodes). NeoForge lives under the
         // repository's /releases/ prefix, which BMCLAPI drops when proxying.
@@ -2257,7 +2261,7 @@ mod tests {
     }
 
     #[test]
-    fn forge_and_neoforge_maven_are_mirrored() {
+    fn loader_mavens_map_to_bmclapi() {
         let url = "https://maven.minecraftforge.net/net/minecraftforge/forge/1.20.1-47.3.0/forge-1.20.1-47.3.0-installer.jar";
         assert_eq!(
             mirror_url(url, "1.20.1").as_deref(),
@@ -2268,7 +2272,26 @@ mod tests {
             mirror_url(url, "20.4.237").as_deref(),
             Some("https://bmclapi2.bangbang93.com/maven/net/neoforged/neoforge/20.4.237/neoforge-20.4.237-installer.jar")
         );
-        assert_eq!(mirror_url("https://maven.fabricmc.net/net/fabricmc/fabric-installer/1.0.3/fabric-installer-1.0.3.jar", "x"), None);
+        // Fabric 的 maven 走 /maven/；meta 端点没有镜像，映射过去只会 404。
+        assert_eq!(
+            mirror_url("https://maven.fabricmc.net/net/fabricmc/fabric-loader/0.16.14/fabric-loader-0.16.14.jar", "1.21.1").as_deref(),
+            Some("https://bmclapi2.bangbang93.com/maven/net/fabricmc/fabric-loader/0.16.14/fabric-loader-0.16.14.jar")
+        );
+        assert_eq!(
+            mirror_url(
+                "https://meta.fabricmc.net/v2/versions/loader/1.21.1/0.16.14/profile/json",
+                "1.21.1"
+            ),
+            None
+        );
+        assert_eq!(
+            mirror_url("https://maven.legacyfabric.net/net/legacyfabric/legacy-fabric-loader/0.15.11/legacy-fabric-loader-0.15.11.jar", "1.8.9"),
+            None
+        );
+        assert_eq!(
+            mirror_url_at("https://mirror.example.com", "https://maven.fabricmc.net/net/fabricmc/intermediary/1.21.1/intermediary-1.21.1.jar", "1.21.1").as_deref(),
+            Some("https://mirror.example.com/maven/net/fabricmc/intermediary/1.21.1/intermediary-1.21.1.jar")
+        );
     }
 
     #[test]

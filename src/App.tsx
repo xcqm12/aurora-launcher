@@ -416,7 +416,31 @@ function App() {
           </div>
         </div>
 
-        <SideSection title="资源">
+        {/* 手机侧栏只留七个顶级入口（参考 FCL 的 left_menu）：桌面那份 6 个资源类目 + 9 个加载器
+            在 360 CSS px 的横屏里要滚两屏才能摸到「设置」。这些细分类目改由页面内的 chip 行承接，
+            桌面端反过来隐藏这一组，避免出现两套导航。 */}
+        <SideSection className="nav-mobile">
+          <SideButton
+            active={view === "home"}
+            icon={Sparkles}
+            label="总览"
+            onClick={() => setView("home")}
+          />
+          <SideButton
+            active={view === "browse"}
+            icon={FolderOpen}
+            label="资源"
+            onClick={() => setView("browse")}
+          />
+          <SideButton
+            active={view === "loaders"}
+            icon={Download}
+            label="安装包"
+            onClick={() => setView("loaders")}
+          />
+        </SideSection>
+
+        <SideSection title="资源" className="nav-sub">
           {resourceKinds.map((item) => (
             <SideButton
               key={item.id}
@@ -431,7 +455,7 @@ function App() {
           ))}
         </SideSection>
 
-        <SideSection title="安装包">
+        <SideSection title="安装包" className="nav-sub">
           {loaderEntries.map((item) => (
             <SideButton
               key={item.id}
@@ -575,6 +599,7 @@ function App() {
         {view === "browse" && (
           <Browse
             kind={kind}
+            setKind={setKind}
             instances={instances}
             activeId={activeId}
             setActiveId={setActiveId}
@@ -649,10 +674,18 @@ function App() {
   );
 }
 
-function SideSection({ title, children }: { title: string; children: ReactNode }) {
+function SideSection({
+  title,
+  className,
+  children,
+}: {
+  title?: string;
+  className?: string;
+  children: ReactNode;
+}) {
   return (
-    <div className="side-section">
-      <span className="side-title">{title}</span>
+    <div className={className ? `side-section ${className}` : "side-section"}>
+      {title ? <span className="side-title">{title}</span> : null}
       {children}
     </div>
   );
@@ -852,6 +885,7 @@ function Stat({ label, value, hint, icon: Icon }: { label: string; value: string
 
 function Browse({
   kind,
+  setKind,
   instances,
   activeId,
   setActiveId,
@@ -862,6 +896,7 @@ function Browse({
   onOpenSettings,
 }: {
   kind: ResourceKind;
+  setKind: (kind: ResourceKind) => void;
   instances: Instance[];
   activeId: string;
   setActiveId: (id: string) => void;
@@ -969,6 +1004,18 @@ function Browse({
 
   return (
     <div className="page-stack browse-page">
+      {/* 手机侧栏不再列六个资源类目，切换交给这一行 chip；桌面端由 CSS 隐藏，避免两套入口。 */}
+      <div className="loader-tabs kind-tabs">
+        {resourceKinds.map((item) => (
+          <button
+            key={item.id}
+            className={kind === item.id ? "selected" : ""}
+            onClick={() => setKind(item.id)}
+          >
+            <item.icon size={16} /> {item.label}
+          </button>
+        ))}
+      </div>
       <section className="filter-panel">
         <div className="search-row">
           <div className="search-box">

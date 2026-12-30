@@ -1410,6 +1410,12 @@ button:disabled {
   color: #a1f4d4;
 }
 
+/* 手机专用的两组：窄屏里才出现（见 @media (max-width: 1079px)），桌面沿用侧栏细分类目。 */
+.nav-mobile,
+.kind-tabs {
+  display: none;
+}
+
 .loader-panel {
   display: grid;
   gap: 14px;
@@ -3247,6 +3253,20 @@ button:disabled {
     padding: 14px;
     border-right: none;
     border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  }
+
+  /* 手机侧栏参考 FCL 的 left_menu：只留七个顶级入口。桌面那 6 个资源类目 + 9 个加载器
+     在 360 CSS px 的横屏里要滚两屏才摸到「设置」，这里换成页面内的 chip 行。 */
+  .nav-mobile {
+    display: grid;
+  }
+
+  .nav-sub {
+    display: none;
+  }
+
+  .kind-tabs {
+    display: flex;
   }
 
   .brand {

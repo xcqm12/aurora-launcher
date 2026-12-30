@@ -1,0 +1,11 @@
+# 换行只按需要钉死，避免整仓 re-normalize。
+/src-tauri/gen/android/gradlew text eol=lf
+/src-tauri/gen/android/app/src/main/** text eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.mjs text eol=lf
+*.apk binary
+*.idsig binary
+*.jar binary
+*.png binary
+*.keystore binary

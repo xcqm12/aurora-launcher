@@ -43,7 +43,8 @@ jobs:
         run: node node_modules/typescript/bin/tsc --noEmit && node node_modules/vite/bin/vite.js build
 
       - name: Run Rust tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+        shell: bash
+        run: bash scripts/ci-cargo-test.sh
 
       - name: Build ${{ matrix.variant }} installer
         run: node scripts/build-variant.mjs ${{ matrix.variant }}
@@ -121,7 +122,8 @@ jobs:
         run: node node_modules/typescript/bin/tsc --noEmit && node node_modules/vite/bin/vite.js build
 
       - name: Run Rust tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+        shell: bash
+        run: bash scripts/ci-cargo-test.sh
 
       - name: Build ${{ matrix.variant }} Linux bundles
         run: node scripts/build-variant.mjs ${{ matrix.variant }}

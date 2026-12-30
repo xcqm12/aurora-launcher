@@ -1074,9 +1074,17 @@ mod tests {
     }
 
     #[test]
-    fn heap_stays_inside_the_clamped_band() {
-        // 桌面 CI 没有 /proc/meminfo，ram 读不到时必须落到下限而不是 0。
-        assert_eq!(heap_mib(), HEAP_MIN_MIB);
+    fn heap_falls_back_to_the_floor_only_when_ram_is_unknown() {
+        // 断言写成 heap_mib() == HEAP_MIN_MIB 等于把「这台机器有没有 /proc/meminfo」
+        // 写进用例：Windows runner 读不到所以过，Linux runner 读得到就必红。真正要守的
+        // 两条是「读不到时落下限」和「读到了也夹在带内」，各自用能确定的输入验。
+        assert_eq!(plan_memory_at(0, false).heap_mib, HEAP_MIN_MIB);
+        assert_eq!(plan_memory_at(0, true).heap_mib, HEAP_MIN_MIB);
+        let heap = heap_mib();
+        assert!(
+            (HEAP_MIN_MIB..=HEAP_MAX_MIB).contains(&heap),
+            "heap {heap} 出带"
+        );
     }
 
     #[test]

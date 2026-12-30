@@ -401,7 +401,7 @@ struct JavaVMInitArgs {
 /// 一个进程只能有一个 JVM：起过之后 `JNI_CreateJavaVM` 会返回 JNI_EEXIST，
 /// 所以自检和真启动必须共用同一个实例，缓存起来复用。
 #[cfg(target_os = "android")]
-static JVM: std::sync::OnceLock<Result<JniHandle, String>> = std::sync::OnceLock::new();
+static JVM: std::sync::OnceLock<JniHandle> = std::sync::OnceLock::new();
 
 #[cfg(target_os = "android")]
 struct JniHandle(jni::JavaVM);
@@ -414,8 +414,7 @@ unsafe impl Sync for JniHandle {}
 mod ffi {
     use std::os::raw::{c_char, c_int, c_void};
 
-    pub const RTLD_NOW: c_int = 0x0002;
-    pub const RTLD_GLOBAL: c_int = 0x0008;
+    // bionic 的 RTLD_* 数值见 `device::dlopen_now_global`：LP32 和 LP64 不是一套。
     pub const JNI_VERSION_1_6: c_int = 0x0001_0006;
 
     extern "C" {
@@ -446,7 +445,7 @@ fn open_lib(path: &Path) -> Result<*mut std::os::raw::c_void, String> {
     use std::ffi::CString;
     let c_path =
         CString::new(path.to_string_lossy().as_ref()).map_err(|_| "路径里有 NUL".to_string())?;
-    let handle = unsafe { ffi::dlopen(c_path.as_ptr(), ffi::RTLD_NOW | ffi::RTLD_GLOBAL) };
+    let handle = unsafe { ffi::dlopen(c_path.as_ptr(), crate::device::dlopen_now_global()) };
     if handle.is_null() {
         Err(dlerror_text())
     } else {
@@ -512,14 +511,34 @@ fn heap_mib() -> u64 {
 /// 加载路径反推它，所以这个值只用于显式覆盖 `-Djava.home`。
 #[cfg(target_os = "android")]
 fn ensure_jvm(java_home: &Path, extra_opts: &[String]) -> Result<&'static jni::JavaVM, String> {
-    // 一个进程只能有一个 JVM：起过之后再调 JNI_CreateJavaVM 会拿到 JNI_EEXIST，
-    // 所以自检和真启动必须共用同一个实例。
-    match JVM.get_or_init(|| build_jvm(java_home, extra_opts)) {
-        Ok(handle) => Ok(&handle.0),
-        Err(error) => Err(format!(
-            "{error}（同一个进程起不了第二个 JVM，重启 App 再试）"
-        )),
+    // 只缓存成功。OnceLock 里存 Err 会把第一次失败（运行层没装、架构不符、
+    // flags 写错）永久钉死，之后修好了也起不来，只能杀进程。
+    if let Some(handle) = JVM.get() {
+        return Ok(&handle.0);
     }
+    static BUILD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // 同一进程只能有一个 JVM：并发调用时在锁内再确认一次，别把第二个 JavaVM
+    // 建出来（那一步会 JNI_EEXIST，而析构它等于拆掉正在用的 JVM）。
+    let _guard = BUILD_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(handle) = JVM.get() {
+        return Ok(&handle.0);
+    }
+    let built = build_jvm(java_home, extra_opts).map_err(|error| {
+        // 「重启 App」只对已经起过 JVM 有意义；dlopen 阶段失败时进程还是干净的。
+        if error.contains("JNI_CreateJavaVM") || error.contains("JNI_EEXIST") {
+            format!("{error}（同一个进程起不了第二个 JVM，重启 App 再试）")
+        } else {
+            error
+        }
+    })?;
+    if let Err(extra) = JVM.set(built) {
+        // 锁内已复查过，这里不该发生；真发生了只能泄漏这份，析构它会拆掉正在用的 JVM。
+        std::mem::forget(extra);
+        return Err("另一个线程已经建好 JVM，本次多出来的实例已丢弃".to_string());
+    }
+    Ok(&JVM.get().expect("just set").0)
 }
 
 #[cfg(target_os = "android")]

@@ -200,8 +200,10 @@ macro_rules! j {
     };
 }
 
-/// `Context.getPackageManager` 在 ContextImpl 里只是读字段，比 `getSystemService("package")`
-/// 可靠——Redmi 9A 的 MIUI 上后者从工作线程调用会返回 null。两条都试过才认输。
+/// 拿 PackageManager，两条路都试过才认输。
+///
+/// Redmi 9A 的 MIUI 上 `Application.getPackageManager()` 直接抛 `NoSuchMethodError`（真机读数），
+/// 所以 `getSystemService("package")` 不是「null 时的备胎」，而是抛异常时也必须走到的退路。
 #[cfg(target_os = "android")]
 fn package_manager<'e>(
     env: &mut jni::JNIEnv<'e>,
@@ -209,19 +211,17 @@ fn package_manager<'e>(
 ) -> Result<jni::objects::JObject<'e>, String> {
     use jni::objects::{JObject, JValue};
 
-    let direct = j!(
-        env,
-        env.call_method(context, "getPackageManager", "()Landroid/content/PackageManager;", &[]),
-        "getPackageManager"
-    );
-    match direct.l() {
-        Ok(pm) if !pm.is_null() => return Ok(pm),
-        Ok(_) => {}
-        Err(err) => {
-            take_exception(env);
-            return Err(format!("getPackageManager 取值：{err}"));
-        }
-    }
+    // 不能用 `j!`：这台 MIUI 上 getPackageManager 是直接抛 NoSuchMethodError 的，
+    // 用 j! 就当场返回 Err，下面那条 getSystemService 退路永远走不到。
+    let first_err = match env.call_method(context, "getPackageManager", "()Landroid/content/PackageManager;", &[])
+    {
+        Ok(value) => match value.l() {
+            Ok(pm) if !pm.is_null() => return Ok(pm),
+            Ok(_) => "getPackageManager 返回 null".to_string(),
+            Err(err) => format!("getPackageManager：{err} / {}", take_exception(env)),
+        },
+        Err(err) => format!("getPackageManager：{err} / {}", take_exception(env)),
+    };
 
     let svc = j!(env, env.new_string("package"), "构造 SERVICE 名");
     let via_service = j!(
@@ -236,7 +236,7 @@ fn package_manager<'e>(
     );
     let pm: JObject = j!(env, via_service.l(), "PackageManager 取值");
     if pm.is_null() {
-        return Err("getPackageManager 和 getSystemService(package) 都返回 null".into());
+        return Err(format!("{first_err}；getSystemService(package) 也返回 null"));
     }
     Ok(pm)
 }
@@ -353,12 +353,13 @@ fn save_to_downloads(
     ] {
         let k = j!(env, env.new_string(key), "构造列名");
         let v = j!(env, env.new_string(value), "构造列值");
+        // put 是 void，不是 boolean：写成 `Z` 时 ART 报 NoSuchMethodError，共享目录那份永远写不成。
         j!(
             env,
             env.call_method(
                 &values,
                 "put",
-                "(Ljava/lang/String;Ljava/lang/String;)Z",
+                "(Ljava/lang/String;Ljava/lang/String;)V",
                 &[JValue::Object(k.as_ref()), JValue::Object(v.as_ref())],
             ),
             "ContentValues.put"

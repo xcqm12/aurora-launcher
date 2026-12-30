@@ -32,7 +32,10 @@ mod ffi {
     pub const EGL_WINDOW_BIT: i32 = 0x0004;
     pub const EGL_RENDERABLE_TYPE: i32 = 0x30D0;
     pub const EGL_OPENGL_ES3_BIT: i32 = 0x0040;
-    pub const EGL_OPENGL_ES2_BIT: i32 = 0x0020;
+    /// 是 `0x0004` 不是 `0x0020`（那是 `EGL_SWAP_BEHAVIOR_PRESERVED_BIT`）。写错的后果不是
+    /// 编译不过，而是这台 PowerVR 上四档候选齐刷刷 `EGL_BAD_ATTRIBUTE`——看不出是驱动不支持
+    /// 还是我们自己填错了 token。
+    pub const EGL_OPENGL_ES2_BIT: i32 = 0x0004;
     pub const EGL_CONTEXT_CLIENT_VERSION: i32 = 0x3098;
     pub const EGL_OPENGL_ES_API: i32 = 0x30A0;
     pub const EGL_WIDTH: i32 = 0x3057;
@@ -266,7 +269,7 @@ fn render_probe(window: Window, stop: Arc<AtomicBool>) {
 
     // 候选 config 从「桌面端最想要的那套」往下退：退到哪一档才成功，就说明这台机器的限制在哪。
     // 一次性要 RGBA8888 + 深度 24 + 模板 8 + ES3，在 PowerVR 上直接 eglChooseConfig 就回来了。
-    let candidates: [(&str, &[i32], i32); 4] = [
+    let candidates: [(&str, &[i32], i32); 5] = [
         (
             "ES3+D24+S8",
             &[
@@ -345,6 +348,17 @@ fn render_probe(window: Window, stop: Arc<AtomicBool>) {
             ][..],
             2,
         ),
+        // 兜底档：不写 RENDERABLE_TYPE，等于「什么 API 都行」。它要是还失败，就一定是驱动
+        // 或 token 的问题，而不是我们对硬件提了过高的要求——这一条区分了两种「全不行」。
+        (
+            "无API要求",
+            &[
+                ffi::EGL_SURFACE_TYPE,
+                ffi::EGL_WINDOW_BIT,
+                ffi::EGL_NONE,
+            ][..],
+            2,
+        ),
     ];
     let mut rejected = String::new();
     let mut chosen: Option<(&str, ffi::EGLConfig, i32)> = None;
@@ -366,7 +380,7 @@ fn render_probe(window: Window, stop: Arc<AtomicBool>) {
     }
     let (label, config, gles) = match chosen {
         Some(picked) => picked,
-        None => return set_report(format!("eglChooseConfig 四档候选全不行：{rejected}")),
+        None => return set_report(format!("eglChooseConfig 全部候选都不行：{rejected}")),
     };
 
     let ctx_attrs = [ffi::EGL_CONTEXT_CLIENT_VERSION, gles, ffi::EGL_NONE];
@@ -428,6 +442,9 @@ fn render_probe(window: Window, stop: Arc<AtomicBool>) {
         "EGL {major}.{minor} · {version} · {renderer} · 输出 {w}x{h} · 已上屏 {drawn}/{} 帧{tail}{fallback}",
         FRAMES.len()
     ));
+
+    // 拆上下文前先停一会儿：一画完就 eglDestroySurface，屏幕上只剩黑，截图永远证不了「上过屏」。
+    std::thread::sleep(std::time::Duration::from_millis(2000));
 
     // 探测结束就摘掉上下文；真游戏循环接管时这段换成退出清理。
     unsafe {

@@ -6532,6 +6532,26 @@ async fn launch_instance_inner(
         .launch_version_id
         .clone()
         .unwrap_or_else(|| instance.minecraft_version.clone());
+    // 安卓 APK 里没有可执行的 JVM：targetSdk 29 之后连自己 data 目录里的文件都不
+    // 允许 execve，渲染 Surface 也在外部运行层那边，所以这里只做「装好 + 交接」。
+    // 先查版本文件，否则空实例也会被交接走，运行层拿到的只是一具壳。
+    if cfg!(target_os = "android") {
+        let json = game_dir
+            .join("versions")
+            .join(&version_id)
+            .join(format!("{version_id}.json"));
+        if !json.exists() {
+            return Err(format!(
+                "实例「{}」还没装上版本 {version_id}（找不到 {}），请先在「安装包」页面安装游戏版本或加载器。",
+                instance.name,
+                json.display()
+            ));
+        }
+        return Err(format!(
+            "安卓端不能在启动器里直接运行游戏：实例「{}」（{version_id}）已就绪，请在实例管理的「整合包与世界」里点「交给手机运行层」交接给外部运行层启动。",
+            instance.name
+        ));
+    }
     ensure_forge_install_files(&instance, &libraries_root)?;
     let context = launch::LaunchContext {
         instance_dir: instance_dir.clone(),

@@ -260,6 +260,21 @@ fn merge_child(mut parent: VersionJson, child: VersionJson) -> VersionJson {
     parent
 }
 
+/// 版本文件缺失时报「查了哪里、下一步做什么」；只给一个 id 用户无从下手。
+fn missing_version_message(id: &str, depth: usize, probed: &[PathBuf]) -> String {
+    let paths: Vec<String> = probed
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect();
+    // depth == 0 才是用户点启动的那个版本；更深一层说明加载器装了但基版本被清了。
+    let hint = if depth == 0 {
+        "该实例还没装上这个版本，请先在「安装包」页面安装游戏版本或加载器"
+    } else {
+        "这是继承链上的基版本，请在「安装包」页面重新安装依赖它的加载器"
+    };
+    format!("找不到版本 JSON：{id}——{hint}。已查找：{}", paths.join("；"))
+}
+
 fn load_version(ctx: &LaunchContext, id: &str, depth: usize) -> Result<VersionJson, String> {
     if depth > 8 {
         return Err("版本继承层级过深".into());
@@ -273,12 +288,17 @@ fn load_version(ctx: &LaunchContext, id: &str, depth: usize) -> Result<VersionJs
         .shared_root
         .as_ref()
         .map(|root| root.join("versions").join(id).join(format!("{id}.json")));
+    let shared_existing = shared_path.as_ref().filter(|value| value.exists());
     let path = if instance_path.exists() {
         instance_path
-    } else if let Some(shared) = shared_path.filter(|value| value.exists()) {
+    } else if let Some(shared) = shared_existing.cloned() {
         shared
     } else {
-        return Err(format!("找不到版本 JSON：{id}"));
+        let mut probed = vec![instance_path];
+        if let Some(shared) = shared_path {
+            probed.push(shared);
+        }
+        return Err(missing_version_message(id, depth, &probed));
     };
     let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let mut version: VersionJson =
@@ -2120,6 +2140,21 @@ mod tests {
             "net.minecraft.client.main.Main",
             vec![mk("optifine:OptiFine:HD_U_I6")],
         )));
+    }
+
+    #[test]
+    fn missing_version_json_names_probed_paths() {
+        let probed = vec![
+            PathBuf::from("D:/aurora/instances/a/game/versions/1.21.1/1.21.1.json"),
+            PathBuf::from("D:/aurora/shared/versions/1.21.1/1.21.1.json"),
+        ];
+        let top = missing_version_message("1.21.1", 0, &probed);
+        assert!(top.contains("安装游戏版本或加载器"), "{top}");
+        assert!(top.contains("instances/a/game"), "{top}");
+        assert!(top.contains("shared/versions"), "{top}");
+        let inherited = missing_version_message("1.20.1", 1, &probed);
+        assert!(inherited.contains("重新安装依赖它的加载器"), "{inherited}");
+        assert!(!inherited.contains("还没装上这个版本"), "{inherited}");
     }
 
     #[test]

@@ -1829,6 +1829,18 @@ function Instances({
     }
   };
 
+  const handoff = async (instance: Instance) => {
+    setBusy(instance.id);
+    try {
+      const result = await api.handoffInstancePack(instance.id);
+      onNotice(`已交给手机运行层：${result.message}（${result.files} 个文件，${formatSize(result.size)}）`);
+    } catch (error) {
+      onNotice(String(error));
+    } finally {
+      setBusy(null);
+    }
+  };
+
   return (
     <div className="page-stack">
       <MultiplayerCard onNotice={onNotice} />
@@ -1888,10 +1900,22 @@ function Instances({
                   {instance.directory}
                 </p>
                 <div className="instance-actions">
-                  <button className="launch-button" onClick={() => void launch(instance)} disabled={busy === instance.id}>
-                    {busy === instance.id ? <LoaderCircle className="spin" size={15} /> : <Play size={15} />}
-                    启动游戏
-                  </button>
+                  {isAndroid ? (
+                    <button
+                      className="launch-button"
+                      onClick={() => void handoff(instance)}
+                      disabled={busy === instance.id}
+                      title="打包 .mrpack 并交给已装的外部运行层启动"
+                    >
+                      {busy === instance.id ? <LoaderCircle className="spin" size={15} /> : <Share2 size={15} />}
+                      交给手机运行层
+                    </button>
+                  ) : (
+                    <button className="launch-button" onClick={() => void launch(instance)} disabled={busy === instance.id}>
+                      {busy === instance.id ? <LoaderCircle className="spin" size={15} /> : <Play size={15} />}
+                      启动游戏
+                    </button>
+                  )}
                   <button className="icon-button" title="实例管理" onClick={() => setManagerFor(instance)}>
                     <Settings2 size={16} />
                   </button>

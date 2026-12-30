@@ -466,6 +466,32 @@ export type HandoffResult = {
   launched: boolean;
   message: string;
 };
+/* 安卓自带运行层：字段名与 src-tauri/src/android_runtime.rs 的 serde 输出保持一致。 */
+export type AndroidRuntimeStatus = {
+  android: boolean;
+  abi: string;
+  supported: boolean;
+  installed: boolean;
+  dir: string;
+  javaVersion: string;
+  bytes: number;
+  files: number;
+  message: string;
+};
+export type AndroidBootReport = {
+  ok: boolean;
+  abi: string;
+  javaHome: string;
+  dlopenDetail: string;
+  createDetail: string;
+  javaVersion: string;
+  javaHomeProp: string;
+  osArch: string;
+  maxMemoryMib: number;
+  processors: number;
+  smokeDetail: string;
+  message: string;
+};
 /* 本机运行条件探针：字段名与 src-tauri/src/device.rs 的 serde 输出保持一致。 */
 export type DeviceProbe = {
   android: boolean;
@@ -630,6 +656,9 @@ export const api = {
     invoke<HandoffResult>("handoff_instance_pack", { instanceId }),
   handoffShareFile: (path: string) => invoke<HandoffResult>("handoff_share_file", { path }),
   deviceProbe: () => invoke<DeviceProbe>("device_probe"),
+  androidRuntimeStatus: () => invoke<AndroidRuntimeStatus>("android_runtime_status"),
+  androidRuntimeInstall: () => invoke<AndroidRuntimeStatus>("android_runtime_install"),
+  androidRuntimeSelftest: () => invoke<AndroidBootReport>("android_runtime_selftest"),
   pickFolder: () => invoke<string | null>("pick_folder"),
   pickJavaFile: () => invoke<string | null>("pick_java_file"),
   accounts: () => invoke<AccountView[]>("list_accounts"),

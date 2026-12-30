@@ -1,0 +1,926 @@
+//! 安卓自带运行层：把重打包的 Android JRE 下到应用私有目录，然后在**本进程内** dlopen
+//! `libjvm.so` 起 JVM——不 exec，也不靠 `LD_LIBRARY_PATH`。
+//!
+//! 为什么走进程内：Android 9 起应用私有目录被 SELinux/W^X 拦住，`exec` 自家目录里的
+//! `bin/java` 大概率失败（`device.rs` 的 exec 探针就是在量这件事）。而 `dlopen` +
+//! `JNI_CreateJavaVM` 只要求 linker 允许从数据目录加载共享库，跟能不能 exec 是两条独立判定。
+//!
+//! 依赖能自己找到兄弟目录，是因为包内每个 `.so` 的 `DT_RUNPATH` 在打包时就被原地改写成
+//! `$ORIGIN` 相对路径（`C:\aurora-android\jre-pack.py`）；否则就得在运行期往
+//! `/proc/self/environ` 里覆写 `LD_LIBRARY_PATH`，那是 linker 启动时已经缓存过的值，
+//! 运行期 `setenv` 对它无效。
+//!
+//! 包来源：Termux 的 openjdk-21 + 依赖 deb 重打包（源码是 TUNA 仓库），产物放在我们的
+//! 分发站上；分发站取不到时退到 GitHub Release 同名资产。真正的兜底是重新跑一次打包脚本，
+//! 不是在手机上解 deb——那需要 xz 解码器，为一条备用路径引入跨 ABI 的 C 构建不值得。
+
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use tauri::Manager;
+
+/// 索引的三个来源，按可用性排序：分发站优先，其次 GitHub 仓库里的同一份副本，最后 Gitee
+/// （国内直连 raw.githubusercontent 经常不通，Gitee 原文件可达）。索引里的 `base` 只用来说明
+/// 来源，实际候选 URL 由 `zip_urls` 拼，避免索引被改坏时连兜底一起失效。
+const INDEX_SOURCES: &[&str] = &[
+    "https://aurora.qlm.org.cn/download/runtimes/android/aurora-android-jre-index.json",
+    concat!(
+        "https://raw.githubusercontent.com/xcqm12/aurora-launcher/main/",
+        "server/distribution-site/download/runtimes/android/aurora-android-jre-index.json"
+    ),
+    concat!(
+        "https://gitee.com/xcqmtd/aurora-launcher/raw/main/",
+        "server/distribution-site/download/runtimes/android/aurora-android-jre-index.json"
+    ),
+];
+
+/// 自检用的堆上限区间。真机上取 min(内存/3, 1536 MiB)，两端夹住。
+const HEAP_MIN_MIB: u64 = 256;
+const HEAP_MAX_MIB: u64 = 1536;
+
+#[derive(Deserialize)]
+struct IndexFile {
+    #[serde(default)]
+    base: String,
+    #[serde(default)]
+    entries: Vec<IndexEntry>,
+}
+
+#[derive(Deserialize, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IndexEntry {
+    abi: String,
+    java: u32,
+    #[serde(default)]
+    java_version: String,
+    zip: String,
+    bytes: u64,
+    #[allow(dead_code)]
+    sha256: String,
+    sha512: String,
+    files: u32,
+}
+
+/// 安装状态，也是前端那一行文案的数据源。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeStatus {
+    pub android: bool,
+    pub abi: String,
+    /// 该机型有没有对应的运行层包（目前 aarch64 / arm）。
+    pub supported: bool,
+    pub installed: bool,
+    pub dir: String,
+    pub java_version: String,
+    pub bytes: u64,
+    pub files: u32,
+    pub message: String,
+}
+
+/// 进程内起 JVM 的结果。字段按"哪一步先失败"排列，方便真机一眼看出卡在哪。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootReport {
+    pub ok: bool,
+    pub abi: String,
+    pub java_home: String,
+    /// dlopen libjvm.so 的结论（失败时带 dlerror 原文）。
+    pub dlopen_detail: String,
+    /// JNI_CreateJavaVM 的返回码说明。
+    pub create_detail: String,
+    pub java_version: String,
+    pub java_home_prop: String,
+    pub os_arch: String,
+    pub max_memory_mib: u64,
+    pub processors: u32,
+    /// 跑一段最小 Java 代码（ArrayList 增查）的结论。
+    pub smoke_detail: String,
+    pub message: String,
+}
+
+/// 与 `device.rs` / `compat.rs` 同一套说法，但这里要的是 Termux 的包架构名。
+fn abi_key() -> Option<&'static str> {
+    match std::env::consts::ARCH {
+        "aarch64" => Some("aarch64"),
+        "arm" => Some("arm"),
+        _ => None,
+    }
+}
+
+/// 运行层根目录。用 data 目录而不是 cache：56 MiB 的 JRE 放进 cache 会被系统按空间回收，
+/// 起一次游戏少一次运行层是最难排查的那种故障。
+fn runtime_root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    Ok(app
+        .path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?
+        .join("android-runtime"))
+}
+
+fn marker_path(root: &Path) -> PathBuf {
+    root.join("aurora-installed.json")
+}
+
+fn install_dir(root: &Path, entry: &IndexEntry) -> PathBuf {
+    root.join(format!("jre{}-{}", entry.java, entry.abi))
+}
+
+fn pick_entry(index: &IndexFile, abi: &str) -> Option<IndexEntry> {
+    // 同一 abi 有多条时取 Java 版本最大的；17 扩展位就是这么留出来的。
+    index
+        .entries
+        .iter()
+        .filter(|entry| entry.abi == abi)
+        .max_by_key(|entry| entry.java)
+        .cloned()
+}
+
+async fn fetch_index(app: &tauri::AppHandle) -> Result<IndexFile, String> {
+    let client = crate::http_client(app)?;
+    let mut last = String::from("没有任何候选地址");
+    for url in INDEX_SOURCES {
+        match client.get(*url).send().await {
+            Ok(resp) if resp.status().is_success() => match resp.json::<IndexFile>().await {
+                Ok(index) => return Ok(index),
+                Err(error) => last = format!("索引解析失败：{error}"),
+            },
+            Ok(resp) => last = format!("索引返回 {}", resp.status()),
+            Err(error) => last = format!("索引请求失败：{error}"),
+        }
+    }
+    Err(last)
+}
+
+fn zip_urls(entry: &IndexEntry, base: &str, version: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    if let Some(pos) = base.rfind('/') {
+        urls.push(format!("{}{}", &base[..=pos], entry.zip));
+    }
+    urls.push(format!(
+        "https://aurora.qlm.org.cn/download/runtimes/android/{}",
+        entry.zip
+    ));
+    urls.push(format!(
+        "https://github.com/xcqm12/aurora-launcher/releases/download/v{}/{}",
+        version, entry.zip
+    ));
+    urls.dedup();
+    urls
+}
+
+/// 解 zip。手写循环而不用 `ZipArchive::extract`，是因为这里要自己决定拒绝哪些条目：
+/// 运行层包来自我们自己的流水线，但下载链路（镜像/CDN）不该被当成可信来源。
+fn unpack(zip_path: &Path, dest: &Path) -> Result<u32, String> {
+    let file = fs::File::open(zip_path).map_err(|error| error.to_string())?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|error| error.to_string())?;
+    fs::create_dir_all(dest).map_err(|error| error.to_string())?;
+    let mut count = 0u32;
+    for i in 0..archive.len() {
+        let mut member = archive.by_index(i).map_err(|error| error.to_string())?;
+        let name = member.name().to_string();
+        if name.is_empty() || name.starts_with('/') || name.contains("..\\") {
+            return Err(format!("包里有条目路径不安全：{name}"));
+        }
+        let mut out = dest.to_path_buf();
+        for part in name.split('/') {
+            match part {
+                "" | "." => continue,
+                ".." => return Err(format!("包里有条目想跑出解包目录：{name}")),
+                other => out.push(other),
+            }
+        }
+        if member.is_dir() {
+            fs::create_dir_all(&out).map_err(|error| error.to_string())?;
+            continue;
+        }
+        if let Some(parent) = out.parent() {
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        // 先写 .tmp 再改名：解到一半被杀进程时不会留下一个"看起来装好了"的半截库。
+        let tmp = out.with_file_name(format!("{}.tmp", file_name_of(&out)));
+        {
+            let mut sink = fs::File::create(&tmp).map_err(|error| error.to_string())?;
+            io::copy(&mut member, &mut sink).map_err(|error| error.to_string())?;
+        }
+        fs::rename(&tmp, &out).map_err(|error| error.to_string())?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+fn file_name_of(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "aurora".to_string())
+}
+
+/// 装完必须核对关键文件：链接期少一个 `.so` 是自检里最难读的那种失败，
+/// 不如在安装阶段就报"包不完整"。
+fn verify_layout(dir: &Path) -> Result<(), String> {
+    for rel in [
+        "java/release",
+        "java/lib/libjli.so",
+        "java/lib/libjava.so",
+        "java/lib/server/libjvm.so",
+        "libs/libz.so.1",
+        "libs/libandroid-spawn.so",
+        "libs/libc++_shared.so",
+    ] {
+        let path = dir.join(rel);
+        if !path.is_file() {
+            return Err(format!("解包后缺少 {rel}"));
+        }
+    }
+    Ok(())
+}
+
+fn read_marker(root: &Path) -> Option<IndexEntry> {
+    let text = fs::read_to_string(marker_path(root)).ok()?;
+    serde_json::from_str::<IndexEntry>(&text).ok()
+}
+
+pub(crate) async fn status(app: &tauri::AppHandle) -> Result<RuntimeStatus, String> {
+    let android = cfg!(target_os = "android");
+    let abi = abi_key().unwrap_or("unknown").to_string();
+    let root = runtime_root(app)?;
+    let marker = read_marker(&root);
+    let installed = marker
+        .as_ref()
+        .map(|entry| install_dir(&root, entry).join("java").is_dir())
+        .unwrap_or(false);
+    let (java_version, dir, bytes, files) = match marker.as_ref() {
+        Some(entry) if installed => (
+            entry.java_version.clone(),
+            install_dir(&root, entry).to_string_lossy().to_string(),
+            entry.bytes,
+            entry.files,
+        ),
+        _ => (String::new(), String::new(), 0, 0),
+    };
+    Ok(RuntimeStatus {
+        android,
+        supported: android && abi_key().is_some(),
+        installed,
+        abi,
+        dir,
+        java_version: java_version.clone(),
+        bytes,
+        files,
+        message: if !android {
+            "桌面端用系统 Java，这里只是显示状态。".to_string()
+        } else if installed {
+            format!("已装 {} 个文件，Java {}", files, java_version)
+        } else if abi_key().is_none() {
+            "这个 ABI 暂时没有自带运行层包。".to_string()
+        } else {
+            "还没装自带运行层。".to_string()
+        },
+    })
+}
+
+pub(crate) async fn install(app: &tauri::AppHandle) -> Result<RuntimeStatus, String> {
+    if !cfg!(target_os = "android") {
+        return Err("自带运行层只在安卓端安装。".to_string());
+    }
+    let abi = abi_key().ok_or("当前 CPU 架构没有自带的安卓运行层包")?;
+    let index = fetch_index(app).await?;
+    let entry = pick_entry(&index, abi).ok_or_else(|| format!("索引里没有 {abi} 的运行层"))?;
+    let root = runtime_root(app)?;
+    fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+    let dir = install_dir(&root, &entry);
+    if read_marker(&root)
+        .as_ref()
+        .is_some_and(|old| old.sha512 == entry.sha512)
+        && dir.join("java").is_dir()
+    {
+        return status(app).await;
+    }
+    let zip_path = root.join(&entry.zip);
+    let urls = zip_urls(&entry, &index.base, &app.package_info().version.to_string());
+    let hash = crate::ResourceHash::Sha512(entry.sha512.clone());
+    let mut sink = |downloaded: u64, total: u64| {
+        crate::emit_resource_progress(app, &entry.zip, downloaded, total);
+    };
+    crate::download_resource_with(
+        &crate::http_client_long(app, 900)?,
+        &urls,
+        &zip_path,
+        entry.bytes,
+        &hash,
+        &entry.zip,
+        &mut sink,
+    )
+    .await
+    .map_err(|error| format!("下载运行层失败：{error}"))?;
+
+    // 换版本时先清旧目录，免得两个 jreXX 叠在一起把 data 分区吃掉。
+    if dir.exists() {
+        let _ = fs::remove_dir_all(&dir);
+    }
+    let written = unpack(&zip_path, &dir)?;
+    verify_layout(&dir).map_err(|error| format!("{error}（包可能损坏）"))?;
+    fs::write(
+        marker_path(&root),
+        serde_json::to_vec(&entry).map_err(|e| e.to_string())?,
+    )
+    .map_err(|error| error.to_string())?;
+    let _ = fs::remove_file(&zip_path);
+    let mut out = status(app).await?;
+    out.message = format!("已安装：解出 {written} 个文件，Java {}", entry.java_version);
+    Ok(out)
+}
+
+/// `JavaVMInitArgs` / `JavaVMOption` 的 C 布局（JNI 规范里从 JDK 1.2 起没变过）。
+#[cfg(target_os = "android")]
+#[repr(C)]
+struct JavaVMOption {
+    option_string: *mut std::os::raw::c_char,
+    extra_info: *mut std::os::raw::c_void,
+}
+
+#[cfg(target_os = "android")]
+#[repr(C)]
+struct JavaVMInitArgs {
+    version: std::os::raw::c_int,
+    n_options: std::os::raw::c_int,
+    options: *mut JavaVMOption,
+    ignore_unrecognized: u8,
+}
+
+/// 一个进程只能有一个 JVM：起过之后 `JNI_CreateJavaVM` 会返回 JNI_EEXIST，
+/// 所以自检和真启动必须共用同一个实例，缓存起来复用。
+#[cfg(target_os = "android")]
+static JVM: std::sync::OnceLock<Result<JniHandle, String>> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "android")]
+struct JniHandle(jni::JavaVM);
+#[cfg(target_os = "android")]
+unsafe impl Send for JniHandle {}
+#[cfg(target_os = "android")]
+unsafe impl Sync for JniHandle {}
+
+#[cfg(target_os = "android")]
+mod ffi {
+    use std::os::raw::{c_char, c_int, c_void};
+
+    pub const RTLD_NOW: c_int = 0x0002;
+    pub const RTLD_GLOBAL: c_int = 0x0008;
+    pub const JNI_VERSION_1_6: c_int = 0x0001_0006;
+
+    extern "C" {
+        pub fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
+        pub fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        pub fn dlerror() -> *mut c_char;
+        pub fn setenv(name: *const c_char, value: *const c_char, overwrite: c_int) -> c_int;
+    }
+}
+
+#[cfg(target_os = "android")]
+fn dlerror_text() -> String {
+    use std::ffi::CStr;
+    unsafe {
+        let ptr = ffi::dlerror();
+        if ptr.is_null() {
+            "未知错误".to_string()
+        } else {
+            CStr::from_ptr(ptr).to_string_lossy().to_string()
+        }
+    }
+}
+
+/// 按绝对路径 dlopen；找不到时把 dlerror 原文带回去，真机上一句话就能定位是
+/// 权限、格式还是缺依赖。
+#[cfg(target_os = "android")]
+fn open_lib(path: &Path) -> Result<*mut std::os::raw::c_void, String> {
+    use std::ffi::CString;
+    let c_path =
+        CString::new(path.to_string_lossy().as_ref()).map_err(|_| "路径里有 NUL".to_string())?;
+    let handle = unsafe { ffi::dlopen(c_path.as_ptr(), ffi::RTLD_NOW | ffi::RTLD_GLOBAL) };
+    if handle.is_null() {
+        Err(dlerror_text())
+    } else {
+        Ok(handle)
+    }
+}
+
+#[cfg(target_os = "android")]
+unsafe fn lookup_create(
+    handle: *mut std::os::raw::c_void,
+) -> Result<*mut std::os::raw::c_void, String> {
+    use std::ffi::CString;
+    let name = CString::new("JNI_CreateJavaVM").unwrap();
+    let symbol = ffi::dlsym(handle, name.as_ptr());
+    if symbol.is_null() {
+        Err(dlerror_text())
+    } else {
+        Ok(symbol)
+    }
+}
+
+#[cfg(target_os = "android")]
+fn set_env(key: &str, value: &str) {
+    use std::ffi::CString;
+    if let (Ok(name), Ok(val)) = (CString::new(key), CString::new(value)) {
+        unsafe { ffi::setenv(name.as_ptr(), val.as_ptr(), 1) };
+    }
+    std::env::set_var(key, value);
+}
+
+/// 堆按真机内存算：给太小 Java 层直接 OOM，给太大则 Android 低内存杀手先把 App 收掉。
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn heap_mib() -> u64 {
+    let total = crate::device::ram_total_mib();
+    if total == 0 {
+        return HEAP_MIN_MIB;
+    }
+    (total / 3).clamp(HEAP_MIN_MIB, HEAP_MAX_MIB)
+}
+
+/// 起（或复用）进程内 JVM。`java_home` 必须是解包目录下的 `java`，libjvm 会从自己的
+/// 加载路径反推它，所以这个值只用于显式覆盖 `-Djava.home`。
+#[cfg(target_os = "android")]
+fn ensure_jvm(java_home: &Path, extra_opts: &[String]) -> Result<&'static jni::JavaVM, String> {
+    // 一个进程只能有一个 JVM：起过之后再调 JNI_CreateJavaVM 会拿到 JNI_EEXIST，
+    // 所以自检和真启动必须共用同一个实例。
+    match JVM.get_or_init(|| build_jvm(java_home, extra_opts)) {
+        Ok(handle) => Ok(&handle.0),
+        Err(error) => Err(format!(
+            "{error}（同一个进程起不了第二个 JVM，重启 App 再试）"
+        )),
+    }
+}
+
+#[cfg(target_os = "android")]
+fn build_jvm(java_home: &Path, extra_opts: &[String]) -> Result<JniHandle, String> {
+    let libjvm = java_home.join("lib/server/libjvm.so");
+    let handle = match open_lib(&libjvm) {
+        Ok(handle) => handle,
+        Err(detail) => {
+            return Err(format!("dlopen libjvm.so 失败：{detail}"));
+        }
+    };
+    let create = match unsafe { lookup_create(handle) } {
+        Ok(create) => create,
+        Err(detail) => return Err(format!("libjvm.so 里没有 JNI_CreateJavaVM：{detail}")),
+    };
+    set_env("JAVA_HOME", &java_home.to_string_lossy());
+    set_env(
+        "LD_LIBRARY_PATH",
+        &format!(
+            "{}:{}:{}",
+            java_home.join("lib").to_string_lossy(),
+            java_home.join("lib/server").to_string_lossy(),
+            java_home
+                .parent()
+                .map(|p| p.join("libs").to_string_lossy().to_string())
+                .unwrap_or_default()
+        ),
+    );
+    let home = java_home.to_string_lossy().to_string();
+    let mut options: Vec<CStringHolder> = Vec::new();
+    for opt in default_opts(&home, extra_opts) {
+        options.push(CStringHolder::new(opt)?);
+    }
+    let mut vm_options: Vec<JavaVMOption> = options
+        .iter()
+        .map(|item| JavaVMOption {
+            option_string: item.as_ptr(),
+            extra_info: std::ptr::null_mut(),
+        })
+        .collect();
+    let mut args = JavaVMInitArgs {
+        version: ffi::JNI_VERSION_1_6,
+        n_options: vm_options.len() as std::os::raw::c_int,
+        options: vm_options.as_mut_ptr(),
+        ignore_unrecognized: 1,
+    };
+    type CreateFn = unsafe extern "system" fn(
+        *mut *mut std::os::raw::c_void,
+        *mut *mut std::os::raw::c_void,
+        *mut JavaVMInitArgs,
+    ) -> std::os::raw::c_int;
+    let create: CreateFn = unsafe { std::mem::transmute(create) };
+    let mut vm_ptr: *mut std::os::raw::c_void = std::ptr::null_mut();
+    let mut env_ptr: *mut std::os::raw::c_void = std::ptr::null_mut();
+    let code = unsafe { create(&mut vm_ptr, &mut env_ptr, &mut args) };
+    if code != 0 || vm_ptr.is_null() {
+        return Err(format!("JNI_CreateJavaVM 返回 {}", describe_jint(code)));
+    }
+    match unsafe { jni::JavaVM::from_raw(vm_ptr.cast()) } {
+        Ok(vm) => {
+            // libjvm 的句柄刻意不 dlclose：JVM 只能跟进程同生死，卸载库只会让后续调用踩空。
+            let _ = handle;
+            Ok(JniHandle(vm))
+        }
+        Err(error) => Err(format!("JVM 起来了但拿不到 JNI 句柄：{error}")),
+    }
+}
+
+/// CString 需要跟选项数组一起活着，所以自己存一份，指针只在本函数栈帧内使用。
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+struct CStringHolder(std::ffi::CString);
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+impl CStringHolder {
+    fn new(value: String) -> Result<Self, String> {
+        std::ffi::CString::new(value)
+            .map(Self)
+            .map_err(|_| "启动参数里有 NUL".to_string())
+    }
+
+    fn as_ptr(&self) -> *mut std::os::raw::c_char {
+        self.0.as_ptr() as *mut std::os::raw::c_char
+    }
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn default_opts(java_home: &str, extra_opts: &[String]) -> Vec<String> {
+    let mut out = vec![
+        format!("-Xmx{}m", heap_mib()),
+        "-Xss1m".to_string(),
+        format!("-Djava.home={java_home}"),
+        "-Dfile.encoding=UTF-8".to_string(),
+        "-Dsun.java.command=aurora.runtime.boot".to_string(),
+        // JLI_Launch 会自己设这个；我们直接调 JNI_CreateJavaVM，Forge 一类模组要靠它。
+        format!("-Djava.library.path={}", java_home_to_libs(java_home)),
+    ];
+    out.extend(extra_opts.iter().cloned());
+    out
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn java_home_to_libs(java_home: &str) -> String {
+    Path::new(java_home)
+        .parent()
+        .map(|parent| parent.join("libs").to_string_lossy().to_string())
+        .unwrap_or_else(|| java_home.to_string())
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn describe_jint(code: i32) -> String {
+    match code {
+        0 => "JNI_OK".to_string(),
+        -1 => "JNI_ERR（通用失败）".to_string(),
+        -2 => "JNI_EDETACHED（线程未附加）".to_string(),
+        -3 => "JNI_EVERSION（JNI 版本不支持）".to_string(),
+        -4 => "JNI_ENOMEM（内存不够，堆给大了）".to_string(),
+        -5 => "JNI_EEXIST（这个进程已经有 JVM 了）".to_string(),
+        -6 => "JNI_EINVALIDARGS（参数指针不合法）".to_string(),
+        other => format!("未知返回码 {other}"),
+    }
+}
+
+/// 属性读取失败不致命，但必须能在报告里看出"是取不到值"而不是"值本来为空"。
+#[cfg(target_os = "android")]
+fn property(vm: &jni::JavaVM, key: &str) -> String {
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return String::new();
+    };
+    let Ok(class) = env.find_class("java/lang/System") else {
+        return String::new();
+    };
+    let Ok(name) = env.new_string(key) else {
+        return String::new();
+    };
+    let value = env.call_static_method(
+        &class,
+        "getProperty",
+        "(Ljava/lang/String;)Ljava/lang/String;",
+        &[(&name).into()],
+    );
+    match value {
+        Ok(raw) => {
+            let text = match raw.l() {
+                Ok(obj) if !obj.is_null() => {
+                    let as_string: &jni::objects::JString = (&obj).into();
+                    env.get_string(as_string)
+                        .map(|value| value.to_string_lossy().to_string())
+                        .unwrap_or_default()
+                }
+                _ => String::new(),
+            };
+            // getProperty 找不到 key 时抛的异常已经被 call_static_method 带回来，
+            // 但挂着的异常会毁掉后续调用，这里统一读走。
+            let _ = crate::handoff::take_exception(&mut env);
+            text
+        }
+        Err(_) => {
+            let _ = crate::handoff::take_exception(&mut env);
+            String::new()
+        }
+    }
+}
+
+/// 起 JVM 失败时的早退分支很多，先给一份字段齐空的报告，免得每处重抄一遍。
+fn blank_report(abi: &str, java_home: String) -> BootReport {
+    BootReport {
+        ok: false,
+        abi: abi.to_string(),
+        java_home,
+        dlopen_detail: String::new(),
+        create_detail: String::new(),
+        java_version: String::new(),
+        java_home_prop: String::new(),
+        os_arch: String::new(),
+        max_memory_mib: 0,
+        processors: 0,
+        smoke_detail: String::new(),
+        message: String::new(),
+    }
+}
+
+/// 自检：起 JVM + 跑一段最小 Java 代码。能过就说明"数据目录 dlopen + 进程内 JVM"
+/// 这台机器上行得通；游戏本体的渲染层是另一件事，不在这个结论里。
+/// `jni` 只在安卓目标下参与链接，所以起 JVM 的那段整体留在 android 分支里。
+pub(crate) async fn self_test(app: &tauri::AppHandle) -> Result<BootReport, String> {
+    let abi = abi_key().unwrap_or("unknown").to_string();
+    let root = runtime_root(app)?;
+    let Some(entry) = read_marker(&root) else {
+        let mut report = blank_report(&abi, String::new());
+        report.message = "还没装自带运行层，先点安装。".to_string();
+        return Ok(report);
+    };
+    let java_home = install_dir(&root, &entry).join("java");
+    if !java_home.is_dir() {
+        return Err(format!("运行层目录不见了：{}", java_home.display()));
+    }
+    let home_text = java_home.to_string_lossy().to_string();
+    #[cfg(not(target_os = "android"))]
+    {
+        let mut report = blank_report(&abi, home_text);
+        report.message = "桌面端不在本进程起 JVM，启动管线直接用系统 Java。".to_string();
+        Ok(report)
+    }
+    #[cfg(target_os = "android")]
+    boot_report(&abi, &java_home, home_text)
+}
+
+#[cfg(target_os = "android")]
+fn boot_report(abi: &str, java_home: &Path, home_text: String) -> Result<BootReport, String> {
+    let vm = match ensure_jvm(java_home, &[]) {
+        Ok(vm) => vm,
+        Err(error) => {
+            let (dlopen, create) = split_stage(&error);
+            let mut report = blank_report(abi, home_text);
+            report.dlopen_detail = dlopen;
+            report.create_detail = create;
+            report.message = error;
+            return Ok(report);
+        }
+    };
+    let (smoke_ok, smoke_detail) = match smoke_run(vm) {
+        Ok(text) => (true, text),
+        Err(error) => (false, error),
+    };
+    let max_memory_mib = runtime_max_memory(vm)
+        .map(|bytes| bytes / 1048576)
+        .unwrap_or(0);
+    let processors = runtime_processors(vm).unwrap_or(0);
+    let java_version = property(vm, "java.version");
+    let java_home_prop = property(vm, "java.home");
+    let os_arch = property(vm, "os.arch");
+    let ok = smoke_ok && !java_version.is_empty();
+    let message = if ok {
+        format!(
+            "进程内 JVM 可用：Java {java_version}，os.arch {os_arch}，堆上限 {} MiB。",
+            max_memory_mib
+        )
+    } else {
+        smoke_detail.clone()
+    };
+    let dlopen_detail = if ok {
+        "libjvm.so 已加载".to_string()
+    } else {
+        String::new()
+    };
+    let create_detail = if ok { describe_jint(0) } else { String::new() };
+    Ok(BootReport {
+        ok,
+        java_home_prop,
+        java_version,
+        os_arch,
+        max_memory_mib,
+        processors,
+        smoke_detail,
+        dlopen_detail,
+        create_detail,
+        message,
+        ..blank_report(abi, home_text)
+    })
+}
+
+/// ensure_jvm 的错误串里已经带了阶段名，这里只拆成两栏好在前端分别显示。
+#[cfg(target_os = "android")]
+fn split_stage(error: &str) -> (String, String) {
+    if error.starts_with("dlopen") || error.starts_with("libjvm.so 里没有") {
+        (error.to_string(), String::new())
+    } else {
+        (String::new(), error.to_string())
+    }
+}
+
+/// 最小 Java 代码：证明模块镜像、类加载和跨边界字符串都通了。
+#[cfg(target_os = "android")]
+fn smoke_run(vm: &jni::JavaVM) -> Result<String, String> {
+    let mut env = vm
+        .attach_current_thread()
+        .map_err(|error| format!("附加线程失败：{error}"))?;
+    let class = env
+        .find_class("java/util/ArrayList")
+        .map_err(|error| format!("找不到 ArrayList：{error}"))?;
+    let list = env
+        .new_object(&class, "()V", &[])
+        .map_err(|error| format!("new ArrayList 失败：{error}"))?;
+    let item = env
+        .new_string("aurora")
+        .map_err(|error| format!("new String 失败：{error}"))?;
+    env.call_method(&list, "add", "(Ljava/lang/Object;)Z", &[(&item).into()])
+        .map_err(|error| format!("ArrayList.add 失败：{error}"))?;
+    let size = env
+        .call_method(&list, "size", "()I", &[])
+        .and_then(|value| value.i())
+        .map_err(|error| format!("ArrayList.size 失败：{error}"))?;
+    if size != 1 {
+        return Err(format!("ArrayList 里应该有 1 个元素，实际 {size}"));
+    }
+    let _ = crate::handoff::take_exception(&mut env);
+    Ok("ArrayList 增查通过".to_string())
+}
+
+#[cfg(target_os = "android")]
+fn runtime_max_memory(vm: &jni::JavaVM) -> Result<u64, String> {
+    let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
+    let class = env
+        .find_class("java/lang/Runtime")
+        .map_err(|e| e.to_string())?;
+    let rt = env
+        .call_static_method(&class, "getRuntime", "()Ljava/lang/Runtime;", &[])
+        .and_then(|value| value.l())
+        .map_err(|e| e.to_string())?;
+    let bytes = env
+        .call_method(&rt, "maxMemory", "()J", &[])
+        .and_then(|value| value.j())
+        .map_err(|e| e.to_string())?;
+    let _ = crate::handoff::take_exception(&mut env);
+    Ok(bytes.max(0) as u64)
+}
+
+#[cfg(target_os = "android")]
+fn runtime_processors(vm: &jni::JavaVM) -> Option<u32> {
+    let mut env = vm.attach_current_thread().ok()?;
+    let class = env.find_class("java/lang/Runtime").ok()?;
+    let rt = env
+        .call_static_method(&class, "getRuntime", "()Ljava/lang/Runtime;", &[])
+        .ok()?
+        .l()
+        .ok()?;
+    let value = env
+        .call_method(&rt, "availableProcessors", "()I", &[])
+        .ok()?
+        .i()
+        .ok()?;
+    let _ = crate::handoff::take_exception(&mut env);
+    Some(value.max(0) as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(abi: &str, java: u32) -> IndexEntry {
+        IndexEntry {
+            abi: abi.to_string(),
+            java,
+            java_version: format!("{java}.0.1"),
+            zip: format!("aurora-android-jre-{java}-{abi}.zip"),
+            bytes: 1,
+            sha256: "x".repeat(64),
+            sha512: "y".repeat(128),
+            files: 1,
+        }
+    }
+
+    #[test]
+    fn pick_entry_prefers_the_newest_java_for_the_abi() {
+        let index = IndexFile {
+            base: "https://aurora.qlm.org.cn/download/runtimes/android/".to_string(),
+            entries: vec![entry("aarch64", 17), entry("aarch64", 21), entry("arm", 21)],
+        };
+        assert_eq!(pick_entry(&index, "aarch64").unwrap().java, 21);
+        assert_eq!(pick_entry(&index, "x86_64").map(|_| ()), None);
+    }
+
+    #[test]
+    fn zip_urls_put_our_mirror_before_github() {
+        let urls = zip_urls(
+            &entry("aarch64", 21),
+            "https://aurora.qlm.org.cn/download/runtimes/android/",
+            "0.7.5.4",
+        );
+        assert!(urls[0].ends_with("aurora-android-jre-21-aarch64.zip"));
+        assert!(urls
+            .iter()
+            .any(|url| url.starts_with("https://aurora.qlm.org.cn/")));
+        assert!(
+            urls.iter()
+                .position(|url| url.contains("releases/download/v0.7.5.4"))
+                .unwrap()
+                > 0
+        );
+    }
+
+    #[test]
+    fn repo_copy_of_the_index_matches_the_github_fallback_url() {
+        // 兜底 URL 指向仓库里的那份副本；副本被挪走或解析不了时这条断言先失败，
+        // 而不是等到分发站挂了才发现兜底早就是 404。
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("server/distribution-site/download/runtimes/android");
+        let text = fs::read_to_string(path.join("aurora-android-jre-index.json")).unwrap();
+        assert!(INDEX_SOURCES
+            .iter()
+            .any(|url| url.ends_with("aurora-android-jre-index.json")
+                && url.contains("server/distribution-site/download/runtimes/android/")));
+        let index: IndexFile = serde_json::from_str(&text).unwrap();
+        assert!(index.base.ends_with("/download/runtimes/android/"));
+        for abi in ["aarch64", "arm"] {
+            let picked = pick_entry(&index, abi).unwrap();
+            assert_eq!(picked.files, 143);
+            assert_eq!(picked.sha512.len(), 128);
+        }
+    }
+
+    #[test]
+    fn heap_stays_inside_the_clamped_band() {
+        // 桌面 CI 没有 /proc/meminfo，ram 读不到时必须落到下限而不是 0。
+        assert_eq!(heap_mib(), HEAP_MIN_MIB);
+    }
+
+    #[test]
+    fn library_path_is_the_sibling_libs_dir() {
+        // 宿主是 Windows 时 join 会写出反斜杠，所以按路径而不是字符串比较。
+        assert_eq!(
+            Path::new(&java_home_to_libs("/data/runtimes/jre21-aarch64/java")),
+            Path::new("/data/runtimes/jre21-aarch64/libs")
+        );
+    }
+
+    #[test]
+    fn default_opts_carries_the_flags_mods_expect() {
+        let opts = default_opts(
+            "/data/runtimes/jre21-aarch64/java",
+            &["-XX:+UseSerialGC".to_string()],
+        );
+        let joined = opts.join(" ");
+        for needle in [
+            "-Xmx",
+            "-Djava.home=",
+            "-Dsun.java.command=",
+            "-Djava.library.path=",
+        ] {
+            assert!(joined.contains(needle), "缺少 {needle}：{joined}");
+        }
+        assert!(opts.last().unwrap().contains("UseSerialGC"));
+    }
+
+    #[test]
+    fn jint_codes_map_to_readable_text() {
+        assert!(describe_jint(-4).contains("内存不够"));
+        assert!(describe_jint(-5).contains("已经有 JVM"));
+        assert!(describe_jint(42).contains("未知返回码"));
+    }
+
+    #[test]
+    fn unpack_refuses_entries_escaping_the_target_dir() {
+        let dir = std::env::temp_dir().join(format!("aurora-jre-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let zip_path = dir.join("evil.zip");
+        {
+            let mut archive = zip::ZipWriter::new(fs::File::create(&zip_path).expect("zip"));
+            let options = zip::write::SimpleFileOptions::default();
+            archive
+                .start_file("../escaped.txt", options)
+                .expect("entry");
+            io::Write::write_all(&mut archive, b"nope").expect("write");
+            archive.finish().expect("finish");
+        }
+        let error = unpack(&zip_path, &dir.join("out")).expect_err("逃逸条目必须被拒绝");
+        assert!(error.contains("跑出解包目录"), "实际错误：{error}");
+        assert!(!dir.join("escaped.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_layout_names_the_missing_piece() {
+        let dir = std::env::temp_dir().join(format!("aurora-jre-layout-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("java/lib")).expect("dirs");
+        fs::write(dir.join("java/release"), b"JAVA_VERSION=\"21.0.13.1\"").expect("release");
+        let error = verify_layout(&dir).expect_err("空目录不该通过");
+        assert!(error.contains("libjli.so"), "实际错误：{error}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

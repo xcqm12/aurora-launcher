@@ -1,4 +1,5 @@
 mod ai;
+mod android_runtime;
 mod auth;
 mod cache;
 mod changelog;
@@ -6888,6 +6889,27 @@ fn handoff_share_file(path: String) -> Result<handoff::HandoffResult, String> {
 }
 
 #[tauri::command]
+async fn android_runtime_status(
+    app: tauri::AppHandle,
+) -> Result<android_runtime::RuntimeStatus, String> {
+    android_runtime::status(&app).await
+}
+
+#[tauri::command]
+async fn android_runtime_install(
+    app: tauri::AppHandle,
+) -> Result<android_runtime::RuntimeStatus, String> {
+    android_runtime::install(&app).await
+}
+
+#[tauri::command]
+async fn android_runtime_selftest(
+    app: tauri::AppHandle,
+) -> Result<android_runtime::BootReport, String> {
+    android_runtime::self_test(&app).await
+}
+
+#[tauri::command]
 fn device_probe(app: tauri::AppHandle) -> Result<device::DeviceProbe, String> {
     device::probe(&app)
 }
@@ -8413,6 +8435,9 @@ pub fn run() {
             export_instance_pack,
             handoff_instance_pack,
             handoff_share_file,
+            android_runtime_status,
+            android_runtime_install,
+            android_runtime_selftest,
             device_probe,
             pick_pack_file,
             pick_world_file,

@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "generated": "2026-12-30",
+  "base": "https://aurora.qlm.org.cn/download/runtimes/android/",
+  "note": "Termux openjdk-21 重打包，RUNPATH 已改成 $ORIGIN 相对路径；App 侧只需 dlopen libjvm.so/libjli.so。",
+  "entries": [
+    {
+      "abi": "aarch64",
+      "java": 21,
+      "javaVersion": "21.0.13.1",
+      "zip": "aurora-android-jre-21-aarch64.zip",
+      "bytes": 59317542,
+      "sha256": "3c48b660a2b68662d4de1d26669072cbaec5dc628a4e51a16ee20a6fcdd3077a",
+      "sha512": "fd4bbae9900bf986989a085e1369c5019c79af71f5748dc7081c541524d1e01b28cb54abc55881cade3154f09e803598238d050a8278360f42f99e07e538d8c7",
+      "files": 143
+    },
+    {
+      "abi": "arm",
+      "java": 21,
+      "javaVersion": "21.0.13.1",
+      "zip": "aurora-android-jre-21-arm.zip",
+      "bytes": 55909145,
+      "sha256": "b1d098e7bf52dd918dd9f0958cb7708b7c5b0abae0c029670d0753969f460a43",
+      "sha512": "9d77409e01f533a31daa555ac20240eacd179196662978850b7a8c6a6d88248e17b05827d15c2cef9586092f4476acb28c7dfdf7db945a6f386fb45e3204151d",
+      "files": 143
+    }
+  ]
+}

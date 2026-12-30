@@ -151,12 +151,40 @@ fn exec_probe(dir: &Path) -> (bool, String) {
     }
 }
 
-/// bionic 的 RTLD_NOW；dlopen 在 Android 上就是 libc 里的符号，不必额外依赖 libc crate。
+/// bionic 的 `RTLD_*` 数值在 LP32 和 LP64 上不是一套：NDK 的 `<dlfcn.h>` 里 LP64 是
+/// `RTLD_NOW=0x2 / RTLD_GLOBAL=0x100`，LP32 却是 `RTLD_NOW=0 / RTLD_GLOBAL=0x2`
+/// （头文件自己写着 "LP32 is broken for historical reasons"）。按 LP64 的数值在
+/// 32 位机上 dlopen，linker 回 `invalid flags to dlopen: a`，一个库都进不来——
+/// 真机上第一次跑进程内自检就是撞在这。
+#[cfg(target_os = "android")]
+pub(crate) fn dlopen_now_global() -> std::os::raw::c_int {
+    dlopen_flags(std::mem::size_of::<usize>() * 8, true)
+}
+
+/// 只要求「立刻解析」，符号不外泄给别的库。LP32 上 `RTLD_NOW` 就是 0。
+#[cfg(target_os = "android")]
+pub(crate) fn dlopen_now_local() -> std::os::raw::c_int {
+    dlopen_flags(std::mem::size_of::<usize>() * 8, false)
+}
+
+const fn dlopen_flags(width: usize, global: bool) -> std::os::raw::c_int {
+    if width == 64 {
+        if global {
+            0x0002 | 0x00100
+        } else {
+            0x0002
+        }
+    } else if global {
+        0x0002
+    } else {
+        0x0000
+    }
+}
+
+/// dlopen 在 Android 上就是 libc 里的符号，不必额外依赖 libc crate。
 #[cfg(target_os = "android")]
 mod ffi {
     use std::os::raw::{c_char, c_int, c_void};
-
-    pub const RTLD_NOW: c_int = 0x0002;
 
     extern "C" {
         pub fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
@@ -237,7 +265,7 @@ fn dlopen_probe(dir: &Path) -> (bool, String) {
         let Ok(c_path) = CString::new(path.to_string_lossy().as_ref()) else {
             return (false, "探针路径里有 NUL，无法传给 dlopen。".to_string());
         };
-        let handle = unsafe { ffi::dlopen(c_path.as_ptr(), ffi::RTLD_NOW) };
+        let handle = unsafe { ffi::dlopen(c_path.as_ptr(), dlopen_now_local()) };
         if handle.is_null() {
             let message = unsafe { CStr::from_ptr(ffi::dlerror()) }
                 .to_string_lossy()
@@ -393,6 +421,18 @@ pub fn probe(app: &tauri::AppHandle) -> Result<DeviceProbe, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dlopen_flags_split_by_pointer_width_like_bionic() {
+        assert_eq!(dlopen_flags(64, false), 0x0002);
+        assert_eq!(dlopen_flags(64, true), 0x0002 | 0x00100);
+        assert_eq!(dlopen_flags(32, false), 0x0000);
+        assert_eq!(dlopen_flags(32, true), 0x0002);
+        // 32 位上把 LP64 的 GLOBAL=0x100 或 glibc 的 0x8 传下去，linker 会回
+        // "invalid flags to dlopen"，一个库都进不来（真机第一次自检就撞在这）。
+        assert_eq!(dlopen_flags(32, true) & 0x00100, 0);
+        assert_eq!(dlopen_flags(64, true) & 0x00100, 0x00100);
+    }
 
     #[test]
     fn abi_labels_stay_in_known_set() {

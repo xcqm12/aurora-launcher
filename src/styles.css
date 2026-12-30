@@ -478,6 +478,15 @@ button:disabled {
   z-index: 6;
 }
 
+/* JNI 报错里全是「Landroid/content/pm/PackageManager;」这种没有空格的长串，
+   flex 子项默认 min-width:auto 不肯缩到比它窄，整条提示就被裁掉半截——
+   selftest13 就是因此读不到签名，只能靠 uiautomator 反查。 */
+.notice span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
 .notice button {
   background: transparent;
   color: inherit;

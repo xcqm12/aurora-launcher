@@ -1800,7 +1800,8 @@ function RuntimeGuide({ onNotice }: { onNotice: (text: string) => void }) {
         <span className="pill mini compat-risky">需外部运行层</span>
       </div>
       <p className="security-note">
-        进程内起 JVM 已经通过自测，但渲染 Surface 还没接上，所以现在仍要把 <b>.mrpack</b> 交给手机上的运行层。
+        进程内起 JVM 与渲染 Surface 都已在真机跑通（PowerVR 上 OpenGL ES 3.2、三帧全部上屏），
+        但还没接上真正的游戏启动管线，所以现在仍要把 <b>.mrpack</b> 交给手机上的运行层。
         <br />
         <b>FCL</b> —— 界面最接近桌面端，GPL，有 32 位包，Redmi 9A 这类机器可用。
         <br />

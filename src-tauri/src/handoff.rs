@@ -213,7 +213,9 @@ fn package_manager<'e>(
 
     // 不能用 `j!`：这台 MIUI 上 getPackageManager 是直接抛 NoSuchMethodError 的，
     // 用 j! 就当场返回 Err，下面那条 getSystemService 退路永远走不到。
-    let first_err = match env.call_method(context, "getPackageManager", "()Landroid/content/PackageManager;", &[])
+    // 返回类型是 `android/content/pm/PackageManager`，不是 `android/content/PackageManager`：
+    // 描述符写错时 ART 报 NoSuchMethodError，和「这台 ROM 阉了这个方法」一模一样。
+    let first_err = match env.call_method(context, "getPackageManager", "()Landroid/content/pm/PackageManager;", &[])
     {
         Ok(value) => match value.l() {
             Ok(pm) if !pm.is_null() => return Ok(pm),
@@ -398,32 +400,23 @@ fn save_to_downloads(
     }
 
     let mode = j!(env, env.new_string("w"), "构造写入模式");
-    let pfd_value = j!(
+    // `openOutputStream(Uri, String)` 返回的是 `java.io.OutputStream`，不是 `ParcelFileDescriptor`
+    // ——后者是 `openFileDescriptor`。之前按 PFD 写，ART 直接 NoSuchMethodError，共享目录那份
+    // 永远停在「insert 成功、内容没写进去」的空行上。直接用 OutputStream 还能少两次 JNI 往返。
+    let stream_value = j!(
         env,
         env.call_method(
             &resolver,
             "openOutputStream",
-            "(Landroid/net/Uri;Ljava/lang/String;)Landroid/os/ParcelFileDescriptor;",
+            "(Landroid/net/Uri;Ljava/lang/String;)Ljava/io/OutputStream;",
             &[JValue::Object(&target), JValue::Object(mode.as_ref())],
         ),
         "openOutputStream"
     );
-    let pfd: JObject = j!(env, pfd_value.l(), "ParcelFileDescriptor 取值");
-    let fd_value = j!(
-        env,
-        env.call_method(&pfd, "getFileDescriptor", "()Ljava/io/FileDescriptor;", &[]),
-        "getFileDescriptor"
-    );
-    let fd: JObject = j!(env, fd_value.l(), "FileDescriptor 取值");
-    let out = j!(
-        env,
-        env.new_object(
-            "java/io/FileOutputStream",
-            "(Ljava/io/FileDescriptor;)V",
-            &[JValue::Object(&fd)],
-        ),
-        "new FileOutputStream"
-    );
+    let out: JObject = j!(env, stream_value.l(), "OutputStream 取值");
+    if out.is_null() {
+        return Err("openOutputStream 返回空流".into());
+    }
 
     let bytes = std::fs::read(path).map_err(|e| format!("读整合包失败：{e}"))?;
     let mut written = 0usize;

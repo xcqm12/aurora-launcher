@@ -35,9 +35,20 @@ const INDEX_SOURCES: &[&str] = &[
     ),
 ];
 
-/// 自检用的堆上限区间。真机上取 min(内存/3, 1536 MiB)，两端夹住。
+/// 堆的两端夹住：低于 256 MiB 连原版都起不来，高于 1536 MiB 只是从 native 那边抢内存。
 const HEAP_MIN_MIB: u64 = 256;
 const HEAP_MAX_MIB: u64 = 1536;
+/// native 侧的下限：GL4ES/ANGLE 的上下文、纹理、区块网格上传缓冲都记在这本账上，
+/// 堆开太大换不来帧率，只会让 OOM killer 先杀进程（报出来还像"堆不够"）。
+const NATIVE_MIN_MIB: u64 = 512;
+
+/// 一个进程内的内存分配结果，三块加起来等于机身可见内存。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MemPlan {
+    heap_mib: u64,
+    native_mib: u64,
+    reserve_mib: u64,
+}
 
 #[derive(Deserialize)]
 struct IndexFile {
@@ -93,6 +104,13 @@ pub struct BootReport {
     pub java_home_prop: String,
     pub os_arch: String,
     pub max_memory_mib: u64,
+    /// 分配给 JVM 堆的预算（`-Xmx` 按它下发）。与 `max_memory_mib` 不一致时说明
+    /// ROM/内核另外压了上限，那才是真机上的有效值。
+    pub heap_budget_mib: u64,
+    /// 同一进程里留给 native 的预算：GL4ES/ANGLE 上下文、纹理、区块网格缓冲。
+    pub native_budget_mib: u64,
+    /// 系统与 App 自身（WebView、ART、运行层 .so）预留。
+    pub reserve_budget_mib: u64,
     pub processors: u32,
     /// 跑一段最小 Java 代码（ArrayList 增查）的结论。
     pub smoke_detail: String,
@@ -435,12 +453,34 @@ fn set_env(key: &str, value: &str) {
 
 /// 堆按真机内存算：给太小 Java 层直接 OOM，给太大则 Android 低内存杀手先把 App 收掉。
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-fn heap_mib() -> u64 {
-    let total = crate::device::ram_total_mib();
+/// 把可见内存切成「堆 / native / 系统预留」三份。以前只按 total/3 给堆，等于默认
+/// native 不要钱：手机上真正先崩的是 GL 侧，而自检报出来的却是 Java 堆上限，
+/// 排查方向会被带偏。预留按 1/5 起步、下限 384 MiB，堆最多拿到 1536 MiB。
+fn plan_memory(total: u64) -> MemPlan {
     if total == 0 {
-        return HEAP_MIN_MIB;
+        // 读不到 /proc/meminfo（桌面端自检、极少见的内核限制）时按最小堆走。
+        return MemPlan {
+            heap_mib: HEAP_MIN_MIB,
+            native_mib: 0,
+            reserve_mib: 0,
+        };
     }
-    (total / 3).clamp(HEAP_MIN_MIB, HEAP_MAX_MIB)
+    let reserve_mib = (total / 5).max(384);
+    let pool = total - reserve_mib;
+    // 小内存机上 512 MiB 的 native 下限都要让位，否则堆会被压成 0。
+    let native_floor = NATIVE_MIN_MIB.min(pool / 2);
+    let heap_cap = pool - native_floor;
+    let heap_mib = (pool / 3)
+        .clamp(HEAP_MIN_MIB.min(heap_cap), HEAP_MAX_MIB.min(heap_cap));
+    MemPlan {
+        heap_mib,
+        native_mib: pool - heap_mib,
+        reserve_mib,
+    }
+}
+
+fn heap_mib() -> u64 {
+    plan_memory(crate::device::ram_total_mib()).heap_mib
 }
 
 /// 起（或复用）进程内 JVM。`java_home` 必须是解包目录下的 `java`，libjvm 会从自己的
@@ -630,6 +670,9 @@ fn blank_report(abi: &str, java_home: String) -> BootReport {
         java_home_prop: String::new(),
         os_arch: String::new(),
         max_memory_mib: 0,
+        heap_budget_mib: 0,
+        native_budget_mib: 0,
+        reserve_budget_mib: 0,
         processors: 0,
         smoke_detail: String::new(),
         message: String::new(),
@@ -683,14 +726,15 @@ fn boot_report(abi: &str, java_home: &Path, home_text: String) -> Result<BootRep
         .map(|bytes| bytes / 1048576)
         .unwrap_or(0);
     let processors = runtime_processors(vm).unwrap_or(0);
+    let plan = plan_memory(crate::device::ram_total_mib());
     let java_version = property(vm, "java.version");
     let java_home_prop = property(vm, "java.home");
     let os_arch = property(vm, "os.arch");
     let ok = smoke_ok && !java_version.is_empty();
     let message = if ok {
         format!(
-            "进程内 JVM 可用：Java {java_version}，os.arch {os_arch}，堆上限 {} MiB。",
-            max_memory_mib
+            "进程内 JVM 可用：Java {java_version}，os.arch {os_arch}，堆上限 {} MiB（预算 堆 {} / native {} / 预留 {} MiB）。",
+            max_memory_mib, plan.heap_mib, plan.native_mib, plan.reserve_mib
         )
     } else {
         smoke_detail.clone()
@@ -707,6 +751,9 @@ fn boot_report(abi: &str, java_home: &Path, home_text: String) -> Result<BootRep
         java_version,
         os_arch,
         max_memory_mib,
+        heap_budget_mib: plan.heap_mib,
+        native_budget_mib: plan.native_mib,
+        reserve_budget_mib: plan.reserve_mib,
         processors,
         smoke_detail,
         dlopen_detail,
@@ -871,6 +918,37 @@ mod tests {
     fn heap_stays_inside_the_clamped_band() {
         // 桌面 CI 没有 /proc/meminfo，ram 读不到时必须落到下限而不是 0。
         assert_eq!(heap_mib(), HEAP_MIN_MIB);
+    }
+
+    #[test]
+    fn memory_split_keeps_the_books_and_leaves_room_for_native() {
+        // 三份必须刚好分完可见内存，且堆再大也不能吃掉 native 的下限。
+        for total in [1024u64, 2048, 3072, 4096, 8192, 16384] {
+            let plan = plan_memory(total);
+            assert_eq!(
+                plan.heap_mib + plan.native_mib + plan.reserve_mib,
+                total,
+                "{total} MiB 机分账不平：{plan:?}"
+            );
+            assert!(plan.heap_mib <= HEAP_MAX_MIB, "{plan:?}");
+            assert!(plan.heap_mib > 0, "{plan:?}");
+            assert!(plan.native_mib >= (NATIVE_MIN_MIB).min((total - plan.reserve_mib) / 2), "{plan:?}");
+        }
+        // 6 GB 以上堆封顶在 1536 MiB，多出来的内存归 native，不是继续灌堆。
+        let big = plan_memory(8192);
+        assert_eq!(big.heap_mib, HEAP_MAX_MIB);
+        assert!(big.native_mib > 4096, "{big:?}");
+        // 以前是 total/3：8 GB 机会拿到 2730 MiB 堆，现在不会。
+        assert!(big.heap_mib < 8192 / 3);
+        // 堆预算随机型单调上升，不会出现"内存越大给堆越少"。
+        let mut last = 0;
+        for total in [1024u64, 2048, 4096, 6144, 8192, 12288] {
+            let heap = plan_memory(total).heap_mib;
+            assert!(heap >= last, "{total} MiB 机反而只给 {heap}");
+            last = heap;
+        }
+        let unknown = plan_memory(0);
+        assert_eq!((unknown.heap_mib, unknown.native_mib), (HEAP_MIN_MIB, 0));
     }
 
     #[test]

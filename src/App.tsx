@@ -2595,6 +2595,16 @@ function CompatPanel({
               {boot.maxMemoryMib} MiB
             </>
           )}
+          {boot.ok && boot.heapBudgetMib > 0 && (
+            <>
+              <br />
+              内存分配：堆 {boot.heapBudgetMib} MiB · native（渲染/纹理）{" "}
+              {boot.nativeBudgetMib} MiB · 系统与 App 预留 {boot.reserveBudgetMib} MiB
+              {boot.maxMemoryMib > 0 && boot.maxMemoryMib < boot.heapBudgetMib
+                ? "（实际堆上限低于预算，说明 ROM 还压了一道）"
+                : ""}
+            </>
+          )}
         </p>
       )}
       <div className="content-toolbar">

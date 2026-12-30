@@ -472,6 +472,10 @@ button:disabled {
   background: var(--panel-3);
   color: #aaf1d8;
   font-size: 12px;
+  /* 手机横屏只有 720px 高，正文一滚结果条就跑到视口外；钉在顶部才看得见刚才那一步的结论。 */
+  position: sticky;
+  top: 0;
+  z-index: 6;
 }
 
 .notice button {

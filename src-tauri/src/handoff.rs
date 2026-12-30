@@ -61,9 +61,9 @@ const MRPACK_MIMES: [&str; 3] = [
     "application/zip",
 ];
 
-/// 共享目录里的相对位置，运行层的文件选择页按这个路径找。
+/// MediaStore 的 `relative_path` 相对存储根，得连 `Download/` 一起写，只给子目录会落到 /sdcard 根。
 #[cfg(target_os = "android")]
-const SHARED_SUBDIR: &str = "Aurora/";
+const SHARED_SUBDIR: &str = "Download/Aurora/";
 
 /// 交接的两条出路：系统里有人认领，或者根本没有运行层。
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -172,47 +172,84 @@ macro_rules! j {
     };
 }
 
-/// 有多少 App 声明能接这个 Intent；0 就是手机里没装运行层。
+/// 探测用的调用失败也不能把异常留着，否则后面的 `startActivity` 全部连坐。
 #[cfg(target_os = "android")]
-fn resolver_count(
-    env: &mut jni::JNIEnv<'_>,
+macro_rules! probe {
+    ($env:expr, $expr:expr) => {
+        match $expr {
+            Ok(value) => value,
+            Err(_) => {
+                take_exception($env);
+                return None;
+            }
+        }
+    };
+}
+
+/// `Context.getPackageManager` 在 ContextImpl 里只是读字段，比 `getSystemService("package")`
+/// 可靠——Redmi 9A 的 MIUI 12 上后者从工作线程调用会返回 null。
+#[cfg(target_os = "android")]
+fn package_manager<'e>(
+    env: &mut jni::JNIEnv<'e>,
     context: &jni::objects::JObject<'_>,
-    intent: &jni::objects::JObject<'_>,
-) -> Result<i32, String> {
+) -> Option<jni::objects::JObject<'e>> {
     use jni::objects::{JObject, JValue};
 
-    let svc = j!(env, env.new_string("package"), "构造 SERVICE 名");
-    let pm_value = j!(
+    // 先走 getPackageManager：ContextImpl 里它只是读一个字段。
+    let direct = probe!(
+        env,
+        env.call_method(context, "getPackageManager", "()Landroid/content/PackageManager;", &[])
+    );
+    if let Ok(pm) = direct.l() {
+        if !pm.is_null() {
+            return Some(pm);
+        }
+    }
+    take_exception(env);
+
+    // 兜底再试 SERVICE 名，个别 ROM 只认这条。
+    let name = probe!(env, env.new_string("package"));
+    let via_service = probe!(
         env,
         env.call_method(
             context,
             "getSystemService",
             "(Ljava/lang/String;)Ljava/lang/Object;",
-            &[JValue::Object(svc.as_ref())],
-        ),
-        "getSystemService(package)"
+            &[JValue::Object(name.as_ref())],
+        )
     );
-    let pm: JObject = j!(env, pm_value.l(), "PackageManager 取值");
-    if pm.is_null() {
-        return Err("拿不到 PackageManager".into());
-    }
-    let list_value = j!(
+    let pm: JObject = probe!(env, via_service.l());
+    (!pm.is_null()).then_some(pm)
+}
+
+/// 有多少 App 声明能接这个 Intent。`None` = 问不成，按「可能有人接」处理，别把唯一出路关掉。
+///
+/// Android 11+ 的包可见性会过滤掉清单 `<queries>` 里没登记的目标，所以 `gen/android`
+/// 的清单必须声明 `.mrpack` 的 mimeType，这个计数才当得了真。
+#[cfg(target_os = "android")]
+fn resolver_count(
+    env: &mut jni::JNIEnv<'_>,
+    context: &jni::objects::JObject<'_>,
+    intent: &jni::objects::JObject<'_>,
+) -> Option<i32> {
+    use jni::objects::{JObject, JValue};
+
+    let pm = package_manager(env, context)?;
+    let list_value = probe!(
         env,
         env.call_method(
             &pm,
             "queryIntentActivities",
             "(Landroid/content/Intent;I)Ljava/util/List;",
             &[JValue::Object(intent), JValue::Int(0)],
-        ),
-        "queryIntentActivities"
+        )
     );
-    let list: JObject = j!(env, list_value.l(), "List 取值");
+    let list: JObject = probe!(env, list_value.l());
     if list.is_null() {
-        return Ok(0);
+        return Some(0);
     }
-    let size = j!(env, env.call_method(&list, "size", "()I", &[]), "List.size");
-    let n = j!(env, size.i(), "List.size 取值");
-    Ok(n)
+    let size = probe!(env, env.call_method(&list, "size", "()I", &[]));
+    Some(probe!(env, size.i()))
 }
 
 /// 往共享下载目录写一份：运行层的文件选择页只认真实文件，不认 `content://`。
@@ -239,9 +276,10 @@ fn save_to_downloads(
     }
 
     let values = j!(env, env.new_object("android/content/ContentValues", "()V", &[]), "new ContentValues");
+    // 登记成 zip 而不是 x-modrinth-modpack：文件管理器按 mime 分类，未知类型在「压缩包」里找不到。
     for (key, value) in [
         ("_display_name", display_name),
-        ("mime_type", "application/x-modrinth-modpack"),
+        ("mime_type", "application/zip"),
         ("relative_path", SHARED_SUBDIR),
     ] {
         let k = j!(env, env.new_string(key), "构造列名");
@@ -418,7 +456,9 @@ fn share_file(path: &str, title: &str) -> Result<Handoff, String> {
         "Intent.addFlags(GRANT_READ)"
     );
 
-    let mut picked: Option<&'static str> = None;
+    // 问不成（`None`）时按「有人接」处理：探测只是免得弹一个空选择器，不该反过来弄丢交接。
+    let mut claimed = true;
+    let mut picked = MRPACK_MIMES[0];
     for mime in MRPACK_MIMES {
         let mime_arg = j!(env, env.new_string(mime), "构造 mimeType");
         j!(
@@ -431,9 +471,14 @@ fn share_file(path: &str, title: &str) -> Result<Handoff, String> {
             ),
             "Intent.setDataAndType"
         );
-        if resolver_count(env, &context, &intent)? > 0 {
-            picked = Some(mime);
-            break;
+        picked = mime;
+        match resolver_count(env, &context, &intent) {
+            Some(0) => claimed = false,
+            // 有人接，或者压根问不成——两种都要把选择器弹出去。
+            _ => {
+                claimed = true;
+                break;
+            }
         }
     }
 
@@ -442,11 +487,10 @@ fn share_file(path: &str, title: &str) -> Result<Handoff, String> {
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default();
     let saved = save_to_downloads(env, &context, path, &file_name);
-    let mime = match picked {
-        Some(mime) => mime,
-        // 零命中时系统弹窗只会显示「没有应用可执行此操作」，不如自己说清楚缺什么。
-        None => return Ok(Handoff::NoRuntime(saved)),
-    };
+    // 确认零命中才自己说清楚缺什么；系统那个空弹窗只会显示「没有应用可执行此操作」。
+    if !claimed {
+        return Ok(Handoff::NoRuntime(saved));
+    }
 
     let title_arg = j!(env, env.new_string(title), "构造选择面板标题");
     let chooser_value = j!(
@@ -474,12 +518,21 @@ fn share_file(path: &str, title: &str) -> Result<Handoff, String> {
         ),
         "chooser.addFlags(NEW_TASK)"
     );
-    j!(
-        env,
-        env.call_method(&context, "startActivity", "(Landroid/content/Intent;)V", &[JValue::Object(&chooser)]),
-        "startActivity"
+    let started = env.call_method(
+        &context,
+        "startActivity",
+        "(Landroid/content/Intent;)V",
+        &[JValue::Object(&chooser)],
     );
-    Ok(Handoff::Launched(mime, saved.is_ok()))
+    if let Err(err) = started {
+        let detail = take_exception(env);
+        // 计数说有人接但系统仍找不到目标（可见性过滤、ROM 差异），退回下载目录那条路。
+        if detail.contains("ActivityNotFoundException") {
+            return Ok(Handoff::NoRuntime(saved));
+        }
+        return Err(format!("startActivity：{err} / {detail}"));
+    }
+    Ok(Handoff::Launched(picked, saved.is_ok()))
 }
 /// 把挂起的 Java 异常读成一行文字并清除；没有异常时返回空串。
 #[cfg(target_os = "android")]

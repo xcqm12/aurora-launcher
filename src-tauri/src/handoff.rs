@@ -347,12 +347,11 @@ fn save_to_downloads(
     }
 
     let values = j!(env, env.new_object("android/content/ContentValues", "()V", &[]), "new ContentValues");
-    // 登记成 zip 而不是 x-modrinth-modpack：文件管理器按 mime 分类，未知类型在「压缩包」里找不到。
-    for (key, value) in [
-        ("_display_name", display_name),
-        ("mime_type", "application/zip"),
-        ("relative_path", SHARED_SUBDIR),
-    ] {
+    // 不写 mime_type：MediaProvider 见到 mime 就把 `_display_name` 换成该 mime 的规范扩展名，
+    // `application/zip` 会把「我的新世界.mrpack」悄悄改成「我的新世界.mrpack.zip」（真机读数），
+    // 而运行层的导入页按 .mrpack 后缀过滤，多一段 .zip 就选不到。留空时它按文件名猜类型、
+    // 原样保存，落盘名和界面文案一致。
+    for (key, value) in [("_display_name", display_name), ("relative_path", SHARED_SUBDIR)] {
         let k = j!(env, env.new_string(key), "构造列名");
         let v = j!(env, env.new_string(value), "构造列值");
         // put 是 void，不是 boolean：写成 `Z` 时 ART 报 NoSuchMethodError，共享目录那份永远写不成。

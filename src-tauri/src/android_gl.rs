@@ -22,15 +22,20 @@ mod ffi {
     pub type GLenum = u32;
 
     pub const EGL_NONE: i32 = 0x3038;
-    pub const EGL_RED_SIZE: i32 = 0x3021;
-    pub const EGL_GREEN_SIZE: i32 = 0x3022;
-    pub const EGL_BLUE_SIZE: i32 = 0x3023;
-    pub const EGL_ALPHA_SIZE: i32 = 0x3024;
+    // 这四个不是按「红绿蓝透明」排的，是按 Khronos 的号码排的：ALPHA 最小，RED 最大。
+    // 凭印象写成 3021/3022/3023/3024 顺下去，等于把红通道当成 alpha 提要求——驱动不会报
+    // 「你要的红色太多」，只会在整张属性表里撞见不认识的 token 时回 EGL_BAD_ATTRIBUTE。
+    // 值全部对过 NDK 26.1 的 `sysroot/usr/include/EGL/egl.h`，改动请跑
+    // `bash /c/aurora-android/check-egl-tokens.sh`。
+    pub const EGL_ALPHA_SIZE: i32 = 0x3021;
+    pub const EGL_BLUE_SIZE: i32 = 0x3022;
+    pub const EGL_GREEN_SIZE: i32 = 0x3023;
+    pub const EGL_RED_SIZE: i32 = 0x3024;
     pub const EGL_DEPTH_SIZE: i32 = 0x3025;
     pub const EGL_STENCIL_SIZE: i32 = 0x3026;
-    pub const EGL_SURFACE_TYPE: i32 = 0x309D;
+    pub const EGL_SURFACE_TYPE: i32 = 0x3033;
     pub const EGL_WINDOW_BIT: i32 = 0x0004;
-    pub const EGL_RENDERABLE_TYPE: i32 = 0x30D0;
+    pub const EGL_RENDERABLE_TYPE: i32 = 0x3040;
     pub const EGL_OPENGL_ES3_BIT: i32 = 0x0040;
     /// 是 `0x0004` 不是 `0x0020`（那是 `EGL_SWAP_BEHAVIOR_PRESERVED_BIT`）。写错的后果不是
     /// 编译不过，而是这台 PowerVR 上四档候选齐刷刷 `EGL_BAD_ATTRIBUTE`——看不出是驱动不支持

@@ -413,7 +413,7 @@ fn collect_args(items: &[Value], features: &HashMap<String, bool>) -> Vec<String
     result
 }
 
-fn maven_path(name: &str) -> Option<String> {
+pub(crate) fn maven_path(name: &str) -> Option<String> {
     let parts: Vec<&str> = name.split(':').collect();
     if parts.len() < 3 {
         return None;

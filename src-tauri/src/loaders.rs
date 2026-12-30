@@ -550,6 +550,134 @@ pub async fn install(
     result
 }
 
+/// Fabric / LegacyFabric 的官方安装器只做两件事：把 meta 上的 launcher profile
+/// 落盘，再抓 profile 里列的那几个 maven 库。APK 里 exec 不了 java，桌面端也可能
+/// 没装 Java，所以这里直接照抄它的产物（id 形如 `fabric-loader-0.16.14-1.21.1`）。
+async fn install_fabric_profile(
+    app: &tauri::AppHandle,
+    client: &reqwest::Client,
+    instance_id: &str,
+    loader: &str,
+    game_dir: &Path,
+    minecraft: &str,
+    version: &str,
+    source: &str,
+) -> Result<LoaderInstallResult, String> {
+    let (meta, maven) = if loader == "fabric" {
+        ("https://meta.fabricmc.net", "https://maven.fabricmc.net")
+    } else {
+        (
+            "https://meta.legacyfabric.net",
+            "https://maven.legacyfabric.net",
+        )
+    };
+    let profile_url = format!("{meta}/v2/versions/loader/{minecraft}/{version}/profile/json");
+    if !allowed_installer_url(&profile_url) {
+        return Err("版本清单来源不在官方白名单内".into());
+    }
+    emit_loader_progress(app, "读取版本清单", &format!("{loader}-{version}.json"), 0, 1);
+    let raw = fetch_first(
+        client,
+        &crate::launch::candidates(&profile_url, source, minecraft),
+    )
+    .await
+    .map_err(|e| format!("拉取 {loader} 版本清单失败：{e}"))?;
+    let profile: Value =
+        serde_json::from_slice(&raw).map_err(|e| format!("{loader} 版本清单解析失败：{e}"))?;
+    let id = validate_fabric_profile(&profile, minecraft)?;
+    fs::create_dir_all(game_dir.join("versions").join(&id)).map_err(|e| e.to_string())?;
+    let json_path = game_dir
+        .join("versions")
+        .join(&id)
+        .join(format!("{id}.json"));
+    write_atomic(
+        &json_path,
+        &serde_json::to_vec_pretty(&profile).map_err(|e| e.to_string())?,
+    )?;
+    let mut log = format!("写入版本清单：{}\n", json_path.display());
+
+    let libraries = match profile.get("libraries").and_then(Value::as_array) {
+        Some(values) => values.clone(),
+        None => Vec::new(),
+    };
+    let total = libraries.len() as u64;
+    for (index, library) in libraries.iter().enumerate() {
+        let name = match library.get("name").and_then(Value::as_str) {
+            Some(name) => name,
+            None => continue,
+        };
+        let relative = match crate::launch::maven_path(name) {
+            Some(value) => value,
+            None => continue,
+        };
+        let target = game_dir.join("libraries").join(&relative);
+        if target.exists() {
+            continue;
+        }
+        let base = match library.get("url").and_then(Value::as_str) {
+            Some(url) if !url.trim().is_empty() => url.to_string(),
+            _ => format!("{maven}/"),
+        };
+        let url = format!("{}/{}", base.trim_end_matches('/'), relative);
+        emit_loader_progress(app, "下载加载器库", name, index as u64 + 1, total);
+        download_to_progressing(
+            app,
+            client,
+            &crate::launch::candidates(&url, source, minecraft),
+            &target,
+            None,
+            0,
+            "下载加载器库",
+            name,
+        )
+        .await
+        .map_err(|e| format!("{name} 下载失败：{e}"))?;
+        log.push_str(&format!("已下载 {name}\n"));
+    }
+    update_instance_loader(app, instance_id, version, &id)?;
+    Ok(LoaderInstallResult {
+        version_id: id,
+        installer: json_path.display().to_string(),
+        log: tail_log(&log, 4000),
+    })
+}
+
+/// 清单落盘前先自证身份：id 或基版本错了会把实例的启动版本整体带偏，之后只在
+/// `load_version` 报「找不到版本 JSON」，很难回溯到安装这一步。
+fn validate_fabric_profile(profile: &Value, minecraft: &str) -> Result<String, String> {
+    let id = profile
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "版本清单缺少 id".to_string())?
+        .to_string();
+    match profile.get("inheritsFrom").and_then(Value::as_str) {
+        Some(parent) if parent == minecraft => {}
+        Some(parent) => {
+            return Err(format!("版本清单的基版本是 {parent}，与实例的 {minecraft} 不符"))
+        }
+        None => return Err("版本清单没有 inheritsFrom".into()),
+    }
+    if profile
+        .get("mainClass")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .is_empty()
+    {
+        return Err("版本清单缺少 mainClass".into());
+    }
+    let count = profile
+        .get("libraries")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or_default();
+    if count == 0 {
+        return Err("版本清单的 libraries 为空".into());
+    }
+    Ok(id)
+}
+
 async fn install_inner(
     app: tauri::AppHandle,
     instance_id: String,
@@ -581,6 +709,24 @@ async fn install_inner(
     let source = crate::launch::resolve_download_source(&client, &crate::read_settings(&app).download_source)
         .await;
     ensure_vanilla(&app, &client, &game_dir, &minecraft, &source).await?;
+    // 没有可执行 JVM 时（APK 必然如此，桌面端也可能没装 Java），Fabric 走 meta 的
+    // profile 接口自己落盘，不再依赖 `java -jar installer`。
+    let java = crate::launch::find_java(instance.java_path.as_deref(), 8);
+    if matches!(loader.as_str(), "fabric" | "legacyfabric")
+        && (cfg!(target_os = "android") || java.is_err())
+    {
+        return install_fabric_profile(
+            &app,
+            &client,
+            &instance_id,
+            &loader,
+            &game_dir,
+            &minecraft,
+            &version,
+            &source,
+        )
+        .await;
+    }
     let url = installer_url(&client, &loader, &minecraft, &version).await?;
     if !allowed_installer_url(&url) {
         return Err("安装器来源不在官方白名单内".into());
@@ -626,7 +772,7 @@ async fn install_inner(
         .await?;
     }
 
-    let java = crate::launch::find_java(instance.java_path.as_deref(), 8)?;
+    let java = java?;
     let build_command = |attempt: u32| {
         let mut command = tokio::process::Command::new(&java);
         command.current_dir(&game_dir);
@@ -1459,6 +1605,40 @@ fn finish_install(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fabric_profile_must_match_the_instance_version() {
+        let good: Value = serde_json::json!({
+            "id": "fabric-loader-0.16.14-1.21.1",
+            "inheritsFrom": "1.21.1",
+            "releaseTime": "2024-01-01T00:00:00+00:00",
+            "type": "release",
+            "mainClass": "net.fabricmc.loader.impl.launch.knot.KnotClient",
+            "libraries": [
+                { "name": "net.fabricmc:fabric-loader:0.16.14", "url": "https://maven.fabricmc.net/" },
+                { "name": "net.fabricmc:intermediary:1.21.1", "url": "https://maven.fabricmc.net/" }
+            ],
+        });
+        assert_eq!(
+            validate_fabric_profile(&good, "1.21.1").unwrap(),
+            "fabric-loader-0.16.14-1.21.1"
+        );
+        // 基版本对不上就把错误挡在安装阶段，而不是启动时只剩一句「找不到版本 JSON」。
+        let mut other = good.clone();
+        other["inheritsFrom"] = serde_json::json!("1.20.1");
+        assert!(validate_fabric_profile(&other, "1.21.1")
+            .unwrap_err()
+            .contains("1.20.1"));
+        let mut empty = good.clone();
+        empty["libraries"] = serde_json::json!([]);
+        assert!(validate_fabric_profile(&empty, "1.21.1").is_err());
+        let mut no_main = good.clone();
+        no_main
+            .as_object_mut()
+            .expect("object")
+            .remove("mainClass");
+        assert!(validate_fabric_profile(&no_main, "1.21.1").is_err());
+    }
 
     #[test]
     fn optifine_names_are_extracted_newest_first() {

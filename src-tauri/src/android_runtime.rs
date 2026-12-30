@@ -256,7 +256,33 @@ fn verify_layout(dir: &Path) -> Result<(), String> {
             return Err(format!("解包后缺少 {rel}"));
         }
     }
+    // 架构放错包时 dlopen 只会说 "invalid ELF header"，看起来像文件损坏，
+    // 重装三次也修不好——这里读 release 里的 OS_ARCH 直接点名。
+    if let Some(os_arch) = release_os_arch(&dir.join("java/release")) {
+        if let Some(local) = abi_key() {
+            if os_arch != local {
+                return Err(format!(
+                    "运行层包架构不符：包里是 OS_ARCH={os_arch}，本机需要 {local}"
+                ));
+            }
+        }
+    }
     Ok(())
+}
+
+/// JDK 的 `release` 文件是 `KEY="value"` 行，只有 OS_ARCH 这条我们关心。
+fn release_os_arch(path: &Path) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    for line in text.lines() {
+        let Some(rest) = line.trim().strip_prefix("OS_ARCH=") else {
+            continue;
+        };
+        let value = rest.trim().trim_matches('"').to_string();
+        if !value.is_empty() {
+            return Some(value);
+        }
+    }
+    None
 }
 
 fn read_marker(root: &Path) -> Option<IndexEntry> {
@@ -451,11 +477,10 @@ fn set_env(key: &str, value: &str) {
     std::env::set_var(key, value);
 }
 
-/// 堆按真机内存算：给太小 Java 层直接 OOM，给太大则 Android 低内存杀手先把 App 收掉。
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 /// 把可见内存切成「堆 / native / 系统预留」三份。以前只按 total/3 给堆，等于默认
 /// native 不要钱：手机上真正先崩的是 GL 侧，而自检报出来的却是 Java 堆上限，
 /// 排查方向会被带偏。预留按 1/5 起步、下限 384 MiB，堆最多拿到 1536 MiB。
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 fn plan_memory(total: u64) -> MemPlan {
     if total == 0 {
         // 读不到 /proc/meminfo（桌面端自检、极少见的内核限制）时按最小堆走。
@@ -499,11 +524,36 @@ fn ensure_jvm(java_home: &Path, extra_opts: &[String]) -> Result<&'static jni::J
 
 #[cfg(target_os = "android")]
 fn build_jvm(java_home: &Path, extra_opts: &[String]) -> Result<JniHandle, String> {
+    // 按 FCL 的加载顺序先把 C++ 运行库、libandroid-spawn 和 libjli 以 GLOBAL 挂上，
+    // 再开 libjvm：这样 libjvm 的 DT_NEEDED 会复用已加载的实例，而不是在同一个进程里
+    // 再解析出一份 libc++（两份 libc++ 抢符号是安卓上最难查的那类 dlopen 故障）。
+    // libjava.so 不预加载——它要的是 JVM 自己的符号，早开只会报 undefined symbol。
+    let libs_dir = java_home
+        .parent()
+        .map(|p| p.join("libs"))
+        .unwrap_or_else(|| java_home.join("libs"));
+    let mut preload_note = String::new();
+    for pre in [
+        libs_dir.join("libc++_shared.so"),
+        libs_dir.join("libandroid-spawn.so"),
+        java_home.join("lib/libjli.so"),
+    ] {
+        if !pre.is_file() {
+            continue;
+        }
+        if let Err(detail) = open_lib(&pre) {
+            let name = pre
+                .file_name()
+                .map(|v| v.to_string_lossy().to_string())
+                .unwrap_or_else(|| pre.to_string_lossy().to_string());
+            preload_note.push_str(&format!("；预加载 {name} 失败：{detail}"));
+        }
+    }
     let libjvm = java_home.join("lib/server/libjvm.so");
     let handle = match open_lib(&libjvm) {
         Ok(handle) => handle,
         Err(detail) => {
-            return Err(format!("dlopen libjvm.so 失败：{detail}"));
+            return Err(format!("dlopen libjvm.so 失败：{detail}{preload_note}"));
         }
     };
     let create = match unsafe { lookup_create(handle) } {
@@ -591,7 +641,36 @@ fn default_opts(java_home: &str, extra_opts: &[String]) -> Vec<String> {
         // JLI_Launch 会自己设这个；我们直接调 JNI_CreateJavaVM，Forge 一类模组要靠它。
         format!("-Djava.library.path={}", java_home_to_libs(java_home)),
     ];
+    out.extend(identity_opts(
+        crate::device::api_level(),
+        &crate::device::soc_name(),
+        std::thread::available_parallelism()
+            .map(|n| n.get() as u32)
+            .unwrap_or(0),
+    ));
     out.extend(extra_opts.iter().cloned());
+    out
+}
+
+/// 告诉 JVM「这是装了 Linux 版 OpenJDK 的安卓机」。FCL 也这么做：运行层本身报的是
+/// 普通 Linux，模组按 os.name 选路径分隔符、按 os.version 与 cpu.name 决定加载哪份
+/// 原生库，只说 Linux 会让它们去 dlopen 桌面上的 glibc 产物。
+/// 取不到的信息就不下发，宁缺毋滥。
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn identity_opts(api_level: i32, soc: &str, processors: u32) -> Vec<String> {
+    let mut out = Vec::new();
+    if api_level > 0 {
+        out.push("-Dos.name=Linux".to_string());
+        out.push(format!("-Dos.version=Android-{api_level}"));
+    }
+    if !soc.is_empty() {
+        out.push(format!("-Dcpu.name={soc}"));
+    }
+    // 部分安卓构建里 Runtime.availableProcessors() 恒等于 1，线程池会被压成一核；
+    // 显式钉住数量，1.20+ 的打包器和各类异步模组都按它开线程。
+    if processors > 1 {
+        out.push(format!("-XX:ActiveProcessorCount={processors}"));
+    }
     out
 }
 
@@ -730,10 +809,22 @@ fn boot_report(abi: &str, java_home: &Path, home_text: String) -> Result<BootRep
     let java_version = property(vm, "java.version");
     let java_home_prop = property(vm, "java.home");
     let os_arch = property(vm, "os.arch");
+    let os_version = property(vm, "os.version");
+    // 平台身份是启动参数里下发的，回读一次才知道有没有被 ROM 的构建覆盖掉。
+    let asked = std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(0);
+    let identity = match (os_version.starts_with("Android-"), processors) {
+        (true, 0..=1) if asked > 1 => format!("，平台 {os_version}（只看到 {processors} 核，核数没生效）"),
+        (true, p) if p > 1 => format!("，平台 {os_version}，可见 {p} 核"),
+        (true, _) => format!("，平台 {os_version}"),
+        (false, _) if asked > 1 => format!("，os.version {os_version}（平台身份没下发成功）"),
+        (false, _) => String::new(),
+    };
     let ok = smoke_ok && !java_version.is_empty();
     let message = if ok {
         format!(
-            "进程内 JVM 可用：Java {java_version}，os.arch {os_arch}，堆上限 {} MiB（预算 堆 {} / native {} / 预留 {} MiB）。",
+            "进程内 JVM 可用：Java {java_version}，os.arch {os_arch}{identity}，堆上限 {} MiB（预算 堆 {} / native {} / 预留 {} MiB）。",
             max_memory_mib, plan.heap_mib, plan.native_mib, plan.reserve_mib
         )
     } else {
@@ -976,6 +1067,37 @@ mod tests {
             assert!(joined.contains(needle), "缺少 {needle}：{joined}");
         }
         assert!(opts.last().unwrap().contains("UseSerialGC"));
+    }
+
+    #[test]
+    fn identity_opts_announces_android_without_lying() {
+        let full = identity_opts(34, "SM8650", 8).join(" ");
+        for needle in [
+            "-Dos.name=Linux",
+            "-Dos.version=Android-34",
+            "-Dcpu.name=SM8650",
+            "-XX:ActiveProcessorCount=8",
+        ] {
+            assert!(full.contains(needle), "缺少 {needle}：{full}");
+        }
+        // 单核虚拟机、读不到属性（桌面自检）时不能凭空编一个平台身份。
+        assert!(identity_opts(0, "", 1).is_empty());
+        assert!(!identity_opts(31, "", 1).join(" ").contains("ActiveProcessorCount"));
+        assert!(!identity_opts(31, "qcom", 1).join(" ").contains("Android-34"));
+    }
+
+    #[test]
+    fn release_os_arch_is_only_enforced_when_present() {
+        let dir = std::env::temp_dir().join(format!("aurora-release-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("tempdir");
+        let file = dir.join("release");
+        fs::write(&file, b"JAVA_VERSION=\"21.0.13.1\"\nOS_ARCH=\"arm\"\n").expect("write");
+        assert_eq!(release_os_arch(&file).as_deref(), Some("arm"));
+        // 老包/精简包里没有 OS_ARCH 时不该报错，交给 dlopen 去判。
+        fs::write(&file, b"JAVA_VERSION=\"21\"\n").expect("write");
+        assert_eq!(release_os_arch(&file), None);
+        assert_eq!(release_os_arch(&dir.join("nope")), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

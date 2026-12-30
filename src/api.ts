@@ -567,6 +567,14 @@ export type CompatOutcome = {
 };
 /* 建议补装的性能/兼容模组（只给查询词，下载走现有 Modrinth 链路）。 */
 export type CompatMod = { name: string; query: string; reason: string; license: string };
+/* 模组自身配置的降级记录：只动 config/ 里已经存在的文件，改动前有备份。 */
+export type ConfigAdjust = {
+  file: string;
+  applied: string[];
+  skipped: string[];
+  backup: string | null;
+  error: string | null;
+};
 
 export const api = {
   info: () => invoke<AppInfo>("app_info"),
@@ -725,6 +733,8 @@ export const api = {
     invoke<CompatOutcome[]>("apply_instance_compat", { instanceId, backup }),
   compatSuggestions: (instanceId: string) =>
     invoke<CompatMod[]>("compat_suggestions", { instanceId }),
+  compatDowngradeConfigs: (instanceId: string, overlay: "native" | "translated") =>
+    invoke<ConfigAdjust[]>("downgrade_instance_configs", { instanceId, overlay }),
   worldBackups: (instanceId: string) =>
     invoke<WorldSnapshot[]>("instance_world_backups", { instanceId }),
   worldBackupNow: (instanceId: string, world: string) =>

@@ -163,7 +163,53 @@ mod ffi {
         pub fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
         pub fn dlclose(handle: *mut c_void) -> c_int;
         pub fn dlerror() -> *mut c_char;
+        pub fn __system_property_get(name: *const c_char, value: *mut c_char) -> c_int;
     }
+}
+
+/// 起 JVM 之前就得知道机型身份，这时候还没有 Java 层，只能读 bionic 属性区。
+/// 读不到一律返回空串：属性名在部分 ROM 上被裁掉，不该因此让自检失败。
+#[cfg(target_os = "android")]
+pub(crate) fn system_property(key: &str) -> String {
+    use std::ffi::CString;
+
+    const VALUE_MAX: usize = 92; // bionic PROP_VALUE_MAX - 1
+    let Ok(name) = CString::new(key) else {
+        return String::new();
+    };
+    let mut buf = vec![0u8; VALUE_MAX + 1];
+    let written = unsafe {
+        ffi::__system_property_get(
+            name.as_ptr(),
+            buf.as_mut_ptr() as *mut std::os::raw::c_char,
+        )
+    };
+    if written <= 0 {
+        return String::new();
+    }
+    let len = (written as usize).min(VALUE_MAX);
+    String::from_utf8_lossy(&buf[..len]).trim().to_string()
+}
+
+/// 桌面端没有属性区，返回空串让调用方自己决定要不要下发。
+#[cfg(not(target_os = "android"))]
+pub(crate) fn system_property(_key: &str) -> String {
+    String::new()
+}
+
+/// API 等级（`ro.build.version.sdk`），拿不到时为 0。
+pub(crate) fn api_level() -> i32 {
+    system_property("ro.build.version.sdk").parse().unwrap_or(0)
+}
+
+/// SoC 名字，给 `-Dcpu.name` 用。新 ROM 才导出了 `ro.soc.model`，
+/// 老机器退回 `ro.hardware`（总归比让 oshi 一类库自己去猜强）。
+pub(crate) fn soc_name() -> String {
+    let model = system_property("ro.soc.model");
+    if !model.is_empty() {
+        return model;
+    }
+    system_property("ro.hardware")
 }
 
 /// 复制一个依赖干净的系统库到应用私有目录再 dlopen：FCL 那条"进程内起 JVM"的路线只需要

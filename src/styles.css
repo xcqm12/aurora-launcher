@@ -3329,7 +3329,9 @@ button:disabled {
     flex: none;
     width: 196px;
     height: 100dvh;
-    padding: 10px 8px 10px calc(8px + env(safe-area-inset-left, 0px));
+    /* 四边都留安全区：横屏时三键导航条在右边，刘海在左，侧栏底部还可能压到手势条。 */
+    padding: 10px calc(8px + env(safe-area-inset-right, 0px))
+      calc(10px + env(safe-area-inset-bottom, 0px)) calc(8px + env(safe-area-inset-left, 0px));
     border-right: 1px solid rgba(255, 255, 255, 0.06);
     border-bottom: none;
   }
@@ -3343,9 +3345,10 @@ button:disabled {
     font-size: 9px;
   }
 
+  /* 正文只在右栏里滚，不再撑开整页；右边让出导航条的位置。 */
   .main-content {
     height: 100dvh;
-    padding: 12px 14px 24px;
+    padding: 12px calc(14px + env(safe-area-inset-right, 0px)) 24px;
     padding-top: calc(12px + env(safe-area-inset-top, 0px));
     overflow-y: auto;
   }

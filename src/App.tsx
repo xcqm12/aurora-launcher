@@ -2387,7 +2387,7 @@ function InstanceManager({
                 </div>
                 <p className="security-note">
                   {isAndroid
-                    ? "手机里没有 Java：Fabric / LegacyFabric 直接取官方 meta 的版本清单装入本实例，不需要安装器；Forge / NeoForge / Cleanroom 依赖 Java，暂时装不了。装完后用「交给手机运行层」交接给外部运行层。"
+                    ? "手机里没有 Java：Fabric / LegacyFabric 直接取官方 meta 的版本清单装入本实例，不需要安装器；Forge / NeoForge / Cleanroom / OptiFine 依赖 Java，暂时装不了。装完后用「交给手机运行层」交接给外部运行层。"
                     : "升级或降级都用官方无头安装器把所选版本装入本实例，完成后启动版本自动切换；旧版本文件保留，可随时切回。OptiFine 版本列表来自官网；LiteLoader 与 Cleanroom 固定安装官方最新构建；LabyMod 请从官方页面手动导入。"}
                 </p>
                 {installLog && <pre className="installer-log">{installLog}</pre>}

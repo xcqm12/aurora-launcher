@@ -63,6 +63,7 @@ import {
   CompatOutcome,
   CompatReport,
   CompatMod,
+  ConfigAdjust,
   DeviceProbe,
   AndroidRuntimeStatus,
   AndroidBootReport,
@@ -2401,6 +2402,7 @@ function CompatPanel({
 }) {
   const [reports, setReports] = useState<CompatReport[] | null>(null);
   const [outcomes, setOutcomes] = useState<CompatOutcome[] | null>(null);
+  const [configEdits, setConfigEdits] = useState<ConfigAdjust[] | null>(null);
   const [busy, setBusy] = useState(true);
   const [keepBackup, setKeepBackup] = useState(true);
   const [plan, setPlan] = useState<CompatMod[] | null>(null);
@@ -2495,7 +2497,7 @@ function CompatPanel({
   }, [reports]);
 
   const apply = async () => {
-    if (!window.confirm("将就地改写 mods/ 里的模组 jar：剔除手机上加载不了的桌面原生库、去掉随之失效的签名。继续？")) {
+    if (!window.confirm("将就地改写 mods/ 里的模组 jar：剔除手机上加载不了的桌面原生库、去掉随之失效的签名，并按 GL 翻译层的限制关掉模组配置里必崩的开关（只改 config/ 里已存在的文件，改前备份）。继续？")) {
       return;
     }
     setBusy(true);
@@ -2504,7 +2506,16 @@ function CompatPanel({
       const changed = list.filter((item) => item.changed).length;
       const failed = list.filter((item) => item.error).length;
       setOutcomes(list);
-      onNotice(`已改写 ${changed} 个模组${failed ? `，${failed} 个失败` : ""}`);
+      // 配置降级放在改写之后：模组第一次跑起来才会写出 config，这里能改到的文件最全。
+      const edits = await api.compatDowngradeConfigs(instanceId, "translated");
+      setConfigEdits(edits);
+      const tuned = edits.reduce((sum, item) => sum + item.applied.length, 0);
+      const configFailed = edits.filter((item) => item.error).length;
+      onNotice(
+        `已改写 ${changed} 个模组${failed ? `，${failed} 个失败` : ""}` +
+          `${tuned ? `；已降级 ${tuned} 项模组配置` : ""}` +
+          `${configFailed ? `，${configFailed} 个配置改失败` : ""}`
+      );
     } catch (error) {
       onNotice(String(error));
     } finally {
@@ -2630,6 +2641,18 @@ function CompatPanel({
           </button>
         </div>
       </div>
+
+      {configEdits && configEdits.some((item) => item.applied.length > 0 || item.error) && (
+        <div className="compat-config-edits">
+          {configEdits.map((item) => (
+            <p className="security-note" key={item.file}>
+              {item.file}：
+              {item.applied.length > 0 ? item.applied.join("；") : item.error ?? "无需改动"}
+              {item.backup ? `（原件已备份到 ${item.backup}）` : ""}
+            </p>
+          ))}
+        </div>
+      )}
 
       {reports === null ? (
         <div className="content-empty">正在扫描 mods/…</div>

@@ -8446,6 +8446,7 @@ pub fn run() {
             pick_java_file,
             compat::analyze_instance_compat,
             compat::apply_instance_compat,
+            compat::downgrade_instance_configs,
             compat::compat_suggestions,
             list_accounts,
             add_offline_account,

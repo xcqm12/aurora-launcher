@@ -13,6 +13,10 @@
 //!    由运行层自己实现，模组若 mixin 这些类，注入点必须重新映射，属于「有风险」。
 //! 4. 性能/兼容模组注入：按 MC 版本与加载器给出应当自动补装的模组清单（只出数据，
 //!    下载复用现有 Modrinth 搜索与安装链路）。
+//! 5. 模组自己的开关：`config/` 里已经写出的配置文件，按渲染档位把在 GL 翻译层上必崩
+//!    的键钉掉（`downgrade_configs`）。改字节码风险高且需要 java-agent，而这类模组普遍
+//!    留了关闭入口，动配置划算得多——只改存在的文件，改前备份。
+//!    （FCL 走的就是这条路，这里只参考机制，代码是自己写的。）
 //!
 //! 核心函数只吃字节、不碰文件系统，可在桌面上完整单测；`*_instance_*` 命令层
 //! 才负责定位实例目录并落盘。
@@ -970,6 +974,246 @@ pub(crate) fn apply_instance_compat(
     apply_dir(&mods, backup)
 }
 
+/// 渲染后端。手机上的运行层基本都靠 GL 翻译层（GL4ES/ANGLE/virgl），桌面模组里那些
+/// 「用了就知道崩」的特性得提前关掉；真·原生 GL（Zink/VGPU 之外的原生 GLES3 路径）
+/// 就不必无脑降级。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GlOverlay {
+    /// 原生 GLES3，不降级。
+    Native,
+    /// GL 翻译层：关掉宽屏之外依赖 stencil/阴影/区块渲染混入的功能。
+    Translated,
+}
+
+/// 一条「改模组自己的开关」规则。FCL 证明过这条路比改字节码划算得多：
+/// 只动 `config/` 下**已经存在**的文件，模组没跑过就绝不新建，避免写出半份配置。
+struct ConfigRule {
+    /// 相对实例 `config/` 的路径。
+    file: &'static str,
+    /// 用来定位已有行的前缀（区分 properties / Forge cfg / toml / yml 的写法）。
+    prefix: &'static str,
+    /// 需要保证存在的那一行原文。
+    line: &'static str,
+    /// 找不到已有行时是否补一行（properties 可以，toml/cfg 会写错表，只能替换）。
+    append_if_absent: bool,
+    /// 只在 GL 翻译层下才需要动。
+    translated_only: bool,
+    /// 展示给用户的说明。
+    note: &'static str,
+}
+
+const CONFIG_RULES: &[ConfigRule] = &[
+    ConfigRule {
+        file: "sodium-mixins.properties",
+        prefix: "mixin.features.chunk_rendering",
+        line: "mixin.features.chunk_rendering=false",
+        append_if_absent: true,
+        translated_only: true,
+        note: "Sodium 的区块渲染混入在 GL 翻译层上必崩，关掉后仍保留其余优化",
+    },
+    ConfigRule {
+        file: "rubidium-mixins.properties",
+        prefix: "mixin.features.chunk_rendering",
+        line: "mixin.features.chunk_rendering=false",
+        append_if_absent: true,
+        translated_only: true,
+        note: "Rubidium 同上",
+    },
+    ConfigRule {
+        file: "embeddium-mixins.properties",
+        prefix: "mixin.features.chunk_rendering",
+        line: "mixin.features.chunk_rendering=false",
+        append_if_absent: true,
+        translated_only: true,
+        note: "Embeddium 同上",
+    },
+    ConfigRule {
+        file: "brandon3055/DraconicEvolution.cfg",
+        prefix: "B:useShaders=",
+        line: "B:useShaders=false",
+        append_if_absent: false,
+        translated_only: true,
+        note: " draconic 的着色器特效依赖桌面 GLSL 管线",
+    },
+    ConfigRule {
+        file: "immersiveengineering-client.toml",
+        prefix: "stencilBufferEnabled",
+        line: "stencilBufferEnabled = false",
+        append_if_absent: false,
+        translated_only: true,
+        note: "翻译层普遍没有 stencil 缓冲，IE 的遮罩特效会整屏黑",
+    },
+    ConfigRule {
+        file: "pixelmon/config.yml",
+        prefix: "use-discord-rich-presence:",
+        line: "use-discord-rich-presence: false",
+        append_if_absent: false,
+        translated_only: false,
+        note: "手机上没有 Discord RPC，开着只会让模组在启动阶段反复重试",
+    },
+];
+
+/// 一次配置降级的结果：改了哪个文件、动了几条、原件备份在哪。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigAdjust {
+    pub file: String,
+    pub applied: Vec<String>,
+    pub skipped: Vec<String>,
+    pub backup: Option<String>,
+    pub error: Option<String>,
+}
+
+/// 在原文里把 `prefix` 开头的行钉成目标值；返回（新文本，命中行数）。
+/// 只认「去掉空白后以 prefix 开头，且 prefix 后面不是名字的一部分」的行——
+/// 否则 `mixin.features.chunk_rendering` 会把 `..._rendering.enabled` 一并改掉。
+/// 注释行（`#`/`!`）永不改动，用户自己写的说明都保留。
+fn matches_key(body: &str, prefix: &str) -> bool {
+    let Some(rest) = body.trim_start().strip_prefix(prefix) else {
+        return false;
+    };
+    // 前缀已经写到分隔符（`B:useShaders=`、`use-discord-rich-presence:`）时不用再判断尾字符。
+    if prefix.ends_with(['=', ':', ' ']) {
+        return true;
+    }
+    !rest.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '.' | '-' | ':'))
+}
+
+fn pin_line(text: &str, prefix: &str, line: &str, append_if_absent: bool) -> (String, usize) {
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut hits = 0usize;
+    let mut out: Vec<String> = Vec::new();
+    for raw in text.split('\n') {
+        let body = raw.strip_suffix('\r').unwrap_or(raw);
+        let trimmed = body.trim_start();
+        if !trimmed.starts_with('#') && !trimmed.starts_with('!') && matches_key(body, prefix) {
+            hits += 1;
+            out.push(line.to_string());
+        } else {
+            out.push(body.to_string());
+        }
+    }
+    // split('\n') 会在文件以换行结尾时留一个空尾元素，补一行前先收掉。
+    while out.last().is_some_and(|last| last.is_empty()) {
+        out.pop();
+    }
+    if hits == 0 && append_if_absent {
+        out.push(line.to_string());
+        hits = 1;
+    }
+    let mut joined = out.join(newline);
+    if !joined.is_empty() {
+        joined.push_str(newline);
+    }
+    (joined, hits)
+}
+
+/// 对实例 `config/` 应用规则表。只改存在的文件，第一次改动前把原件备份到
+/// `.aurora-compat-config/`（同样保留相对路径），失败只记在 `error` 里。
+pub fn downgrade_configs(run_dir: &Path, overlay: GlOverlay) -> Vec<ConfigAdjust> {
+    let config_dir = run_dir.join("config");
+    if !config_dir.is_dir() {
+        return Vec::new();
+    }
+    let backup_root = run_dir.join(BACKUP_DIR).join("config");
+    let mut by_file: BTreeSet<String> = BTreeSet::new();
+    for rule in CONFIG_RULES {
+        if rule.translated_only && overlay != GlOverlay::Translated {
+            continue;
+        }
+        if config_dir.join(rule.file).is_file() {
+            by_file.insert(rule.file.to_string());
+        }
+    }
+    let mut results = Vec::new();
+    for file in by_file {
+        results.push(apply_rules_to(&config_dir, &backup_root, &file, overlay));
+    }
+    results
+}
+
+fn apply_rules_to(
+    config_dir: &Path,
+    backup_root: &Path,
+    file: &str,
+    overlay: GlOverlay,
+) -> ConfigAdjust {
+    let mut adjust = ConfigAdjust {
+        file: file.to_string(),
+        applied: Vec::new(),
+        skipped: Vec::new(),
+        backup: None,
+        error: None,
+    };
+    let path = config_dir.join(file);
+    let Ok(original) = std::fs::read_to_string(&path) else {
+        adjust.error = Some("文件读不出来（可能不是文本配置）".to_string());
+        return adjust;
+    };
+    let mut text = original.clone();
+    for rule in CONFIG_RULES.iter().filter(|r| r.file == file) {
+        if rule.translated_only && overlay != GlOverlay::Translated {
+            continue;
+        }
+        let (next, hits) = pin_line(&text, rule.prefix, rule.line, rule.append_if_absent);
+        if hits == 0 {
+            adjust.skipped.push(rule.line.to_string());
+            continue;
+        }
+        if next == text {
+            // 键已经在，值也已经对：算「本来就没问题」，不写进 applied 免得看着像改过。
+            continue;
+        }
+        text = next;
+        adjust.applied.push(format!("{}（{}）", rule.line, rule.note));
+    }
+    if text == original {
+        // 一个字都没变就不落盘，免得白脏了用户配置的时间戳。
+        return adjust;
+    }
+    // 备份保留相对路径，一个文件只留第一份原件，重复体检不会覆盖掉真正的原始配置。
+    let backup = backup_root.join(file);
+    if !backup.exists() {
+        if let Err(error) = std::fs::create_dir_all(backup.parent().unwrap_or(backup_root)) {
+            adjust.error = Some(format!("建备份目录失败：{error}"));
+            return adjust;
+        }
+        if let Err(error) = std::fs::copy(&path, &backup) {
+            adjust.error = Some(format!("备份失败：{error}"));
+            return adjust;
+        }
+    }
+    adjust.backup = Some(backup.display().to_string());
+    // 和 jar 一样：先写 .part 再改名，中途断电不会留下半截配置。
+    let tmp = path.with_extension("aurora-part");
+    if let Err(error) = std::fs::write(&tmp, text.as_bytes()) {
+        adjust.error = Some(format!("写入临时文件失败：{error}"));
+        return adjust;
+    }
+    if let Err(error) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        adjust.error = Some(format!("替换失败：{error}"));
+        return adjust;
+    }
+    adjust
+}
+
+/// 体检面板上「顺手把配置也降级」那一步的入口。
+#[tauri::command]
+pub(crate) fn downgrade_instance_configs(
+    app: tauri::AppHandle,
+    instance_id: String,
+    overlay: Option<String>,
+) -> Result<Vec<ConfigAdjust>, String> {
+    let root = crate::instance_root(&app, &instance_id)?;
+    let overlay = match overlay.as_deref().map(|v| v.to_ascii_lowercase()) {
+        Some(v) if v == "native" => GlOverlay::Native,
+        // 默认按翻译层处理：手机上传递下来的运行层目前只有 GL4ES/ANGLE 一类。
+        _ => GlOverlay::Translated,
+    };
+    Ok(downgrade_configs(&root, overlay))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1163,6 +1407,139 @@ mod tests {
         let demo = again.iter().find(|o| o.file_name == "demo.jar").unwrap();
         assert!(!demo.changed);
         assert_eq!(std::fs::read(dir.join("demo.jar")).unwrap(), rewritten);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pin_line_replaces_keeps_comments_and_appends_only_when_allowed() {
+        let src = "# 用户自己的说明 mixin.features.chunk_rendering=true\nmixin.features.chunk_rendering=true\nother=1\n";
+        let (out, hits) = pin_line(
+            src,
+            "mixin.features.chunk_rendering",
+            "mixin.features.chunk_rendering=false",
+            true,
+        );
+        assert_eq!(hits, 1);
+        assert_eq!(
+            out,
+            "# 用户自己的说明 mixin.features.chunk_rendering=true\nmixin.features.chunk_rendering=false\nother=1\n"
+        );
+
+        // 键不存在 + 允许补行（properties）：追加到末尾。
+        let (appended, hits) = pin_line("a=1\n", "mixin.features.chunk_rendering", "mixin.features.chunk_rendering=false", true);
+        assert_eq!(hits, 1);
+        assert_eq!(appended, "a=1\nmixin.features.chunk_rendering=false\n");
+
+        // 键不存在 + 不许补行（toml/cfg 会写进错误的表）：原样返回。
+        let (same, hits) = pin_line("stencilBufferEnabledX = true\n", "stencilBufferEnabled", "stencilBufferEnabled = false", false);
+        assert_eq!(hits, 0);
+        assert_eq!(same, "stencilBufferEnabledX = true\n");
+
+        // CRLF 文件保持 CRLF。
+        let (crlf, hits) = pin_line("a=1\r\nb=2\r\n", "b", "b=ok", false);
+        assert_eq!(hits, 1);
+        assert_eq!(crlf, "a=1\r\nb=ok\r\n");
+
+        // Forge cfg 的前缀自带 '='，尾字符是值而不是分隔符，也必须命中。
+        let (cfg, hits) = pin_line("B:useShaders=true\nI:volume=5\n", "B:useShaders=", "B:useShaders=false", false);
+        assert_eq!(hits, 1);
+        assert_eq!(cfg, "B:useShaders=false\nI:volume=5\n");
+        // 同名前缀的兄弟键不能顺手改掉。
+        let (sibling, hits) = pin_line(
+            "mixin.features.chunk_rendering.enabled=true\n",
+            "mixin.features.chunk_rendering",
+            "mixin.features.chunk_rendering=false",
+            true,
+        );
+        assert_eq!(hits, 1, "不该改掉 .enabled 那行");
+        assert_eq!(
+            sibling,
+            "mixin.features.chunk_rendering.enabled=true\nmixin.features.chunk_rendering=false\n"
+        );
+    }
+
+    #[test]
+    fn downgrade_configs_only_touches_existing_files_and_is_idempotent() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let dir = std::env::temp_dir().join(format!(
+            "aurora-compat-cfg-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let config = dir.join("config");
+        std::fs::create_dir_all(config.join("brandon3055")).unwrap();
+        std::fs::create_dir_all(config.join("pixelmon")).unwrap();
+        std::fs::write(
+            config.join("sodium-mixins.properties"),
+            "# keep me\nmixin.features.chunk_rendering=true\nmixin.features.block_tesr=true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            config.join("brandon3055/DraconicEvolution.cfg"),
+            "B:useShaders=true\nI:volume=5\n",
+        )
+        .unwrap();
+        // 只有一行已满足规则的模组，不该被写盘。
+        std::fs::write(
+            config.join("embeddium-mixins.properties"),
+            "mixin.features.chunk_rendering=false\n",
+        )
+        .unwrap();
+
+        let results = downgrade_configs(&dir, GlOverlay::Translated);
+        let names: BTreeSet<&str> = results.iter().map(|r| r.file.as_str()).collect();
+        assert!(names.contains("sodium-mixins.properties"));
+        assert!(names.contains("brandon3055/DraconicEvolution.cfg"));
+        // 没跑过的模组：config 里根本没有这个文件，就不该出现在结果里。
+        assert!(!names.contains("immersiveengineering-client.toml"));
+
+        let sodium = results
+            .iter()
+            .find(|r| r.file == "sodium-mixins.properties")
+            .unwrap();
+        assert_eq!(sodium.error, None);
+        assert_eq!(sodium.applied.len(), 1);
+        let after = std::fs::read_to_string(config.join("sodium-mixins.properties")).unwrap();
+        assert!(after.contains("# keep me"), "注释被吃掉了：{after}");
+        assert!(after.contains("mixin.features.chunk_rendering=false"));
+        assert!(after.contains("mixin.features.block_tesr=true"));
+        assert!(!after.contains("=true\nmixin.features.chunk_rendering"));
+        assert!(std::fs::read_to_string(
+            dir.join(BACKUP_DIR).join("config").join("sodium-mixins.properties")
+        )
+        .unwrap()
+        .contains("chunk_rendering=true"));
+
+        // 本来就是对的文件：不改动、不备份。
+        let embeddium = results
+            .iter()
+            .find(|r| r.file == "embeddium-mixins.properties")
+            .unwrap();
+        assert!(embeddium.applied.is_empty());
+        assert_eq!(embeddium.backup, None);
+        assert!(!dir.join(BACKUP_DIR).join("config").join("embeddium-mixins.properties").exists());
+
+        // 幂等：再跑一次什么都不改。
+        let again = downgrade_configs(&dir, GlOverlay::Translated);
+        assert!(again.iter().all(|r| r.applied.is_empty()));
+        assert_eq!(
+            std::fs::read_to_string(config.join("sodium-mixins.properties")).unwrap(),
+            after
+        );
+
+        // 与渲染无关的 Discord 那条，在原生 GL 下同样生效；Sodium 那条已经不变化所以不出现。
+        std::fs::write(config.join("pixelmon/config.yml"), "use-discord-rich-presence: true\nname: x\n")
+            .unwrap();
+        let native = downgrade_configs(&dir, GlOverlay::Native);
+        let discord = native
+            .iter()
+            .find(|r| r.file == "pixelmon/config.yml")
+            .unwrap();
+        assert_eq!(discord.applied.len(), 1, "Discord RPC 规则不该被渲染档位挡住");
+        assert!(std::fs::read_to_string(config.join("pixelmon/config.yml"))
+            .unwrap()
+            .contains("use-discord-rich-presence: false"));
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

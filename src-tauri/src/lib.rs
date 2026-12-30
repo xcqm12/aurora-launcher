@@ -6548,7 +6548,7 @@ async fn launch_instance_inner(
             ));
         }
         return Err(format!(
-            "安卓端不能在启动器里直接运行游戏：实例「{}」（{version_id}）已就绪，请在实例管理的「整合包与世界」里点「交给手机运行层」交接给外部运行层启动。",
+            "实例「{}」（{version_id}）已经装好，但这个安卓包还不能在本机跑游戏：进程内 JVM 只通了自测，渲染 Surface 还没接上。请在「整合包与世界」里点「交给手机运行层」，把 .mrpack 交给外部运行层启动。",
             instance.name
         ));
     }

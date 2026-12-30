@@ -3308,3 +3308,76 @@ button:disabled {
     min-height: 40px;
   }
 }
+
+/* ===== 横版（手机转屏 / 矮宽窗口）=====
+   上面那段是给竖屏用的：侧栏整条铺满宽度，正文堆在它下面。横屏时屏幕只有三百多
+   CSS 像素高，这么排等于把正文推到两次滚动之后，而且 Minecraft 本身就是横屏玩的，
+   启动器转成横版才接得上。所以这里把侧栏收回左栏，正文走右侧独立滚动。 */
+@media (max-width: 1079px) and (orientation: landscape) {
+  body {
+    overflow: hidden;
+  }
+
+  .app-shell {
+    flex-direction: row;
+    height: 100dvh;
+    min-height: 100dvh;
+    overflow: hidden;
+  }
+
+  .sidebar {
+    flex: none;
+    width: 196px;
+    height: 100dvh;
+    padding: 10px 8px 10px calc(8px + env(safe-area-inset-left, 0px));
+    border-right: 1px solid rgba(255, 255, 255, 0.06);
+    border-bottom: none;
+  }
+
+  .brand {
+    gap: 8px;
+    padding: 0 2px 12px;
+  }
+
+  .brand-copy small {
+    font-size: 9px;
+  }
+
+  .main-content {
+    height: 100dvh;
+    padding: 12px 14px 24px;
+    padding-top: calc(12px + env(safe-area-inset-top, 0px));
+    overflow-y: auto;
+  }
+
+  .topbar {
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+
+  /* 横屏有横向空间，列表和筛选恢复两列，别浪费掉一半宽度 */
+  .stats-grid,
+  .quick-grid,
+  .instance-grid,
+  .filter-grid,
+  .two-columns,
+  .music-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  /* 面板改成居中对话框：全屏高的抽屉在横屏会把内容压成一条窄带 */
+  .modal,
+  .modal.wide {
+    width: min(92vw, 720px);
+    max-height: 88dvh;
+    border: 1px solid var(--line);
+    border-radius: 14px;
+  }
+
+  .modal.wide.manager-modal {
+    width: min(94vw, 860px);
+    max-width: 94vw;
+    height: 88dvh;
+    max-height: 88dvh;
+  }
+}

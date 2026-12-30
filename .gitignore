@@ -14,7 +14,9 @@
 .cargo/config.toml
 
 # Tauri generated artifacts
-/src-tauri/gen/
+# gen/android 里的安卓工程本体要入库（新克隆要能重打 APK），只排除产物：
+# 具体规则见 src-tauri/gen/android/.gitignore，这里只收根级目录。
+/src-tauri/gen/schemas/
 /src-tauri/target/
 
 # IDE / OS

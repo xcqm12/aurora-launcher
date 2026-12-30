@@ -165,6 +165,12 @@ fn zip_urls(entry: &IndexEntry, base: &str, version: &str) -> Vec<String> {
         "https://github.com/xcqm12/aurora-launcher/releases/download/v{}/{}",
         version, entry.zip
     ));
+    // 版本号来自 package_info，安卓包的 versionName 未必等于挂着运行层的 tag，
+    // 所以再给一条与版本无关的 latest 兜底（只认非草稿非预发布的最新正式版）。
+    urls.push(format!(
+        "https://github.com/xcqm12/aurora-launcher/releases/latest/download/{}",
+        entry.zip
+    ));
     urls.dedup();
     urls
 }
@@ -828,6 +834,15 @@ mod tests {
                 .unwrap()
                 > 0
         );
+        let latest = urls
+            .iter()
+            .position(|url| url.contains("releases/latest/download/"))
+            .expect("缺少与版本无关的 latest 兜底");
+        assert!(latest > urls
+            .iter()
+            .position(|url| url.contains("releases/download/v0.7.5.4"))
+            .unwrap());
+        assert_eq!(urls.len(), urls.iter().collect::<std::collections::HashSet<_>>().len());
     }
 
     #[test]

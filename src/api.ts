@@ -488,6 +488,10 @@ export type AndroidBootReport = {
   javaHomeProp: string;
   osArch: string;
   maxMemoryMib: number;
+  /* 内存重新分配三份账，与 src-tauri/src/android_runtime.rs 的 BootReport 对齐。 */
+  heapBudgetMib: number;
+  nativeBudgetMib: number;
+  reserveBudgetMib: number;
   processors: number;
   smokeDetail: string;
   message: string;

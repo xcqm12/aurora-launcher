@@ -14,6 +14,7 @@
 - [lwjgl-core-pack.sh](../../scripts/lwjgl-core-pack.sh)
 - [libffi-pack.sh](../../scripts/libffi-pack.sh)
 - [vma-pack.sh](../../scripts/vma-pack.sh)
+- [flite-stub-pack.sh](../../scripts/flite-stub-pack.sh)
 - [android-natives-pack.sh](../../scripts/android-natives-pack.sh)
 
 
@@ -39,9 +40,10 @@
 17. [libffi 之墙：回调机制在安卓上没有实现](#libffi-之墙回调机制在安卓上没有实现)
 18. [test11 真机：libffi 过了，墙挪到 GL 后端](#test11-真机libffi-过了墙挪到-gl-后端)
 19. [test12 真机：Vulkan loader 认到了，最后一颗是 vma](#test12-真机vulkan-loader-认到了最后一颗是-vma)
-20. [原生层组件包与十库预检](#原生层组件包与十库预检)
-21. [纯自研线与衍生产品不混用](#纯自研线与衍生产品不混用)
-22. [结论](#结论)
+20. [test13 真机：十颗齐了，窗口开出来，进程死在 flite 上](#test13-真机十颗齐了窗口开出来进程死在-flite-上)
+21. [原生层组件包与十库预检](#原生层组件包与十库预检)
+22. [纯自研线与衍生产品不混用](#纯自研线与衍生产品不混用)
+23. [结论](#结论)
 
 ## 引言
 
@@ -1805,6 +1807,133 @@ shaderc + spvc + vma + JNA** 这一整批，`vma` 是这批里我们唯一没有
 
 > 这一轮的结论边界照旧：Vulkan loader 这条路**在真机上被 LWJGL 认到了**，但后端还没建起来，
 > 上下文一个没有、一帧没上屏。test13（带 `liblwjgl_vma.so`）才是看能不能开出上下文的那一轮。
+
+## test13 真机：十颗齐了，窗口开出来，进程死在 flite 上
+
+包身份先钉住：`Aurora-Launcher-0.7.5.8-test13-arm64-release.apk` 共 19,917,590 B，
+SHA-256 `9d1fe660a5afb03d77324cb9e67976e3e3eda02bfd063b312e78e9dfd2909b48`，装机后
+`install-test.sh` 回读设备上的包哈希逐字节相同（`want=… got=…`）。闸门 16 项全绿，其中
+`liblwjgl_vma.so：vma 绑定导出 73（应 72+）、setupMalloc 1、C++/vma/vk 未解析 0`，
+symhash 与上游 `liblwjgl_vma-arm64-v8a.so` 一致（包内 379,440 B / 源 379,440 B）。
+启动那一步的坐标是这一轮重量的：侧栏「游戏实例」文字带 y 784–819 → (330,801)，
+实例卡里「进程内启动」图标 x 883–911 + 文字 x 946–1119、y 929–1001 → 中心 (1000,965)。
+第一轮按旧坐标点空过一次（屏上还停在「总览」），原因是这一版页面滚动位置不同，
+所以坐标每轮重量、点完先看右栏有没有变（44,311 个采样块变化才算数）。
+
+### 十颗点齐之后，`loadLibraries()` 这一关整段过了
+
+23,849 行 logcat 里 `Description:` / `Loading libraries` / `Loading order` **一条都没有**——
+test12 那句 `CrashReport.forThrowable(t, "Loading libraries")` 不再出现。原生层的加载轨迹：
+
+```
+[LWJGL] Loading library: /system/lib64/libvulkan.so
+        Module: org.lwjgl.vulkan
+[LWJGL] Loading library: …/natives/26.4.1/libfreetype.so
+[LWJGL] Loading library: …/natives/26.4.1/libspirv-cross.so
+[LWJGL] Loading library: …/natives/26.4.1/libshaderc.so
+[LWJGL] Loading library: …/natives/26.4.1/libopenal.so
+[LWJGL] Loading library: libEGL.so
+        libEGL.so not found in org.lwjgl.librarypath=…/natives/26.4.1
+        Loaded from system paths: /system/lib64/libEGL.so
+[LWJGL] Loading library: SDL3
+```
+
+启动自检那行也第一次给出了完整口径：`原生层装入 19 颗、十颗致命库可加载：… liblwjgl_vma.so 379440`。
+
+### 后端建起来了，窗口也开出来了
+
+这是十一轮以来第一次有图形上下文出现在日志里：
+
+```
+[12:25:52] [Render thread/INFO]: Backend library: LWJGL version 3.4.3+4
+[12:25:52] [Render thread/INFO]: Using graphics backend Vulkan, using drivers: 1.4.295 Qualcomm Technologies Inc. Adreno Vulkan Driver
+[12:25:52] [Render thread/INFO]: Using graphics device: Adreno (TM) 840 (QUALCOMM)
+[12:25:52] [Render thread/INFO]: Using graphics device extensions: … VK_KHR_android_surface (I), VK_KHR_swapchain (D), VK_KHR_surface (I), VK_EXT_debug_utils (I)
+[12:25:52] [Render thread/INFO]: Created window using SDL video driver: android
+```
+
+`VK_KHR_android_surface` + `VK_KHR_swapchain` 都在，`SDL video driver: android` 说明
+SDL 那层把 Surface 交下去了；`Enabling optional FeatureSet [EXT MultiDraw] / [Wireframe] /
+[Calibrated Timestamps]` 是 LWJGL 的 FeatureSet 协商在真机走完。test11 那句
+`EGL_BAD_ATTRIBUTE`（MC 的 OpenGL 后端要桌面 GL 3.3 core）和 test12 那句 `Loading library vma`
+都不再出现——**第一帧该走 Vulkan 这个判断，到这一轮是被真机接住了**。
+
+音频侧也起来了：`Supported backends: pulse, opensl, alsa, null, wave` →
+`Failed to initialize backend "pulse"` → `Initialized backend "opensl"`。
+
+### 然后进程不是抛异常死的，是 signal 11
+
+```
+Dec 31, 2026 12:25:53 PM com.sun.jna.NativeLibrary loadLibrary
+INFO: Looking for library 'flite'
+E/libsigchain(26990): reverting to SIG_DFL handler for signal 11, ucontext 0x7c0d17ce20
+I/ActivityManager( 4782): Process com.aurora.launcher (pid 26990) has died: fg  TOP
+I/Zygote  ( 3332): Process 26990 exited due to signal 11 (Segmentation fault)
+```
+
+最后一行 Java 输出是 JNA 在找 `flite`。归属靠的是三条**否定**证据，不是时间巧合：
+`Looking for library 'flite_cmu_us_kal16'` 没出现（它在 flite 之后一步），
+`Error while loading the narrator` 和 `ERROR : Couldn't load Narrator library` 也一行没有
+（整份 log 里 `Narrator|text2speech` 命中 0 行）。也就是说 `NarratorLinux` 的构造**根本没返回**，
+死在 JNA 找 `libflite.so` 这一步里面——Java 侧的 `catch` 拦不住 SIGSEGV。
+
+### 这条路径为什么在安卓上躲不掉（字节码）
+
+26.4.1 的版本 JSON 钉的是 `com.mojang:text2speech:1.19.12`。`javap -c` 读出来：
+
+- `net.minecraft.client.GameNarrator.<init>`：`invokestatic Narrator.getNarrator()`，无条件、无 handler；
+- `Narrator.getNarrator()`：`os.name.toLowerCase()` 含 `linux` → `setJNAPath(":")` → `new NarratorLinux()`，
+  整段包在 `Exception table: 0 33 → 86 Class java/lang/Throwable` 里，兜底是 `NarratorDummy`；
+- `NarratorLinux.<init>`：`FliteLibrary.loadNative()` → `CmuUsKal16.loadNative()` →
+  `flite_init()` 非 0 抛 `InitializeException` → `register_cmu_us_kal16(null)` 返回 NULL 也抛；
+- `FliteLibrary.loadNative()`：`Native.register(FliteLibrary.class, NativeLibrary.getInstance("flite"))`，
+  `catch(Throwable)` → `InitializeException("Failed to load library flite")`；
+- `CmuUsKal16.loadNative()`：同一套，库名 `flite_cmu_us_kal16`。
+
+我们那颗 Termux 重打包 JVM 报的 `os.name` 就是 `Linux`，所以 flite 这条路必走；
+机上没有 `libflite.so`，JNA 按名字 dlopen 失败后转去跑 `ldconfig -p` 兜底搜索
+（真机日志里紧挨着的 `Java_java_lang_ProcessImpl_forkAndExec+1320` 栈就是那次 fork），
+而这次搜索把宿主进程撞成了 SIGSEGV。`jna.noclasspath=true` 已经关掉了「从 jar 抽 glibc 那颗」，
+所以问题不在抽错库，而在**没找到之后的兜底**。
+
+### 这一轮的修法：两颗桩，把结局交回 MC 自己的 Java 兜底
+
+新增 `scripts/flite-stub-pack.sh`，编 `libflite.so`（arm64 6,112 B）与
+`libflite_cmu_us_kal16.so`（arm64 5,544 B）。这两份 C 文件是本仓库自己写的（MIT），
+没有抄上游 CMU Flite 的源码或符号表，只按 `javap -p` 读到的六个 native 方法名对齐：
+`flite_init` / `flite_synth_text` / `utt_wave` / `play_wave` / `cst_wave_rescale` /
+`delete_utterance`，kal16 那颗只有 `register_cmu_us_kal16`。
+
+**`register_cmu_us_kal16` 故意返回 NULL**：MC 看到 NULL 就抛
+`InitializeException("flite_cmu_us_kal16 failed to register")`，`getNarrator()` 捕获后换
+`NarratorDummy`，并在日志里留下 `Error while loading the narrator`。这句话在 test14 里同时是
+两个证据——桩被 dlopen 到了，以及崩溃点已经从原生挪回 Java。
+
+为什么不干脆编真 flite：flite 的放音走 `play_wave` → OSS/ALSA，bionic 上两条都没有，
+真编一份只是把崩溃点从 dlopen 挪到放音；朗读在安卓上本来就该交给系统无障碍服务。
+
+接线三处：`install_bundled_library` 清单从四颗变六颗；新增 `jna.library.path=<natives 目录>`
+（`jna.boot.library.path` 只管 `libjnidispatch.so`，应用层按名字加载看的是这一条）；
+`release-apk-abi.sh` 的烤入清单加两颗；闸门加 4c 环（六符号逐条点名 + kal16 的
+`register_cmu_us_kal16` 在位）并把两颗纳入 symhash 比对。
+
+### 这一轮同时暴露的三处非致命缺口
+
+日志已经拍到，但都还没修，按轻重排：
+
+1. **资源对象不全**：`Failed to open pack …/assets/objects/37/37113b3d…`、
+   `NoSuchFileException …/assets/objects/80/8030dd9d…`、`Failed to parse vanilla pack metadata`。
+   虚拟资源包打不开，进世界前就会体现成材质缺失——这是启动器侧资源下载/校验的活。
+2. **HTTPS 全断**：`[Minecraft Services Discovery/WARN]: Failed to connect`、
+   `Services are unavailable`、`Failed to fetch user properties`。根因是 test11 已经定位的
+   重打包 JRE 里没有 `cacerts`（`trustAnchors parameter must be non-empty`），仍按单变量原则押后。
+3. **日志文件建不出来**：`Cannot access RandomFile java.io.FileNotFoundException: logs/latest.log`
+   → log4j 的 `RollingRandomAccessFileAppender` 整条挂掉。`-Duser.dir` 已经按 `--gameDir` 下发，
+   但 `logs/` 这一级目录没人建，所以那条修复只完成了一半。
+
+> 边界照旧说清楚：**窗口开出来了不等于画面出来了**。这一轮 `t13-after.png` 里是启动器自己的
+> 界面（进程 12:25:53 就死了，前台回到 `MainActivity`），一帧都没有上屏。test14 要看的有两件：
+> `Error while loading the narrator` 有没有出现，以及过了这一点之后主循环能不能撑到第一次 present。
 
 ## 原生层组件包与十库预检
 

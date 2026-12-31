@@ -243,6 +243,16 @@ fn boot_android(
         "jna.boot.library.path".to_string(),
         plan.natives_dir.clone(),
     ));
+    // `jna.boot.library.path` 只管 JNA 自己那颗 `libjnidispatch.so`；应用层按名字加载的库
+    // （MC 的 text2speech 就是 `NativeLibrary.getInstance("flite")`）看的是
+    // `jna.library.path`。不钉这一条，JNA 在系统路径里找不到时会退到 `ldconfig -p` 那条兜底
+    // 搜索，而那条搜索在真机上把宿主进程撞成了 SIGSEGV（test13：最后一行 Java 输出是
+    // `Looking for library 'flite'`，narrator 的两条日志一行都没有，进程 signal 11 死）。
+    // 指到 natives 目录，flite 那两颗桩就在里面，第一次 dlopen 即命中。
+    sys_props.push((
+        "jna.library.path".to_string(),
+        plan.natives_dir.clone(),
+    ));
     // 放不到就让它干脆地失败：`jna.noclasspath` 关掉「从 jar 抽内置 so」这条退路，
     // 否则报出来的又是那句误导性的 `library "libc.so.6" not found`（抽的是 glibc 那颗）。
     // `jna.debug_load` 把 JNA 逐目录查找的过程写进日志，真机上这是唯一能看清它去了哪的通道。
@@ -271,6 +281,10 @@ fn boot_android(
     // LWJGL 核心那四颗 `liblwjgl.so` / `liblwjgl_opengl.so` / `liblwjgl_stb.so` /
     // `liblwjgl_vma.so` 都是我们自己从上游源码为 bionic 编的（LWJGL 3.4.3 是 BSD-3-Clause；
     // 编法与哈希见 `scripts/lwjgl-core-pack.sh` 与 `scripts/vma-pack.sh`），随 APK 一起装。
+    // 另外两颗 `libflite.so` / `libflite_cmu_us_kal16.so` 是**桩**，不是上游 flite：MC 26.4 的
+    // text2speech 在 `os.name=Linux` 上必走 flite，机上没有那颗时 JNA 的兜底搜索会把进程撞成
+    // SIGSEGV（test13）。桩让第一次 dlopen 就成功，MC 于是走它自己写好的 Java 兜底换成
+    // NarratorDummy。编法见 `scripts/flite-stub-pack.sh`。
     // LWJGL 找它们只看
     // `org.lwjgl.librarypath` 和 `java.library.path`，这两条的头一项都是 natives 目录，
     // 所以复制进 natives 目录就命中——真机原样报的是 `Failed to locate library: liblwjgl.so`，
@@ -294,7 +308,14 @@ fn boot_android(
     match bundled_sources() {
         Err(reason) => out.detail = format!("{reason}；{detail}", reason = reason, detail = out.detail),
         Ok(sources) => {
-            for name in ["liblwjgl.so", "liblwjgl_opengl.so", "liblwjgl_stb.so", "liblwjgl_vma.so"] {
+            for name in [
+                "liblwjgl.so",
+                "liblwjgl_opengl.so",
+                "liblwjgl_stb.so",
+                "liblwjgl_vma.so",
+                "libflite.so",
+                "libflite_cmu_us_kal16.so",
+            ] {
                 let mut placed = None;
                 let mut trouble = String::new();
                 for source in &sources {

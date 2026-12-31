@@ -6,10 +6,10 @@
 - [android_boot.rs](../../src-tauri/src/android_boot.rs)
 - [android_gl.rs](../../src-tauri/src/android_gl.rs)
 - [android_renderer.rs](../../src-tauri/src/android_renderer.rs)
-- [android_runtime.rs](../../src-tauri/src/android_runtime.rs)
 - [handoff.rs](../../src-tauri/src/handoff.rs)
 - [picker.rs](../../src-tauri/src/picker.rs)
 - [device.rs](../../src-tauri/src/device.rs)
+- [lib.rs](../../src-tauri/src/lib.rs)
 
 
 
@@ -18,12 +18,13 @@
 1. [引言](#引言)
 2. [项目结构](#项目结构)
 3. [核心组件](#核心组件)
-4. [架构总览](#架构总览)
-5. [详细组件分析](#详细组件分析)
-6. [依赖关系分析](#依赖关系分析)
-7. [性能与风险](#性能与风险)
-8. [故障排查指南](#故障排查指南)
-9. [结论](#结论)
+4. [渲染档位预设](#渲染档位预设)
+5. [架构总览](#架构总览)
+6. [详细组件分析](#详细组件分析)
+7. [依赖关系分析](#依赖关系分析)
+8. [性能与风险](#性能与风险)
+9. [故障排查指南](#故障排查指南)
+10. [结论](#结论)
 
 ## 引言
 
@@ -38,15 +39,17 @@
 
 ## 项目结构
 
-五个 Rust 源文件分别承担不同职责：
+六个 Rust 源文件分别承担不同职责：
 
 | 文件 | 职责 | 运行平台条件 |
 | --- | --- | --- |
-| [android_boot.rs](../../src-tauri/src/android_boot.rs) | 构建 `AndroidPlan`、准备 classpath、选择 Java 运行时与渲染预设、进入 Surface 线程执行六阶段 Java 自检 | Android 侧实际排队；非 Android 只返回计划 |
+| [android_boot.rs](../../src-tauri/src/android_boot.rs) | 构建 `AndroidPlan`、准备 classpath、匹配目标 Java 对应的内置运行层、选择渲染档位、进入 Surface 线程执行六阶段 Java 自检 | Android 侧实际排队；非 Android 只返回计划 |
+| [android_renderer.rs](../../src-tauri/src/android_renderer.rs) | 按窗口后端与 ABI 求解 Mesa / ANGLE / GL4ES 等渲染后端档位，产出 env、props、found、missing 与可供 `java.library.path` 追加的目录 | Android |
 | [android_gl.rs](../../src-tauri/src/android_gl.rs) | 从 Kotlin `Surface` 取出 `ANativeWindow`，自己创建 EGL Display / Config / Context / Surface，执行探测帧；当前 thread 已 current 后调用 `boot_on_surface` 中的工作函数 | Android |
 | [handoff.rs](../../src-tauri/src/handoff.rs) | 把实例导出为 `.mrpack`，构造 FileProvider URI 和 `ACTION_VIEW` Intent，探测可用目标，写 MediaStore 下载目录，组装结果 | Android |
 | [picker.rs](../../src-tauri/src/picker.rs) | rfd 对话框封装；Android 上整个模块退化为空结果，由其他路径接管 | 全部平台 |
 | [device.rs](../../src-tauri/src/device.rs) | 采集 ABI、API 级别、GPU 线索、内存与线程数，并在应用私有目录里执行可执行探针与 dlopen 探针 | Android 提供完整探针；非 Android 返回最小数据 |
+| [lib.rs](../../src-tauri/src/lib.rs) | 声明上述 `mod` 入口，并注册 `android_runtime_status` / `android_runtime_install` / `android_runtime_selftest` / `android_gl_probe` 等 Tauri 命令 | 全部平台 |
 
 ```mermaid
 graph TB
@@ -63,6 +66,7 @@ graph TB
 
     subgraph "进程内 JVM"
         Plan["AndroidPlan 与 classpath"]
+        Renderer["WindowBackend → 渲染档位"]
         Loader["URLClassLoader"]
         Main["反射 main(String[])"]
         Stages["①～⑥ 阶段日志"]
@@ -86,7 +90,8 @@ graph TB
     EGL --> GL
     GL --> Current
     Current --> Plan
-    Plan --> Loader
+    Plan --> Renderer
+    Renderer --> Loader
     Loader --> Main
     Main --> Stages
 
@@ -103,6 +108,7 @@ graph TB
 
 - [android_gl.rs:300-440](../../src-tauri/src/android_gl.rs#L300-L440)
 - [android_boot.rs:1-220](../../src-tauri/src/android_boot.rs#L1-L220)
+- [android_renderer.rs:200-430](../../src-tauri/src/android_renderer.rs#L200-L430)
 - [handoff.rs:20-190](../../src-tauri/src/handoff.rs#L20-L190)
 - [device.rs:1-180](../../src-tauri/src/device.rs#L1-L180)
 
@@ -110,6 +116,8 @@ graph TB
 
 - [android_boot.rs:1-60](../../src-tauri/src/android_boot.rs#L1-L60)
 - [android_gl.rs:1-30](../../src-tauri/src/android_gl.rs#L1-L30)
+- [android_renderer.rs:1-30](../../src-tauri/src/android_renderer.rs#L1-L30)
+- [lib.rs:1-25](../../src-tauri/src/lib.rs#L1-L25)
 - [handoff.rs:1-40](../../src-tauri/src/handoff.rs#L1-L40)
 - [picker.rs:1-15](../../src-tauri/src/picker.rs#L1-L15)
 - [device.rs:1-20](../../src-tauri/src/device.rs#L1-L20)
@@ -280,6 +288,133 @@ GPU 线索优先读 `/sys/class/kgsl/kgsl-3d0/gpu_model` 或 mali 路径；都�
 - [device.rs:140-260](../../src-tauri/src/device.rs#L140-L260)
 - [device.rs:260-456](../../src-tauri/src/device.rs#L260-L456)
 
+## 渲染档位预设
+
+这部分是 Android 进程内启动链新加入的一环：在 JVM 启动前，根据 JAR 清单推导窗口后端、按 ABI 求出一套可用的 Mesa / ANGLE / GL4ES 渲染后端，把环境变数和 `-Dorg.lwjgl.*.libname` 属性下发给 Java。
+
+### 设计原则：表不是移植代码
+
+`android_renderer` 模块被刻意写成“数据表，不是移植代码”。上游（FCL / Zalith / Amethyst）的做法是“换渲染后端 = 换一组 `-Dorg.lwjgl.*.libname` 属性 + 一组环境变量 + 一个能被 dlopen 到的 `.so`，游戏本体一个字节都不改”，这套约定可以直接复用。本仓库维护 MIT，而上游是 GPL-3.0 / LGPL-3.0，所以共享的只有协议事实：LWJGL 的配置属性名、Mesa 的 `MESA_*` / `GALLIUM_DRIVER`、ANGLE 的 `libEGL_angle.so` 这类 soname 和清单路径。
+
+表中每一个 soname 都是实测出来的，来源是 Termux main 的 `mesa 26.3.3`、`libglvnd 1.7.1`、`angle-android 2.1.24923`、`mesa-vulkan-icd-*`、`vulkan-loader-android 30`、`openal-soft 1.25.2` 这几个 deb 的文件清单，不是照抄别家的字符串。
+
+### 窗口后端来自版本 JAR 清单
+
+`WindowBackend` 只有两档：GLFW 与 SDL。判据来自实测的版本 JSON —— 26.3-snapshot-3 及以前列的是 `org.lwjgl:lwjgl-glfw`，MC 26.4 起换成 `org.lwjgl:lwjgl-sdl`。注意这不是对 GPU 能力的判断：窗口层换家才是真正的停步点。两个名字都认不出时按覆盖面更广的 GLFW 处理，猜错的代价只是多报一次“缺 SDL”。
+
+| 入口片段 | 判定结果 |
+| --- | --- |
+| `lwjgl-sdl` / `lwjgl3-sdl` | `Sdl` |
+| `lwjgl-glfw` | `Glfw` |
+| 均未出现 | `Glfw`（兜底，代价是可能多出“缺 SDL”告警） |
+
+这一点非常重要：26.4+ 上 `WindowBackend::Sdl` 会让任何一档都因为 `sdl_ready == false` 而被拒绝，此时 `select` 返回 `None`，调用方会把“探了几档、各缺几项”原样贴给用户，而不是用一个默认档位掩盖真实的限制。
+
+### 六个档位的含义与取舍
+
+| id | label | gl | egl | needs 要点 | sdl_ready | 使用场景 |
+| --- | --- | --- | --- | --- | --- | --- |
+| zink | Mesa Zink（桌面 GL→Vulkan，走 glvnd 分发） | `libGL.so` | `libEGL.so` | glvnd dispatch、GLX、EGL_mesa、`zink_dri.so`、`50_mesa.json` | false | 有 Mesa/Zink 的设备首选，可随仓库分发 |
+| turnip | Mesa Zink + Turnip（高通 Adreno 的 Vulkan ICD） | `libGL.so` | `libEGL.so` | zink 全套 + `libvulkan.so` + `libvulkan_freedreno.so` + freedreno ICD 清单 | false | 高通 Adreno，仅 64 位验证过 |
+| llvmpipe | Mesa Zink + lavapipe（CPU 兜底） | `libGL.so` | `libEGL.so` | zink 全套 + `libvulkan_lvp.so` + lvp ICD 清单 | false | 无 GPU 加速时只够验证渲染链通不通 |
+| angle | ANGLE（GLES-on-Vulkan，仅覆盖 opengles 绑定） | 空 | `libEGL_angle.so` | `libEGL_angle.so` + `libGLESv2_angle.so` | false | 单用不够，需搭配 GL4ES / MobileGlues 之类的翻译层 |
+| system-gles | 系统 GLES 直通（不装翻译层） | 空 | 空 | 无 | false | 什么都不覆盖，纯粹为了让启动日志把缺哪个符号报清楚 |
+| gl4es | GL4ES（桌面 GL→GLES 翻译层） | `libgl4es_114.so` | `libEGL.so` | `libgl4es_114.so` + `libEGL.so` | false | 自备 .so 到运行层 `lib/` 下即可 |
+
+注意这几条边界：
+
+- GL4ES 在 Termux main 中不存在包，仓库也不分发别家编译产物，只能由用户自己放进运行层目录。
+- Angle 只提供 GLES 层，而 MC 桌面版要的是 `org.lwjgl.opengl`（桌面 GL 入口点），所以这一档单独用不起来。
+- `system-gles` 的 `needs` 为空，因此 `usable` 恒为 true——它的价值是让游戏自己报缺哪个符号。
+- 现在没有任何一档标记 `sdl_ready`，所以 26.4+ 下 `pick(backend=Sdl)` 一定返回 `None`；这是行为上的真实边界。
+
+### 求解链路：prefix → locate → resolve → evaluate → pick
+
+```mermaid
+flowchart LR
+    A["from_jars(classpath)"] --> B["WindowBackend"]
+    B --> C["prefix_roots(store, termux_prefix)"]
+    C --> D["evaluate(PROFILES, abi)"]
+    D --> E{"forced != auto?"}
+    E -->|是| F["按 id 精确匹配（即使不可用也要返回）"]
+    E -->|否| G["筛选 usable 且满足窗口层需求的第一档"]
+    G --> H{"能找到?"}
+    H -->|是| I["Selection{chosen, summary 行}"]
+    H -->|否| J["summary 列出每档缺几项"]
+```
+
+`prefix_roots` 的顺序是经过刻意安排的：`store/renderer` 排在前头，Termux `$PREFIX` 排在后面。理由很简单——`libGL.so` 谁在前面就用谁，随运行层一起分发的那份版本可控，不该被机器上任意一份 Termux mesa 顶掉。当 store 为空时不会往列表里塞空路径，只剩一条 Termux 前缀。
+
+`locate` 对每个 `needs` 模板做 `{abi}` 展开后再逐目录查找，命中时记住的是**根目录**而不是命中的文件本身——因为 `{prefix}` 要被展开成根目录，如果把文件路径当成 prefix 会拼出类似 `.../lib/libGL.so/lib/dri` 的畸形路径。模板中的 `{prefix}` 与 `{abi}` 都在 `expand` 里做一次替换，确保 `GLIBGL_DRIVERS_PATH` 指向的是正确的 driver 目录而非上层目录。
+
+`resolve` 依次做三件事：遍历 `needs` 记录命中与缺失、单独查 `org.lwjgl.opengl.libname` 与 `org.lwjgl.egl.libname` 对应的 `lib/<soname>`（空串跳过）、最后按 `hit_root → roots.first() → "/"` 的顺序推演出 env 与 props 用到的根。只要 `missing` 非空就说明该档不可用，note 里会带上“缺 N 项：xxx”的明细。
+
+`evaluate` 把所有 Profile 解出来并按 `!usable` 排序——可用的排前面，彼此之间保持表内优先级顺序。这正是“列表顺序就是回退顺序”的统一写法。
+
+`pick` 接受一个 `forced` 参数：`auto` 等价于“表里第一个可用且能顶住这个窗口后端的”，指定 id 时**即使不可用也会返回**，这是为了让用户手工选择的档位仍然能拿到详细的失败原因。
+
+### 命中前后的传播链路
+
+`boot_android` 里的顺序决定了“什么东西在 JVM 启动之前就已经落地”：
+
+1. 从 `plan.required_java` 挑运行层：`26.4.1 要 Java 25，老版本要 21，两份可以并存`。
+2. 用 `runtime_root(app) + abi` 求 `renderer`；abi 拿不到（比如 x86 手机）直接 `None`，调用方在消息里补一句“本机架构不是 aarch64/arm，没有对应的渲染预设”。
+3. 取 `chosen`：`selected.chosen` 为 None 时整块 env/props 都不会下发。
+4. 先填充 `extra_dirs`：ABI 合法时取 `system_dirs(abi)`，再把命中项 `.so` 所在目录追加进去——Termux 形状下的 `<prefix>/lib` 要进 `java.library.path`，Mesa 兄弟依赖（`libgallium-*.so` 那一堆）正是靠 linker 在同一目录里找到的。
+5. 算 `sys_props` 清单：**纯字符串逻辑，主机上就能测**；JNI 那侧只负责逐条 `setProperty`。固定下发的有三条——`org.lwjgl.librarypath` 指向 `plan.natives_dir`、`java.library.path` 用 `library_path(plan.natives_dir, &extra_dirs)` 拼装、`org.lwjgl.util.Debug=true`；随后把 `chosen.props` 合并进去。
+6. 记录 `renderer_note`：“命中那一档的来路”或“本机架构不是 aarch64/arm，没有对应的渲染预设”。
+7. **把命中详情拼进 `out.detail`，不挤进度卡片那行**。
+8. `ensure_jvm`、解压 natives、比较 Java 主版本。
+9. 把工作闭包交给 `android_gl::boot_on_surface`，成功后把阶段文本追加到 `detail` 末尾。
+
+注释给出了为什么必须在起 JVM 之前就设好的理由：Mesa 那些变量是运行时 `getenv` 的，等 Java 侧跑起来再设就晚了；`LD_LIBRARY_PATH` 更特殊——linker 在进程启动时就缓存过了，运行期改了没用，所以库的位置只能走 `-D` 属性，见 `android_runtime` 模块头。
+
+`system_dirs(abi)` 追加的是系统分区里那批图形库所在的目录。`java.library.path` 只管 `System.loadLibrary` 找得到 `liblwjgl.so` 这一层，Mesa / ANGLE 自己的兄弟依赖（`libGL.so` 拉 `libgallium-*.so`）走的是 linker，所以把 `/system` 与 `/vendor` 的库目录连同 `egl` 子目录一起递过去。按 ABI 分是因为 32 位机器的系统库在 `/system/lib`，写 `lib64` 等于没加：`aarch64` 追加 `/system/lib64`、`/vendor/lib64`、`/system/lib64/egl`，其它 ABI 追加 `/system/lib`、`/vendor/lib`、`/system/lib/egl`。不按 SDK 分档，因为目录不存在时 linker 直接跳过，多带几条没有代价。
+
+`library_path(store, extra)` 的作用是**追加而不是替换**：Termux 的 `$PREFIX/lib` 和系统目录都得在里面，覆盖写法会让 Mesa 找不到自己的 `libgallium`。结果先放 store，再 extend extra，最后 `dedup` 去重并按 `:` 连接——linker 是按顺序找第一个的，所以顺序同样重要。
+
+### 缺项写实例日志的行为
+
+`BootAttempt.stage` 只有在计划阶段、classpath 为空、Java Home 找不到、`ensure_jvm` 失败和 Surface 起不来时才会更新。命中渲染档位后的行为是：
+
+- `message` 里带上“已排队：classpath …、游戏参数 …、mainClass …；运行时 Java X 低于 Y……；Mesa 渲染档位……”一段；
+- `out.detail` 里追加“{} 渲染档位 {label}：{note}”，其中 note 来自 `Resolution.note`，即“备注｜缺 N 项：xxx”或原版备注；
+- Surface 成功时，又把六阶段的阶段文本以空格拼接追加进 `detail`。
+
+这意味着**“本机架构没有对应预设”“这一档缺哪几项”“六阶段每条属性都打 ✓ 还是 ✗”**全部落在 `detail`（实例日志）里，不会污染进度卡片那行提示。上游看的是“这档能到哪个版本、在这台机器上差什么”，属于值得留着回看的诊断信息。
+
+```mermaid
+flowchart TD
+    Plan["AndroidPlan<br/>plan.required_java"] --> Rm["installed_java_home(required_java)"]
+    Rm --> Be["WindowBackend.from_jars(classpath + missing_natives)"]
+    Be --> Sel["select(root, abi, backend)"]
+    Sel --> Hit{"chosen 非空?"}
+    Hit -->|"是"| Env["set_env(key,val) × 命中档 env"]
+    Env --> Extra["extra_dirs += system_dirs(abi) + found(.so) 父目录"]
+    Extra --> Props["sys_props += org.lwjgl.librarypath / java.library.path / Debug"]
+    Props --> MoreProps["合并 chosen.props（org.lwjgl.*.libname 等）"]
+    MoreProps --> Detail["out.detail 追加「渲染档位 label」+ note"]
+    Detail --> Boot["ensure_jvm → unpack_android_natives"]
+    Boot --> Surface["boot_on_surface(六阶段闭包)"]
+    Surface --> Ok["ok=true，阶段文本追加 detail"]
+    Hit -->|"否"| Note["renderer_note 写进 message：无对应预设"]
+    Note --> Boot
+```
+
+**图表来源**
+
+- [android_boot.rs:120-220](../../src-tauri/src/android_boot.rs#L120-L220)
+- [android_renderer.rs:260-430](../../src-tauri/src/android_renderer.rs#L260-L430)
+- [android_renderer.rs:396-424](../../src-tauri/src/android_renderer.rs#L396-L424)
+
+**章节来源**
+
+- [android_renderer.rs:1-30](../../src-tauri/src/android_renderer.rs#L1-L30)
+- [android_renderer.rs:30-190](../../src-tauri/src/android_renderer.rs#L30-L190)
+- [android_renderer.rs:190-430](../../src-tauri/src/android_renderer.rs#L190-L430)
+- [android_renderer.rs:396-424](../../src-tauri/src/android_renderer.rs#L396-L424)
+- [android_renderer.rs:600-664](../../src-tauri/src/android_renderer.rs#L600-L664)
+
 ## 架构总览
 
 下图展示一次完整的 Android 自检到进程内启动的时序。注意命令调用是异步落库式的：排队的结果不能通过 `attempt` 的直接返回值获取，必须由前端读取上次结果。
@@ -289,6 +424,7 @@ sequenceDiagram
     participant UI as "Tauri 命令"
     participant Boot as "android_boot"
     participant Runtime as "android_runtime"
+    participant Renderer as "android_renderer"
     participant GL as "android_gl"
     participant Jvm as "JVM 线程"
     participant Stage as "反射启动六阶段"
@@ -300,6 +436,12 @@ sequenceDiagram
     else Android
         Boot->>Runtime: installed_java_home(required_java)
         Runtime-->>Boot: javaHome
+        Boot->>Renderer: from_jars(classpath + missing_natives)
+        Renderer-->>Boot: WindowBackend
+        Boot->>Runtime: runtime_root + abi
+        Boot->>Renderer: select(root, abi, backend)
+        Renderer-->>Boot: Selection{chosen?, line}
+        Boot->>Boot: set_env + sys_props 提前注入
         Boot->>Runtime: ensure_jvm(javaHome)
         Runtime-->>Boot: 已有或新建 JVM
         Boot->>GL: boot_on_surface(任务闭包)
@@ -322,15 +464,17 @@ sequenceDiagram
 
 - [android_boot.rs:80-220](../../src-tauri/src/android_boot.rs#L80-L220)
 - [android_gl.rs:300-370](../../src-tauri/src/android_gl.rs#L300-L370)
+- [android_renderer.rs:260-395](../../src-tauri/src/android_renderer.rs#L260-L395)
 
 **章节来源**
 
 - [android_boot.rs:80-220](../../src-tauri/src/android_boot.rs#L80-L220)
 - [android_gl.rs:300-370](../../src-tauri/src/android_gl.rs#L300-L370)
+- [lib.rs:7009-7040](../../src-tauri/src/lib.rs#L7009-L7040)
 
 ## 详细组件分析
 
-### AndroidBoot：计划、运行层与表面线程交接
+### AndroidBoot：计划、运行层、渲染档与表面线程交接
 
 `AndroidBoot` 并不是单纯地把 Java 程序启动起来，而是把问题拆解为“有没有计划”“能不能找到 JVM”“Surface 能不能 current”“反射链哪一段断了”。
 
@@ -340,16 +484,16 @@ sequenceDiagram
 2. 拼装类路径，把客户端 jar 前置。
 3. 检测缺失 jar 数量并给出补装提示。
 4. 桌面端立即返回，避免误解进程内链在任何平台上都有同样含义。
-5. Android 端确定 Java Home。
+5. Android 端确定 Java Home——`required_java` 决定用哪一份自带运行层（26.4.1 要 Java 25，老版本要 21，两份可以并存）。
 6. 从 jar 集合推导窗口后端，再根据 abi 选择渲染预设。
-7. 提前设置环境变量与系统属性。
+7. 提前设置环境变量与系统属性——`org.lwjgl.librarypath`、`java.library.path` 与 `org.lwjgl.util.Debug=true` 之外，还有 `chosen.props` 透传的 `-Dorg.lwjgl.*.libname` 等。
 8. 确保 JVM，并记录 `running_java`。
 9. 解压原生文件。
 10. 比较实际运行的主版本号与要求版本。
 11. 把工作闭包交给 `android_gl::boot_on_surface`。
 12. 成功后把阶段文本追加进 `detail`。
 
-值得注意的是，`plan.notes` 会被合并进 detail；natives 解压失败不会中断整条流程，只会作为补充说明出现。这说明“natives 不全”和“反射链失败”在本实现中被视为可以共存的缺陷。
+值得注意的是，`plan.notes` 会被合并进 `out.detail`；natives 解压失败不会中断整条流程，只会作为补充说明出现。这说明“natives 不全”和“反射链失败”在本实现中被视为可以共存的缺陷。而“命中这一档的来路和缺项”也是同样的做法——不进进度卡片，只留在实例日志里方便回看。
 
 **章节来源**
 
@@ -360,21 +504,17 @@ sequenceDiagram
 
 `android_gl` 是一个极小却敏感的 native 边界。它有意不用 `khronos-egl` 与 `gl` 高层 crate，只在离线构建、NDK 兼容性和运行时失败语义之间做取舍。
 
+#### 不再静态链接 libGLESv3.so
+
+文档中的原始表述是“不需要额外链 `libGLESv3`”，源码注释进一步说明了动机：GLES 3 才有的入口点一律用 `eglGetProcAddress` 现取，这样 GLES 2.0-only 的机器（系统里没有 `libGLESv3.so`）也不会连库都装不上。NDK stub 里 `glGetStringi` 只在 `libGLESv3.so`，如果写死一条 DT_NEEDED，在不支持的机器上是 `System.loadLibrary` 直接失败、整个启动器一个字节都起不来，而不是“少一个探测信息”。因此 `gl_get_stringi()` 通过 `eglGetProcAddress(b"glGetStringi\0")` 动态取，取不到就返回 None——部分驱动甚至对不认识的函数名回一个会置 `GL_INVALID_ENUM` 的桩，调用方还得靠错误位判断。
+
+#### 双路径扩展枚举
+
+`gl_extension_count()` 现在的行为是：先用 `eglGetIntegerv(GL_NUM_EXTENSIONS, ...)` 取数量，出错位就清空；能取到 `glGetStringi` 就按索引枚举最多 8192 项，且必须真的列出过条目才算走通索引路径；回退到 `GL_EXTENSIONS` 的空格分隔字符串统计，并把 `"—"` 过滤掉。之所以不把 `glGetStringi` 写成编译期链接，就是因为 GLES 2-only 设备上静态 DT_NEEDED 会让 `System.loadLibrary` 失败。
+
 #### EGL 候选策略
 
 配置选择从“资源最高”逐步退到“完全不指定 API”。五档分别是 ES3 + D24 + S8、ES3 + D16、ES3 + RGB565、ES2 + RGB565 和最后一条去掉 `RENDERABLE_TYPE` 的兜底项。只有当 `eglChooseConfig` 成功、返回 config 数量不为零且 config 指针非空时才接受。返回成功但 `num_config = 0` 的情况被单列为“无匹配”，用于区分“驱动拒绝 token”和“真的没有这个配置”。
-
-#### GLES 扩展计数
-
-扩展查询必须兼顾 GLES 2 与 GLES 3：
-
-- 先用 `GL_NUM_EXTENSIONS` 取数量。
-- 有错误位时清空后再继续。
-- 能取到 `glGetStringi` 就按索引枚举最多 8192 项。
-- 索引枚举结果为 0 时退回 `GL_EXTENSIONS` 的空格分隔字符串统计。
-- 空串和 `"—"` 不被计入。
-
-之所以不把 `glGetStringi` 写成编译期链接，是因为部分设备根本没有 `libGLESv3.so`，静态 DT_NEEDED 会让整个启动器连 `System.loadLibrary` 都失败。
 
 #### 三帧测试
 
@@ -407,42 +547,11 @@ flowchart TD
 
 **章节来源**
 
+- [android_gl.rs:1-30](../../src-tauri/src/android_gl.rs#L1-L30)
+- [android_gl.rs:230-300](../../src-tauri/src/android_gl.rs#L230-L300)
 - [android_gl.rs:300-420](../../src-tauri/src/android_gl.rs#L300-L420)
 - [android_gl.rs:420-624](../../src-tauri/src/android_gl.rs#L420-L624)
 - [android_gl.rs:624-683](../../src-tauri/src/android_gl.rs#L624-L683)
-
-### AndroidRenderer：渲染档位预设
-
-FCL / Zalith / Amethyst 在安卓上真正可迁移的优势不是代码，是一句做法：**换渲染后端 = 换一组 `-Dorg.lwjgl.*.libname` 属性 + 一组环境变量 + 一个能被 `dlopen` 到的 `.so`，游戏本体一个字节都不改**。`android_renderer` 把这句话落成一张纯数据表，不含任何上游源码（四家分别是 GPL-3.0 / LGPL-3.0，本仓库 MIT，边界见 README 致谢）。
-
-表内六个档位与它们的前提：
-
-| 档位 | 覆盖的绑定 | 关键 soname / 清单 | 前提 |
-| --- | --- | --- | --- |
-| `zink` | 桌面 GL（`org.lwjgl.opengl`） | `lib/libGL.so`、`lib/libGLdispatch.so`、`lib/libEGL_mesa.so`、`lib/dri/zink_dri.so`、`share/glvnd/egl_vendor.d/50_mesa.json` | glvnd 的 mesa vendor 清单必须落地，只有 `libGL.so` 会「加载成功但画不出东西」 |
-| `turnip` | 同上 + 高通 Vulkan ICD | 再加 `lib/libvulkan.so`、`lib/libvulkan_freedreno.so`、`share/vulkan/icd.d/freedreno_icd.{abi}.json` | 只适用于 Adreno；`{abi}` 在 32 位展开成 `arm` |
-| `llvmpipe` | 同上 + lavapipe | `lib/libvulkan_lvp.so`、`share/vulkan/icd.d/lvp_icd.{abi}.json` | CPU 光栅，够验证渲染链通不通，不够玩 |
-| `angle` | 只覆盖 `org.lwjgl.opengles` | `opt/angle-android/vulkan/libEGL_angle.so`、`libGLESv2_angle.so` | ANGLE 给的是 GLES，桌面 GL 入口点还得配翻译层，单独用不起来 |
-| `system-gles` | 什么都不覆盖 | — | 恒可用；价值是让游戏自己把「缺哪个符号」报出来 |
-| `gl4es` | 桌面 GL→GLES 翻译 | `lib/libgl4es_114.so` | Termux main 没有这个包，本仓库也不分发别家编译产物；自备放进 prefix 的 `lib/` 才会被认到 |
-
-**每条判据都是本地核对过的，不是照抄别家字符串**：
-
-- 属性名取自 MC 26.4.1 实际携带的 `lwjgl-3.4.3-mojang.jar`。`org.lwjgl.<module>.libname` 接受绝对路径，且 3.3.3 / 3.3.6 / 3.4.1 / 3.4.3-mojang 里 `org.lwjgl.librarypath` 与 `SharedLibraryLoader` **都还在**——「3.3.6 起被移除」是流传很广的错误结论；这份 jar 还额外有 `org.lwjgl.sdl.libname` 与 `org.lwjgl.opengl.osmesa.libname`。
-- soname 与清单路径取自 Termux main 的包文件清单：`libglvnd 1.7.1` 提供 `libGL.so` / `libGL.so.1` / `libGLdispatch.so` / `libGLX.so` / `libEGL.so`；`mesa 26.3.3` 提供 `libEGL_mesa.so`、`libGLX_mesa.so`、`libgallium-26.3.3.so`、`dri/{zink,swrast,virtio_gpu}_dri.so`、`share/glvnd/egl_vendor.d/50_mesa.json`，并且**既没有 `libOSMesa.so` 也没有 `libGL.so`**（所以 osmesa 兜底在 Termux 上根本不成立）；`angle-android` 在 `usr/opt/angle-android/{gl,vulkan,vulkan-null}/` 下给 `libEGL_angle.so` 等四只；`mesa-vulkan-icd-freedreno` / `-swrast` 分别给 `libvulkan_freedreno.so` + `freedreno_icd.aarch64.json`、`libvulkan_lvp.so` + `lvp_icd.aarch64.json`；`vulkan-loader-android 30` 给 `libvulkan.so`；`openal-soft` 给 `libopenal.so`。
-- 许可证上 Mesa / glvnd / ANGLE 是 MIT 或 BSD，可以随运行层一起分发；gl4es 与 MobileGlues 系是另一套条款，而且它们在 Termux main 里压根没有包。
-
-求解过程刻意保持"只看事实"：`prefix_roots` 先我们自己的 `<android-runtime>/renderer`、再 Termux 的 `$PREFIX`（同名 `libGL.so` 谁在前用谁）；`resolve` 逐项探 `needs`，把 `gl` / `egl` 两个 soname 解析成绝对路径写成 `-Dorg.lwjgl.{opengl,egl}.libname`，`{prefix}` / `{abi}` 在属性和环境变量两边用同一个值展开（否则会出现「文件认到了、`VK_ICD_FILENAMES` 却指向另一条不存在的路径」这种查不出来的故障）；缺什么就原样列进 `missing`。`java.library.path` 走**追加**而不是替换——覆盖写法会让 Mesa 找不到自己的 `libgallium-*.so`。
-
-**为什么 `pick(..., WindowBackend::Sdl, "auto")` 现在老实返回 `None`**：MC 26.4 起版本 JSON 把 `org.lwjgl:lwjgl-glfw` 换成了 `org.lwjgl:lwjgl-sdl`（26.3-snapshot-3 及以前仍是 glfw，实测版本 JSON 对比得出）。上游各家能顶到 26.3 靠的是自己重写的 `org.lwjgl.glfw` Java 实现（GPL，搬不了），所以他们的「最高 26.3」不是 GPU 或 Java 的限制，而是**窗口后端换家**。Termux main 的 3087 个包里没有 `sdl` / `glfw`，我们也没有 bionic 版 SDL，于是这一档直接报「不可用 + 缺什么」，而不是退回第一个凑数、让用户以为开关坏了。
-
-**章节来源**
-
-- [android_renderer.rs:21-52](../../src-tauri/src/android_renderer.rs#L21-L52)
-- [android_renderer.rs:76-201](../../src-tauri/src/android_renderer.rs#L76-L201)
-- [android_renderer.rs:221-336](../../src-tauri/src/android_renderer.rs#L221-L336)
-- [android_renderer.rs:347-401](../../src-tauri/src/android_renderer.rs#L347-L401)
-- [android_boot.rs:119-172](../../src-tauri/src/android_boot.rs#L119-L172)
 
 ### Handoff：MRPack 交付三条路
 
@@ -510,7 +619,7 @@ flowchart LR
 
 ## 依赖关系分析
 
-五个模块形成一条清晰的前后依赖链：
+六个模块形成一条清晰的前后依赖链：
 
 ```mermaid
 graph LR
@@ -520,6 +629,8 @@ graph LR
     Boot["android_boot.rs"] --> Plan["launch::AndroidPlan"]
     Boot --> Runtime["android_runtime"]
     Boot --> GL["android_gl.rs"]
+    Boot --> Renderer["android_renderer.rs"]
+    Renderer --> Path["std::path"]
     GL --> JNI["jni + android ndk"]
     Handoff --> JNI
     Handoff --> NdkCtx["ndk_context"]
@@ -532,23 +643,30 @@ graph LR
 
 - [android_boot.rs:1-220](../../src-tauri/src/android_boot.rs#L1-L220)
 - [android_gl.rs:1-35](../../src-tauri/src/android_gl.rs#L1-L35)
+- [android_renderer.rs:1-30](../../src-tauri/src/android_renderer.rs#L1-L30)
 - [handoff.rs:1-100](../../src-tauri/src/handoff.rs#L1-L100)
 - [picker.rs:1-20](../../src-tauri/src/picker.rs#L1-L20)
 - [device.rs:1-40](../../src-tauri/src/device.rs#L1-L40)
+- [lib.rs:1-25](../../src-tauri/src/lib.rs#L1-L25)
 
 依赖要点：
 
-- `android_boot` 同时依赖计划生成、JVM 生命周期与 surface 线程。它是本主题中最靠上层的协调者。
+- `android_boot` 同时依赖计划生成、JVM 生命周期、`android_renderer` 与 surface 线程。它是本主题中最靠上层的协调者。
+- `android_renderer` 是纯数据表，只有 std::path 一个依赖，所有真正碰文件系统的逻辑都集中在 `resolve` / `evaluate` / `select` 三个函数里，方便单元测试在主机上跑通（tests 用 `temp` 目录 + 写 ELf 体验证）。
 - `android_gl` 是 pure native 层，仅依赖 NDK 与 jni，不需要 Java 类完成 EGL 探测，但需要 `boot_on_surface` 的工作队列才能衔接进程内 JVM。
 - `handoff` 与 device 都需要 `ndk_context` 提供的 JavaVM 和 Application Context，但它们访问时机早于大部分 Java 初始化。
 - `handoff` 与 device 都复用 `take_exception` 风格处理 Java 异常，防止异常挂住后续 JNI 调用。
 - `picker` 与这些模块耦合很弱，只在输入选型处产生行为差异。
+- `lib.rs` 在第 3~5 行把 `android_renderer` 与 `android_runtime` 同时 mod 进来，并向上暴露 `android_runtime_status` / `android_runtime_install` / `android_runtime_selftest`、`android_gl_probe` / `android_gl_status` 等命令。
 
 **章节来源**
 
 - [android_boot.rs:1-60](../../src-tauri/src/android_boot.rs#L1-L60)
+- [lib.rs:1-25](../../src-tauri/src/lib.rs#L1-L25)
+- [lib.rs:7009-7040](../../src-tauri/src/lib.rs#L7009-L7040)
 - [handoff.rs:180-210](../../src-tauri/src/handoff.rs#L180-L210)
 - [device.rs:200-260](../../src-tauri/src/device.rs#L200-L260)
+- [android_renderer.rs:600-664](../../src-tauri/src/android_renderer.rs#L600-L664)
 
 ## 性能与风险
 
@@ -556,6 +674,10 @@ graph LR
 
 | 关注点 | 现状 | 建议 |
 | --- | --- | --- |
+| 渲染档位求解 | `evaluate` 最多遍历 6 个 profile，每个 profile 的 `needs` 走文件系统 exists 检查，常数级开销 | 每次自检做一次足够，无需缓存 |
+| prefix_roots 去重 | `roots.dedup()` 保证同一份 Termux prefix 不重复参与查找 | 无额外成本 |
+| `{prefix}/{abi}` 展开 | 只在 `expand` 内做一次 `replace` | 无额外成本 |
+| Java 启动链 | `library_path` 对 `parts` 做一次 `dedup` 后 `join(":")` | 已按 linker 顺序拼接 |
 | JNI 局部引用表 | 每条 classpath 占约三个局部引用，几十个 jar 约二百个；安卓上 `PushLocalFrame` 不可用 | 保持逐 jar 创建，不要在循环里新增大量临时对象 |
 | 类加载 | `URLClassLoader.newInstance` 只一次 | 不应在每次自检时重建 |
 | classpath 扫描 | 反射只按名称定位主类 | 首次失败时考虑把 classpath 长度加入日志，便于区分“太慢”和“找不到” |
@@ -572,6 +694,7 @@ graph LR
 2. `chmod 755` 只在应用私有缓存目录下执行，且脚本内容是固定的探针，不属于任意路径可执行逻辑，但仍应视作可被恶意实例修改的数据区。
 3. Intent 带有 GRANT_READ 标记，意味着目标应用能获得 URI 的读权限，应限制其只用于读取单一 mrpack。
 4. 未对 mrpack 大小与条目数量做前置校验的话，导出与共享步骤仍是资源消耗点。
+5. 渲染档位求解会把 `{prefix}` 和 `{abi}` 展开进 `LIBGL_DRIVERS_PATH` / `VK_ICD_FILENAMES` 等 env 与 props，这些值最终通过 `System.setProperty` 下发——虽然值来自自身 `store/renderer` 或 Termux prefix，但如果用户能在运行时向这两处写入任意文件，就可能间接影响 Mesa / Vulkan 驱动的加载顺序。当前实现假设 store 与 prefix 不受普通应用改写。
 
 [本节为通用优化建议，不涉及具体代码片段分析]
 
@@ -594,7 +717,22 @@ graph LR
 - [android_gl.rs:1-40](../../src-tauri/src/android_gl.rs#L1-L40)
 - [android_gl.rs:520-620](../../src-tauri/src/android_gl.rs#L520-L620)
 
-### 自检卡在某个阶段
+### 找不到能顶住窗口层的渲染档位
+
+这类问题的第一手材料在 `message.renderer_note` 和 `detail` 中，不在 `stage`。对照以下路径快速区分：
+
+| 表现 | 应看的位置 |
+| --- | --- |
+| `message` 带“本机架构不是 aarch64/arm，没有对应的渲染预设” | `select` 收到了 `None` 的 abi，没有走 `evaluate` |
+| `detail` 带“没有能顶住 {backend} 窗口层的渲染档位；探了 N 档：zink 缺 3 项、turnip 缺 2 项……” | `select` 求完了全部 profile，`pick` 找不到任一可用档 |
+| `detail` 带“{label}｜窗口层 SDL｜属性 N 条、环境变量 M 项” | 命中了一档，但 26.4+ 下 `sdl_ready` 全为 false，调用方主动返回 None 并贴出探表 |
+| 命中了 `system-gles` 但画不出来 | 正确行为：该档永不缺失，日志只记录“让它自己报缺哪个符号” |
+| GL4ES 相关日志 | 需要用户在运行层 `lib/` 下自备 `libgl4es_114.so` |
+| Angle 相关日志 | Angle 只提供 GLES，还需要 GL→GLES 翻译层 |
+
+`window_layer_comes_from_the_version_jar_list` 这条测试正是为了防误诊：如果从 JAR 名单把 SDL 误判成 GLFW，就会把“窗口后端换家”的失败伪装成“GPU 不行”。`pick` 还有一条常被忽略的特性——指定 `forced=id` 时哪怕档不可用也返回它，让用户能看到详细缺项；`auto` 才会严格过滤。
+
+### 启动器卡在某个阶段
 
 `BootAttempt.stage` 与 `detail` 已经记录了到达的阶段。对照以下路径可以快速定位：
 
@@ -618,15 +756,6 @@ graph LR
 **章节来源**
 
 - [android_boot.rs:140-220](../../src-tauri/src/android_boot.rs#L140-L220)
-
-### 选了渲染档位却没换渲染器
-
-先分清两种可能。其一，档位根本没被判为可用：`missing` 里列的就是这台机器真缺的文件（glvnd 在但 mesa 的 `50_mesa.json` 不在，是 `libGL.so` 能加载、画面却起不来的典型组合）。其二，窗口后端是 SDL（26.4 及以后）：这种情况下**任何**档位都不会被选中，日志会写「没有能顶住 SDL 窗口层的渲染档位」，这不是 bug 而是当前没有 bionic 版 SDL 的事实。另外运行期改 `LD_LIBRARY_PATH` 对 linker 无效（进程启动时就缓存过了），库的位置只能靠 `-Dorg.lwjgl.*.libname` 和 `java.library.path`。
-
-**章节来源**
-
-- [android_renderer.rs:347-401](../../src-tauri/src/android_renderer.rs#L347-L401)
-- [android_runtime.rs:1-14](../../src-tauri/src/android_runtime.rs#L1-L14)
 
 ### 分享按钮点了没反应
 
@@ -658,18 +787,41 @@ graph LR
 
 - [device.rs:200-260](../../src-tauri/src/device.rs#L200-L260)
 
+### Mesa 变量或 ld.so 搜不到兄弟依赖
+
+如果日志里出现了 `MESA_GL_VERSION_OVERRIDE` / `GALLIUM_DRIVER=zink` / `LIBGL_DRIVERS_PATH` 但没有画面，重点查三条：
+
+- `java.library.path` 是不是**追加**而不是替换——`library_path(store, extra)` 会先把 store 拼上，再 extend extra，`dedup` 之后再按 `:` 连接。若是覆盖写法，Mesa 找不到自己的 `libgallium`。
+- `extra_dirs` 里有没有命中项 `.so` 的父目录——那是 Mesa 兄弟依赖所在的 `<prefix>/lib`。
+- `{prefix}` 展开到的是根目录而不是命中文件本身，`locate` 记住的是 `Hit.root`，避免 `LIBGL_DRIVERS_PATH` 拼成 `…/lib/libGL.so/lib/dri` 这类畸形路径。
+
+`system_dirs(abi)` 按 `aarch64` / 其它 ABI 分别追加 `/system/lib64`+`/vendor/lib64`+`/system/lib64/egl` 与 `/system/lib`+`/vendor/lib`+`/system/lib/egl`——32 位机器上写 `lib64` 等于没加，这一条是 31eae9f 修回来的。不按 SDK 分档是因为目录不存在时 linker 会直接跳过，多带几条没有代价；反而读不到 `ro.build.version.sdk` 的机器最需要这条。
+
+`LD_LIBRARY_PATH` 和 `org.lwjgl.*.libname` 的区别也要分清：前者是 link-time / preload 侧的搜索路径，linker 在进程启动时就缓存过了，运行期改不了；后者才是给 `System.setProperty` 下发的。所以 Mesa 的库位置最终靠 `-Dorg.lwjgl.opengl.libname` 等属性下发，而兄弟依赖靠 `java.library.path` 与 `LD_LIBRARY_PATH` 一起补。
+
+**章节来源**
+
+- [android_boot.rs:120-200](../../src-tauri/src/android_boot.rs#L120-L200)
+- [android_renderer.rs:396-424](../../src-tauri/src/android_renderer.rs#L396-L424)
+
+### 只有一帧上屏或全部上屏失败
+
+三帧颜色分别是 `(0.10, 0.72, 0.55)`、`(0.94, 0.55, 0.13)`、`(0.20, 0.42, 0.92)`，间隔 700 ms。报告中会写明 `已上屏 N/3 帧 · M 次上屏失败`，失败次数不等于 0 时尾部追加这一串。三帧之后还有一段 2000 ms 的延迟，原因是“一画完就 `eglDestroySurface`，屏幕上只剩黑，截图永远证不了上过屏”。如果报告是“退到 {label}”，说明五档候选逐档失败，`rejected` 里保留了每一档的原因。
+
+**章节来源**
+
+- [android_gl.rs:480-620](../../src-tauri/src/android_gl.rs#L480-L620)
+
 ## 结论
 
-这套 Android 启动链路把原本容易混在一起的问题拆成了四层：
+这套 Android 启动链路把原本容易混在一起的问题拆成了五层：
 
 - **计划层**回答实例是否完整、是否需要特定 Java。
 - **设备层**回答 SELinux、W^X、ABI、API 级别、exec 与 dlopen 的真实能力。
-- **图形层**用 EGL 候选退避证明 Surface 能画出画面，并提供 EGL current 的生命周期。
+- **渲染档位层**回答“哪一组 `org.lwjgl.*.libname` + 环境变量能在这台机器上找到 Mesa / ANGLE / GL4ES”，并把命中项与缺项原样留在实例日志。
+- **图形层**用 EGL 候选退避证明 Surface 能画出画面，并提供 EGL current 的生命周期；GLES 3 入口点一律通过 `eglGetProcAddress` 动态取，GLES 2 上的扩展列表回退到 `GL_EXTENSIONS` 字符串统计。
 - **反射层**把进程内启动拆成六个可观测阶段，保留失败前面的每一步。
-- **档位层**把「换渲染后端」变成一张只看文件的预设表，能用的档下发绝对路径，不能用的档把缺项写清楚；窗口层换成 SDL 之后这一层暂时没有可用项，这是事实而不是开关坏了。
 
 对外交接则采取保守策略：不内嵌 GPL 运行层，只做 mrpack 导出、`content://` 转发和共享目录备份，把选择权完全留给用户已安装的应用。picker 在 Android 上的空结果也是同样的原则——宁可让上层显式处理，也不伪造本地路径。
 
-当前最需要注意的风险，仍是 Surface 线程同步运行 `main` 的模型：它保证了 LWJGL EGL 所要求的线程绑定语义，但也意味着游戏活跃期间这一页不会被回收。未来若想延长在线时间，应该围绕这个线程设计明确的事件边界，而不是简单地在闭包里直接阻塞。
-
-[本节为总结，不再分析具体文件]
+当前最需要注意的风险，仍是 Surface 线程同步运行 `main` 的模型：它保证了 LWJGL EGL 所要求的线程绑定语义，但也意味着游戏活跃期间这一页不会被回收。另外，26.4+ 下 `WindowBackend::Sdl` 会让所有档位都因为 `sdl_ready == false` 而被拒绝——这是窗口后端换家导致的真实边界，不能被一个默认档位糊过去。未来若想延长在线时间，应该围绕这个线程设计明确的事件边界，而不是简单地在闭包里直接阻塞。

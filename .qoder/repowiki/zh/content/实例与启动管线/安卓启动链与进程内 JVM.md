@@ -358,7 +358,7 @@ flowchart LR
 
 注释给出了为什么必须在起 JVM 之前就设好的理由：Mesa 那些变量是运行时 `getenv` 的，等 Java 侧跑起来再设就晚了；`LD_LIBRARY_PATH` 更特殊——linker 在进程启动时就缓存过了，运行期改了没用，所以库的位置只能走 `-D` 属性，见 `android_runtime` 模块头。
 
-`system_dirs(abi)` 处理的是 Android 15（SDK 36）起的旧问题：linker 不再隐式把 `/system/lib64` 加入搜索路径，得自己追加。32 位机器的系统库在 `/system/lib`，写成 `lib64` 等于没加，所以对 `aarch64` 追加 `/system/lib64`、`/vendor/lib64`、`/system/lib64/egl`，其它 ABI 只追加 `/system/lib/egl`。不按 SDK 分档，因为目录不存在时 linker 直接跳过，多带几条没有代价。
+`system_dirs(abi)` 追加的是系统分区里那批图形库所在的目录。`java.library.path` 只管 `System.loadLibrary` 找得到 `liblwjgl.so` 这一层，Mesa / ANGLE 自己的兄弟依赖（`libGL.so` 拉 `libgallium-*.so`）走的是 linker，所以把 `/system` 与 `/vendor` 的库目录连同 `egl` 子目录一起递过去。按 ABI 分是因为 32 位机器的系统库在 `/system/lib`，写 `lib64` 等于没加：`aarch64` 追加 `/system/lib64`、`/vendor/lib64`、`/system/lib64/egl`，其它 ABI 追加 `/system/lib`、`/vendor/lib`、`/system/lib/egl`。不按 SDK 分档，因为目录不存在时 linker 直接跳过，多带几条没有代价。
 
 `library_path(store, extra)` 的作用是**追加而不是替换**：Termux 的 `$PREFIX/lib` 和系统目录都得在里面，覆盖写法会让 Mesa 找不到自己的 `libgallium`。结果先放 store，再 extend extra，最后 `dedup` 去重并按 `:` 连接——linker 是按顺序找第一个的，所以顺序同样重要。
 
@@ -766,7 +766,7 @@ graph LR
 - `extra_dirs` 里有没有命中项 `.so` 的父目录——那是 Mesa 兄弟依赖所在的 `<prefix>/lib`。
 - `{prefix}` 展开到的是根目录而不是命中文件本身，`locate` 记住的是 `Hit.root`，避免 `LIBGL_DRIVERS_PATH` 拼成 `…/lib/libGL.so/lib/dri` 这类畸形路径。
 
-`system_dirs(abi)` 在 Android 15（SDK 36）以上尤其重要：linker 不再隐式把 `/system/lib64` 加入搜索路径。32 位 ABI 下写到 `lib64` 等于没加，代码只对 `aarch64` 追加 `/system/lib64` 与 `/vendor/lib64`，其它 ABI 只追加 `/system/lib/egl`。不按 SDK 分档是因为目录不存在时 linker 会直接跳过，多带几条没有代价；反而读不到 `ro.build.version.sdk` 的机器最需要这条。
+`system_dirs(abi)` 按 `aarch64` / 其它 ABI 分别追加 `/system/lib64`+`/vendor/lib64`+`/system/lib64/egl` 与 `/system/lib`+`/vendor/lib`+`/system/lib/egl`——32 位机器上写 `lib64` 等于没加，这一条是 31eae9f 修回来的。不按 SDK 分档是因为目录不存在时 linker 会直接跳过，多带几条没有代价；反而读不到 `ro.build.version.sdk` 的机器最需要这条。
 
 `LD_LIBRARY_PATH` 和 `org.lwjgl.*.libname` 的区别也要分清：前者是 link-time / preload 侧的搜索路径，linker 在进程启动时就缓存过了，运行期改不了；后者才是给 `System.setProperty` 下发的。所以 Mesa 的库位置最终靠 `-Dorg.lwjgl.opengl.libname` 等属性下发，而兄弟依赖靠 `java.library.path` 与 `LD_LIBRARY_PATH` 一起补。
 

@@ -268,9 +268,10 @@ fn boot_android(
     if let Err(error) = crate::launch::unpack_android_natives(&plan, &|_| {}) {
         out.detail = format!("{} natives 解压失败：{error}", out.detail);
     }
-    // LWJGL 核心那三颗 `liblwjgl.so` / `liblwjgl_opengl.so` / `liblwjgl_stb.so` 都是我们自己从
-    // 上游源码为 bionic 编的（LWJGL 3.4.3 是 BSD-3-Clause；编法与哈希见
-    // `scripts/lwjgl-core-pack.sh`），随 APK 一起装。LWJGL 找它们只看
+    // LWJGL 核心那四颗 `liblwjgl.so` / `liblwjgl_opengl.so` / `liblwjgl_stb.so` /
+    // `liblwjgl_vma.so` 都是我们自己从上游源码为 bionic 编的（LWJGL 3.4.3 是 BSD-3-Clause；
+    // 编法与哈希见 `scripts/lwjgl-core-pack.sh` 与 `scripts/vma-pack.sh`），随 APK 一起装。
+    // LWJGL 找它们只看
     // `org.lwjgl.librarypath` 和 `java.library.path`，这两条的头一项都是 natives 目录，
     // 所以复制进 natives 目录就命中——真机原样报的是 `Failed to locate library: liblwjgl.so`，
     // 栈顶在 `org.lwjgl.system.Library.loadSystem`。放在 natives 解压之后：解压会往同一个目录
@@ -293,7 +294,7 @@ fn boot_android(
     match bundled_sources() {
         Err(reason) => out.detail = format!("{reason}；{detail}", reason = reason, detail = out.detail),
         Ok(sources) => {
-            for name in ["liblwjgl.so", "liblwjgl_opengl.so", "liblwjgl_stb.so"] {
+            for name in ["liblwjgl.so", "liblwjgl_opengl.so", "liblwjgl_stb.so", "liblwjgl_vma.so"] {
                 let mut placed = None;
                 let mut trouble = String::new();
                 for source in &sources {
@@ -364,11 +365,11 @@ fn boot_android(
             break;
         }
     }
-    // 九颗库逐个 dlopen，缺哪颗当场说哪颗。这一步必须在起 JVM 之前：MC 的七个 loader 里六个
+    // 十颗库逐个 dlopen，缺哪颗当场说哪颗。这一步必须在起 JVM 之前：MC 的七个 loader 里六个
     // 致命（只有 tryLoadingVulkan 自己 catch Throwable），少一颗的现场是一份看不懂的游戏崩溃报告，
     // 而原因其实是启动器给的包不完整。绝对路径 dlopen **不会**带上同目录的兄弟依赖：bionic
     // 解析 DT_NEEDED 只看命名空间的搜索路径和「已经装上的库」，所以 `preflight_native_libs`
-    // 先把整目录按不动点过一遍挂进全局组，再逐颗验那九颗。
+    // 先把整目录按不动点过一遍挂进全局组，再逐颗验那十颗。
     // libffi 的闭包内存必须落在「能 mmap 出 PROT_EXEC 的文件」上：`src/closures.c` 的查找顺序是
     // `LIBFFI_TMPDIR` → `TMPDIR` → /tmp → /var/tmp → /dev/shm → HOME，而 bionic 上 /tmp 不存在、
     // TMPDIR 又可能指着没建过的 Termux 目录（JNA 那步就是栽在同一件事上，见上面的 tmpdir）。
@@ -858,7 +859,7 @@ fn self_maps() -> Result<String, String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// 起 JVM 之前把九颗库逐个 dlopen 一遍。成功返回一句可以写进日志的结论，失败返回的就是要显示给
+/// 起 JVM 之前把十颗库逐个 dlopen 一遍。成功返回一句可以写进日志的结论，失败返回的就是要显示给
 /// 用户的那句话——「包不完整：缺 libshaderc.so」，带 linker 原话。
 ///
 /// 为什么值得自己先 dlopen 一次：MC 那边七个 loader 有六个致命，缺库的现场是一份只有
@@ -945,7 +946,7 @@ fn preflight_native_libs(natives_dir: &str) -> Result<String, String> {
         ));
     }
     Ok(format!(
-        "原生层装入 {loaded} 颗、九颗致命库可加载：{}",
+        "原生层装入 {loaded} 颗、十颗致命库可加载：{}",
         sizes.join(" ")
     ))
 }

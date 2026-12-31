@@ -1585,13 +1585,18 @@ const LWJGL_LIB_PROPS: &[(&str, &str)] = &[
     ("org.lwjgl.shaderc.spirv_tools.libname", "libSPIRV-Tools-shared.so"),
 ];
 
-/// 起 JVM 之前要逐个 dlopen 的九颗。顺序按真机 crash report 的 `Loading order` 字段
+/// 起 JVM 之前要逐个 dlopen 的十颗。顺序按真机 crash report 的 `Loading order` 字段
 /// （`OpenAL,SDL,spvc,freetype,OpenGL,shaderc,STB`），`libjnidispatch.so` 再往前——
 /// `NativeLibrariesBootstrap.loadLibraries` 第一件正事是无条件 `loadJNA()`，它在
 /// `liblwjgl.so` 之前；`liblwjgl_opengl.so` / `liblwjgl_stb.so` 排在 core 之后，
 /// 因为 OpenGL 和 STB 是最后两个 loader。
 ///
-/// 这七颗 loader 六颗致命（只有 `tryLoadingVulkan()` 自己 catch Throwable），所以缺哪颗都
+/// `liblwjgl_vma.so` 是 test12 真机加进来的：`loadLibraries()` 那八个名字（SDL/OpenGL/OpenAL/
+/// STB/freetype/shaderc/spvc/vma）经 `Collections.shuffle` 打乱后逐个 load，vma 也在其中，
+/// 缺它当场就是 `UnsatisfiedLinkError: Failed to locate library: liblwjgl_vma.so`，
+/// 栈顶 `NativeLibrariesBootstrap.loadVma(…:348)` → `org.lwjgl.util.vma.Vma.<clinit>`。
+///
+/// 这十颗 loader 六颗致命（只有 `tryLoadingVulkan()` 自己 catch Throwable），所以缺哪颗都
 /// 会伪装成「游戏启动失败」。缺库这件事在启动器里就该说清楚：库文件是启动器给的。
 pub(crate) const ANDROID_NATIVE_PRECHECK: &[&str] = &[
     "libjnidispatch.so",
@@ -1603,6 +1608,7 @@ pub(crate) const ANDROID_NATIVE_PRECHECK: &[&str] = &[
     "libshaderc.so",
     "liblwjgl_opengl.so",
     "liblwjgl_stb.so",
+    "liblwjgl_vma.so",
 ];
 
 /// 已经落在 natives 目录里的那些，才下发绝对路径属性。
@@ -2635,7 +2641,8 @@ mod tests {
     #[test]
     fn precheck_covers_every_fatal_loader() {
         // crash report 的 Loading order 是 OpenAL,SDL,spvc,freetype,OpenGL,shaderc,STB，
-        // 七颗都要在；再加上 loadJNA 那颗和 core。少一颗就是让游戏去报 UnsatisfiedLinkError。
+        // 七颗都要在；再加上 loadJNA 那颗、core，以及 test12 真机点名的 vma。
+        // 少一颗就是让游戏去报 UnsatisfiedLinkError。
         let need = [
             "libjnidispatch.so",
             "libopenal.so",
@@ -2646,6 +2653,7 @@ mod tests {
             "libshaderc.so",
             "liblwjgl_opengl.so",
             "liblwjgl_stb.so",
+            "liblwjgl_vma.so",
         ];
         assert_eq!(ANDROID_NATIVE_PRECHECK, &need);
     }

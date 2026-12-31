@@ -13,6 +13,7 @@
 - [android_sdl.rs](../../src-tauri/src/android_sdl.rs)
 - [lwjgl-core-pack.sh](../../scripts/lwjgl-core-pack.sh)
 - [libffi-pack.sh](../../scripts/libffi-pack.sh)
+- [vma-pack.sh](../../scripts/vma-pack.sh)
 - [android-natives-pack.sh](../../scripts/android-natives-pack.sh)
 
 
@@ -37,9 +38,10 @@
 16. [S1 窗口层落地：整包 vendor SDL 官方 Java 胶水](#s1-窗口层落地整包-vendor-sdl-官方-java-胶水)
 17. [libffi 之墙：回调机制在安卓上没有实现](#libffi-之墙回调机制在安卓上没有实现)
 18. [test11 真机：libffi 过了，墙挪到 GL 后端](#test11-真机libffi-过了墙挪到-gl-后端)
-19. [原生层组件包与九库预检](#原生层组件包与九库预检)
-20. [纯自研线与衍生产品不混用](#纯自研线与衍生产品不混用)
-21. [结论](#结论)
+19. [test12 真机：Vulkan loader 认到了，最后一颗是 vma](#test12-真机vulkan-loader-认到了最后一颗是-vma)
+20. [原生层组件包与十库预检](#原生层组件包与十库预检)
+21. [纯自研线与衍生产品不混用](#纯自研线与衍生产品不混用)
+22. [结论](#结论)
 
 ## 引言
 
@@ -1704,7 +1706,107 @@ MC 从「Loading library OpenGL」推进到了 `Minecraft.<init>` 里选后端�
 不能说：这条路能用——**GL 或 Vulkan 上下文一个都没建成，一帧都没上屏**，
 `screen_off_timeout` 之外这台机器此刻显示的还是启动器界面。第一帧的证据要等 test12。
 
-## 原生层组件包与九库预检
+## test12 真机：Vulkan loader 认到了，最后一颗是 vma
+
+包 `Aurora-Launcher-0.7.5.8-test12-arm64-release.apk`（19,536,587 B，SHA-256
+`566a2d9984f9f73204e9505d961fb7c1bb2664b6dd427b4e26df3e96b340cb4a`），闸门七项全过、装机回读
+哈希一致。这一轮只多了一条 `org.lwjgl.vulkan.libname`，结果很干净：
+
+```
+I/RustStdoutStderr: [LWJGL] Loading library: /system/lib64/libvulkan.so
+I/RustStdoutStderr: 	Module: org.lwjgl.vulkan
+I/RustStdoutStderr: [LWJGL] Loading JNI library: …/natives/26.4.1/liblwjgl.so
+I/RustStdoutStderr: [LWJGL] Loading library: SDL3 → Loaded from system paths: …/base.apk!/lib/arm64-v8a/libSDL3.so
+V/SDL: nativeInitSDLThread() 1 time
+V/SDL: Running main function SDL_main from library /data/app/…/lib/arm64/libaurora_launcher_lib.so
+I/RustStdoutStderr: [aurora-boot] SDL_main：SDLThread 已接管，开始进程内启动
+```
+
+test11 那两条 `Failed to create backend Vulkan` / `Failed to create backend OpenGL` **都不再出现**——
+不是因为后端建起来了，而是 MC 死得更早：`loadLibraries()` 那一步就崩了，压根没走到
+`Minecraft.<init>`。新的崩溃报告是这一轮的靶心：
+
+```
+Description: Loading library vma
+java.lang.UnsatisfiedLinkError: Failed to locate library: liblwjgl_vma.so
+	at org.lwjgl.system.Library.loadSystem(Library.java:177)
+	at org.lwjgl.util.vma.LibVma.<clinit>(LibVma.java:17)
+	at org.lwjgl.util.vma.Vma.<clinit>(Vma.java:24)
+	at com.mojang.blaze3d.platform.NativeLibrariesBootstrap.loadVma(NativeLibrariesBootstrap.java:348)
+	at com.mojang.blaze3d.platform.NativeLibrariesBootstrap.loadLWJGLLibrary(…:218)
+	at com.mojang.blaze3d.platform.NativeLibrariesBootstrap.loadLibraries(…:108)
+	at net.minecraft.client.main.Main.main(Main.java:141)
+```
+
+LWJGL 自己把原因说透了：`Platform/architecture mismatch detected for module: org.lwjgl.vma
+— Platform available on classpath: linux/x64`。Mojang 那颗 `lwjgl-vma` natives 只有 glibc x64，
+和 core/opengl/stb 一样得自己为 bionic 编。
+
+### `loadLibraries()` 的完整表：一次数清还差几颗
+
+一轮只撞一颗太慢，所以把 `com/mojang/blaze3d/platform/NativeLibrariesBootstrap.class` 整个
+`javap -c` 了一遍。`loadLibraries()` 的真实顺序是：
+
+```
+createAndCheckDirectory("jna.tmpdir") → loadJNA()
+configureLWJGLLibraryPath() → createAndCheckDirectory(…) → createAndCheckDirectory("io.netty.native.workdir")
+loadLWJGLLibrary("LWJGL system", loadLWJGLSystem)
+tryLoadingVulkan()                       // 唯一自带 catch(Throwable) 的那个
+list = [SDL, OpenGL, OpenAL, STB, freetype, shaderc, spvc, vma]
+Collections.shuffle(list)                // 所以每次启动的加载顺序都不一样
+for name in list: loadLWJGLLibrary(…, name)   // 中间还夹一次 VulkanFeatureSets.bootstrap()
+失败 → CrashReport.forThrowable(t, "Loading libraries")，并写 "Loading order" / "Loading index" / "Library load time: {} ms"
+```
+
+也就是说 MC 26.4.1 在 `Main` 里就点名要 **core + SDL + OpenGL + OpenAL + STB + freetype +
+shaderc + spvc + vma + JNA** 这一整批，`vma` 是这批里我们唯一没有的。补掉它，`loadLibraries()`
+就齐了，下一站回到后端选择那一层（test11 量到的那两条）。
+
+顺带一条非致命的：`net.minecraft.SystemReport` 想要 `oshi-core`，日志里是
+`IllegalStateException: No SystemInfoProvider found`，但它被 `SystemReport.ignoreErrors` 包住，
+只影响崩溃报告里硬件/软件那两组内容，不影响启动。
+
+### vma 这颗怎么编：`scripts/vma-pack.sh`
+
+好消息是**不用去上游取任何新东西**：LWJGL 3.4.3 把 VMA 的头一起 vendored 了——
+`modules/lwjgl/vma/src/main/c/vk_mem_alloc.h`，许可证原文就在同模块的 `vma_license.txt`（AMD 的 MIT）。
+绑定只有两个 TU（`org_lwjgl_util_vma_Vma.cpp` + `org_lwjgl_util_vma_LibVma.cpp`），
+上游那份生成文件里的宏直接抄，脚本一个都不覆盖，其中两处决定了这颗的形状：
+
+- `VMA_STATIC_VULKAN_FUNCTIONS 0` 且 `VMA_DYNAMIC_VULKAN_FUNCTIONS 0`：VMA 的 Vulkan 入口点由调用方
+  通过 `VmaVulkanFunctions` 传进来，所以这颗 **不需要 `DT_NEEDED libvulkan.so`**。安卓上
+  `libvulkan.so` 没有 `.1` 后缀，少一条依赖就少一处对不上。
+- `VMA_SYSTEM_ALIGNED_MALLOC/FREE` 指向 `org_lwjgl_aligned_alloc/free`（core 的 `lwjgl_malloc.h`），
+  靠 `#define LWJGL_MALLOC_LIB org_lwjgl_util_vma_LibVma` 在每个 TU 里各生成一份，
+  所以也不用链到 `liblwjgl.so`。
+
+三处需要判断的地方，都留下了证据：
+
+1. **期望导出集要按非 Windows 分支算。** `nvmaGetMemoryWin32Handle` / `…Handle2` 被
+   `#ifdef LWJGL_WINDOWS` 圈住，上游自己的 Linux 版 `liblwjgl_vma.so` 同样没有这两颗，而 MC 在
+   Linux 上跑的就是这份 jar——所以「按文本 grep 全部 `Java_` 名字」会误报缺失。脚本用 awk 跳过
+   `#ifdef LWJGL_WINDOWS … #endif` 之后再数，得 72 个。
+2. **多出来的那颗是合法的。** 实际导出 73 个，多的 `Java_org_lwjgl_util_vma_LibVma_setupMalloc`
+   由 `lwjgl_malloc.h` 里的宏生成，按源码文本数不到。闸门允许它，别的额外名字一律失败。
+3. **libc++ 是真依赖，不能赌。** 第一版用 C 驱动链，未解析表里留下 13 个
+   `_ZNSt6__ndk1…`（`std::mutex` / `std::shared_mutex` / `std::condition_variable`）加
+   `operator delete(void*, size_t)`、`__cxa_pure_virtual`——`DT_NEEDED` 只有 libdl/liblog/libm/libc，
+   也就是说这些符号既不在这颗里、也没人提供。这正是 selftest10 变砖那一类形态：链接期与装机前
+   静态检查看不出来，`System.loadLibrary` 之后才炸。改成 C++ 驱动 + `-static-libstdc++`
+   把 libc++ 收进来，两档都干净收敛。
+
+产物：arm64-v8a **379,440 B**、armeabi-v7a **292,952 B**，`SONAME = liblwjgl_vma.so`，
+`DT_NEEDED` 只有 `libdl.so / liblog.so / libm.so / libc.so`，无 glibc soname，绑定面 72 颗全在。
+
+接线三处：随 APK 装（`install_bundled_library` 的清单从三颗变四颗，LWJGL 靠
+`org.lwjgl.librarypath` 在 natives 目录里找到它，不需要额外属性）；`ANDROID_NATIVE_PRECHECK`
+九颗变**十颗**（起 JVM 之前逐个 dlopen，缺哪颗当场报哪颗）；装机闸门加 4b 环
+（vma 导出 ≥72、`setupMalloc` 在位、`_Z`/`vma_`/`vk` 未解析为 0）并把这颗也纳入 symhash 比对。
+
+> 这一轮的结论边界照旧：Vulkan loader 这条路**在真机上被 LWJGL 认到了**，但后端还没建起来，
+> 上下文一个没有、一帧没上屏。test13（带 `liblwjgl_vma.so`）才是看能不能开出上下文的那一轮。
+
+## 原生层组件包与十库预检
 
 MC 26.4.1 的 `NativeLibrariesBootstrap.loadLibraries()` 里七个 `loadXxx()` 只有
 `tryLoadingVulkan()` 自带 `catch (Throwable)`，其余六个 loader 任一失败都当场致命——

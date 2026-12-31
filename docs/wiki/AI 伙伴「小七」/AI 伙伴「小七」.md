@@ -7,13 +7,14 @@
 - [auth.rs](../../src-tauri/src/auth.rs)
 - [api.ts](../../src/api.ts)
 - [AuroraCompanionMod.java（Fabric）](../../mod/companion/src/main/java/me/aurora/companion/AuroraCompanionMod.java)
-- [AuroraCompanionClient.java](../../mod/companion/src/client/java/me/aurora/companion/AuroraCompanionClient.java)
+- [AuroraCompanionClient.java（Fabric）](../../mod/companion/src/client/java/me/aurora/companion/AuroraCompanionClient.java)
 - [fabric.mod.json（Fabric）](../../mod/companion/src/main/resources/fabric.mod.json)
 - [AuroraCompanionMod.java（Forge）](../../mod/companion-forge/src/main/java/me/aurora/companion/forge/AuroraCompanionMod.java)
-- [ClientCompanion.java](../../mod/companion-forge/src/main/java/me/aurora/companion/forge/ClientCompanion.java)
+- [ClientCompanion.java（Forge）](../../mod/companion-forge/src/main/java/me/aurora/companion/forge/ClientCompanion.java)
 - [CompanionEvents.java](../../mod/companion-forge/src/main/java/me/aurora/companion/forge/CompanionEvents.java)
 - [CompanionNetwork.java](../../mod/companion-forge/src/main/java/me/aurora/companion/forge/CompanionNetwork.java)
-- [CompanionServer.java](../../mod/companion-forge/src/main/java/me/aurora/companion/forge/CompanionServer.java)
+- [CompanionServer.java（Forge）](../../mod/companion-forge/src/main/java/me/aurora/companion/forge/CompanionServer.java)
+- [CompanionResults.java（Fabric）](../../mod/companion/src/main/java/me/aurora/companion/CompanionResults.java)
 - [XiaoqiEntity.java（实验版）](../../mod/companion-exp/src/main/java/me/aurora/companionexp/XiaoqiEntity.java)
 - [XiaoqiRenderer.java](../../mod/companion-exp/src/client/java/me/aurora/companionexp/XiaoqiRenderer.java)
 - [XiaoqiClient.java](../../mod/companion-exp/src/client/java/me/aurora/companionexp/XiaoqiClient.java)
@@ -28,20 +29,22 @@
 2. [整体架构](#整体架构)
 3. [本地 AI 回环服务](#本地-ai-回环服务)
 4. [OpenAI 兼容接口调用](#openai-兼容接口调用)
-5. [动作协议：action / target / count](#动作协议action--target--count)
+5. [命令块行动空间](#命令块行动空间)
 6. [对话历史、消息格式与记忆存储](#对话历史消息格式与记忆存储)
 7. [密钥 DPAPI 加密与配置流程](#密钥-dpapi-加密与配置流程)
-8. [Fabric Companion 模组行为](#fabric-companion-模组行为)
-9. [Forge 1.20.1 Companion 模组行为](#forge-1201-companion-模组行为)
-10. [服务端实体 AI（取代旧 CompanionBot）](#服务端实体-ai取代旧-companionbot)
-11. [实验版 Xiaoqi 实体与渲染](#实验版-xiaoqi-实体与渲染)
-12. [游戏内 #ai 指令触发链](#游戏内-ai-指令触发链)
-13. [模组自动安装与校验](#模组自动安装与校验)
-14. [完整配置示例与 API 报文](#完整配置示例与-api-报文)
-15. [依赖关系分析](#依赖关系分析)
-16. [性能与超时特性](#性能与超时特性)
-17. [常见问题排查](#常见问题排查)
-18. [结论](#结论)
+8. [动作协议：action / target / count / params](#动作协议action--target--count--params)
+9. [结果回灌队列与 /result 端点](#结果回灌队列与-result-端点)
+10. [Fabric Companion 模组行为](#fabric-companion-模组行为)
+11. [Forge 1.20.1 Companion 模组行为](#forge-1201-companion-模组行为)
+12. [服务端实体 AI（取代旧 CompanionBot）](#服务端实体-ai取代旧-companionbot)
+13. [实验版 Xiaoqi 实体与渲染](#实验版-xiaoqi-实体与渲染)
+14. [游戏内 #ai 指令触发链](#游戏内-ai-指令触发链)
+15. [模组自动安装与校验](#模组自动安装与校验)
+16. [完整配置示例与 API 报文](#完整配置示例与-api-报文)
+17. [依赖关系分析](#依赖关系分析)
+18. [性能与超时策略](#性能与超时策略)
+19. [常见问题排查](#常见问题排查)
+20. [结论](#结论)
 
 ## 设计目标与术语
 
@@ -51,7 +54,7 @@
 - 把事件压缩后交给本地回环代理；
 - 由启动器负责向 OpenAI 兼容后端请求回复；
 - 以聊天框文本、轻量跟随实体或银铃（GLM 狐娘）GeckoLib 模型的形似回应玩家；
-- 在玩家明确授权下，按解析出的动作通过玩家自己的客户端输入与数据包执行收集、打怪、合成与自主游玩。
+- 在玩家明确授权下，按模型生成的指令块通过玩家自己的客户端输入与数据包执行收集、打怪、合成与自主游玩。
 
 关键术语如下表。
 
@@ -63,12 +66,15 @@
 | 本地回环端口 | 只监听 `127.0.0.1` 的动态端口 | `src-tauri/src/ai.rs` |
 | 会话令牌 | 由启动器按纳秒时间戳和进程 ID 生成的短期凭据 | `src-tauri/src/ai.rs` |
 | 记忆路径 | 每个玩家的哈希文件名位于数据目录 `ai/memory` 下 | `src-tauri/src/ai.rs` |
+| 指令块 | 模型在回复末尾写出的 ```command 代码块，唯一被执行的行动载体 | `src-tauri/src/ai.rs` |
+| 命令块协议 | 由 `COMMANDS` 表定义的 18 条带类型域的动作规范 | `src-tauri/src/ai.rs` |
 | Fabric Companion | 面向 `mod/companion/`，适配 Fabric 1.21.x | `mod/companion/` |
 | Forge Companion | 面向 `mod/companion-forge/`，明确适配 Forge 1.20.1 | `mod/companion-forge/` |
 | 实验版实体 | `mod/companion-exp/` 中的 `XiaoqiEntity` + `XiaoqiRenderer` | `mod/companion-exp/` |
 | 观察刷新周期 | 约每 400 tick 缓冲一次观察日志 | `AuroraCompanionClient.java`、`ClientCompanion.java` |
 | 主动吐槽冷却 | 至少积累 3 条事件且间隔大于 240 秒才发送 remark | `src-tauri/src/ai.rs` |
 | 最大请求体 | 本地回环接口限制 256 KB | `src-tauri/src/ai.rs` |
+| 结果回灌 | 模组侧执行结果经 `/result` 端点写回对话的机制 | `CompanionResults.java`、`ai.rs` |
 
 ## 整体架构
 
@@ -85,10 +91,12 @@ graph TB
     LocalProxy --> DpApi["DPAPI 解密 API Key"]
     DpApi --> OpenAI["OpenAI 兼容后端<br/>/chat/completions 或 /v1/chat/completions"]
     LocalProxy --> Memory["Player 记忆<br/>data_dir/ai/memory/*.json"]
-    LocalProxy --> Reply["JSON 回复<br/>greeting / reply"]
+    LocalProxy --> Reply["JSON 回复<br/>greeting / reply / action / params"]
     Reply --> FabricMod
     Reply --> ForgeMod
     Reply --> ExpClient
+    ServerAction["动作执行结果"] --> ResultLoop["CompanionResults 队列<br/>→ POST /result"]
+    ResultLoop --> Memory
     ExpClient --> Entity["XiaoqiEntity<br/>客户端幽灵实体"]
     Entity --> Renderer["XiaoqiRenderer<br/>Slim 模型 + 专属皮肤"]
     Singleplayer["单人世界"] --> ServerEntity["CompanionServer<br/>+ XiaoqiEntity 服务端状态机"]
@@ -97,14 +105,10 @@ graph TB
 
 **图表来源**
 
-- [ai.rs:77-115](../../src-tauri/src/ai.rs#L77-L115)
-- [ai.rs:260-330](../../src-tauri/src/ai.rs#L260-L330)
-- [ai.rs:440-470](../../src-tauri/src/ai.rs#L440-L470)
-- [AuroraCompanionClient.java:55-125](../../mod/companion/src/client/java/me/aurora/companion/AuroraCompanionClient.java#L55-L125)
-- [ClientCompanion.java:65-140](../../mod/companion-forge/src/main/java/me/aurora/companion/forge/ClientCompanion.java#L65-L140)
-- [CompanionServer.java:45-90](../../mod/companion-forge/src/main/java/me/aurora/companion/forge/CompanionServer.java#L45-L90)
-- [XiaoqiEntity.java:30-50](../../mod/companion-exp/src/main/java/me/aurora/companionexp/XiaoqiEntity.java#L30-L50)
-- [XiaoqiRenderer.java:12-40](../../mod/companion-exp/src/client/java/me/aurora/companionexp/XiaoqiRenderer.java#L12-L40)
+- [ai.rs:1200-1380](../../src-tauri/src/ai.rs#L1200-L1380)
+- [ai.rs:1450-1540](../../src-tauri/src/ai.rs#L1450-L1540)
+- [CompanionResults.java:1-54](../../mod/companion/src/main/java/me/aurora/companion/CompanionResults.java#L1-L54)
+- [ClientCompanion.java:250-300](../../mod/companion-forge/src/main/java/me/aurora/companion/forge/ClientCompanion.java#L250-L300)
 
 ## 本地 AI 回环服务
 
@@ -113,37 +117,37 @@ Rust 侧通过一个全局 `OnceLock<Mutex<Option<Arc<AiRuntime>>>>` 管理唯�
 1. 在 `127.0.0.1:0` 绑定操作系统分配的动态端口；
 2. 基于当前纳秒时间和 `std::process::id()` 计算 SHA-256，再截取前 32 位十六进制作为会话令牌；
 3. 在新线程执行 accept loop；
-4. 生成三个 JVM 系统属性 `-Daurora.ai.port=端口`、`-Daurora.ai.token=令牌`、`-Daurora.ai.player=玩家名`；
+4. 生成三个 JVM 系统属性 `-Daurora.ai.port=端口`、`-Daurora.ai.token=令牌`、`-Daurora.ai.player=玩家名`（必须是单个 `-Dkey=value` 参数，拆成两个会让端口号被 JVM 当作主类名）；
 5. 返回这些参数给启动器注入逻辑，随后交由 JVM 属性传递给下游 Java 模组。
 
 服务端对每个连接的请求读取整个 body，最大长度限制为 256 KB；超过则返回 HTTP 413。未携带合法 token 的请求返回 401；已停止的服务返回 503。
 
-内部路由仅开放三条语义清晰的路径：
+内部路由开放四条语义清晰的路径：
 
 | 路径 | 请求字段 | 响应字段 | 说明 |
 |---|---|---|---|
-| `/hello` | `player`、`singleplayer` | `greeting` | 进入游戏后打招呼，单机模式标签为“单机”，否则为“多人服务器” |
-| `/observe` | `eventsJson`、`position` | `remark` | 写入玩家记忆，并可能触发主动关心回复 |
-| `/chat` | `message` | `reply`、`action`、`target`、`count` | 玩家向小七提问；若话语匹配可执行动作，一并下发动作字段 |
+| `/hello` | `player`、`singleplayer`、`state` | `greeting` | 进入游戏后打招呼，单机模式标签为“单机”，否则为“多人服务器” |
+| `/observe` | `eventsJson`、`position`、`health`、`state` | `remark` | 写入玩家记忆，并可能触发主动关心回复 |
+| `/chat` | `message`、`state` | `reply`、`action`、`target`、`count`、`params` | 玩家向小七提问；若模型写出有效指令块，一并下发动作字段 |
+| `/result` | `player`、`result` | `ok` | 模组把动作执行结果回灌，写入为一条 `system` 轮次 |
 
 注意：`AiSettingsView` 暴露 `enabled`、`base_url`、`model`、`key_set`、`name`。这表示前端可以判断是否需要提示用户填写密钥，但真实调用仍由 Rust 后端统一完成。
 
 **本节来源**
 
-- [ai.rs:35-55](../../src-tauri/src/ai.rs#L35-L55)
-- [ai.rs:77-115](../../src-tauri/src/ai.rs#L77-L115)
-- [ai.rs:240-257](../../src-tauri/src/ai.rs#L240-L257)
-- [ai.rs:260-335](../../src-tauri/src/ai.rs#L260-L335)
+- [ai.rs:1150-1330](../../src-tauri/src/ai.rs#L1150-L1330)
+- [ai.rs:1290-1360](../../src-tauri/src/ai.rs#L1290-L1360)
 
 ## OpenAI 兼容接口调用
 
-当玩家发起对话或需要主动 remark 时，Rust 侧执行 `chat_reply`。它从应用设置中读取 BaseURL、Model、名称，并使用 `read_settings` 中持有的 `ai_key`，经过 `auth::unprotect` 解出原始 API Key。如果设置中的键为空，直接返回错误“还没有配置 AI 接口密钥（设置 → AI 伙伴）”。
+当玩家发起对话或需要主动 remark 时，Rust 侧执行 `chat_turn`。它从应用设置中读取 BaseURL、Model、名称，并使用 `read_settings` 中持有的 `ai_key`，经过 `auth::unprotect` 解出原始 API Key。如果设置中的键为空，直接返回错误“还没有配置 AI 接口密钥（设置 → AI 伙伴）”。
 
 BaseURL 处理规则支持两种常见写法：
 
 - 若 BaseURL 本身带有非空且非根路径路径段，则拼接 `/chat/completions`；
 - 若没有指定路径，则追加 `/v1/chat/completions`；
-- 智谱 BigModel 裸域名会补全为 `/api/paas/v4/chat/completions`。
+- 智谱 BigModel 裸域名会补全为 `/api/paas/v4/chat/completions`；
+- 若 BaseURL 已经以 `/chat/completions` 结尾，则原样使用，避免二次拼接。
 
 因此，以 `/api/v1` 结尾的地址会拼接成 `/api/v1/chat/completions`，而普通域名如 `https://api.deepseek.com` 会追加 `/v1/chat/completions`。
 
@@ -152,11 +156,11 @@ BaseURL 处理规则支持两种常见写法：
 | 字段 | 类型 | 值 |
 |---|---|---|
 | `model` | 字符串 | 用户配置或默认 `deepseek-chat`（智谱未填时为 `glm-5.4`） |
-| `messages` | 数组 | 一条 system 消息加一条 user 消息 |
-| `max_tokens` | 数字 | 300 |
+| `messages` | 数组 | 一条 system 消息加最近若干轮历史 |
+| `max_tokens` | 数字 | 需要动作时 500，纯说话时 300 |
 | `temperature` | 数字 | 0.8 |
 
-system 消息由启动器组装，内容包含“小七”的名字、性格设定、对玩家的称呼、最近 20 条游戏事件摘要，以及明确的边界说明：人格只是角色扮演，不会代替玩家操作游戏；可通过玩家客户端输入做收集、打怪、合成、自主游玩。user 消息根据场景分别构造“进入世界打招呼”“玩家对你说 xxx”或“测试消息”。
+system 消息由启动器组装，内容包含“小七”的名字、性格设定、对玩家的称呼、更早对话摘要、模组实时上报的世界状态、最近 20 条游戏事件摘要，以及明确的边界说明：人格只是角色扮演，不会代替玩家操作角色；可做的是收集、打怪、合成与自主游玩等有限动作。user 消息根据场景分别构造“进入世界打招呼”“玩家对你说 xxx”或“测试消息”。
 
 HTTP 客户端使用 `crate::http_client(app)`，因此复用启动器的通用代理配置。成功响应会从 `choices[0].message.content` 提取内容；失败响应优先取嵌套 `error.message`，再退回“接口返回错误”。该分支会组装形如“HTTP 状态码：详情”的错误信息。
 
@@ -176,79 +180,86 @@ sequenceDiagram
         Server->>Tauri: chat_reply(player, 打招呼指令)
     else "/chat"
         Server->>Memory: load_memory(player)
-        Server->>Tauri: plan_action(message)
-        Server->>Tauri: chat_reply(player, 指令)
+        Server->>Tauri: chat_command(message)
+        Tauri->>Api: POST /v1/chat/completions
+        Api-->>Tauri: choices[0].message.content
+        Tauri->>Memory: parse_command_block + build_command
     end
     Tauri->>Key: unprotect(ai_key)
     Key-->>Tauri: 明文 API Key
-    Tauri->>Api: POST /v1/chat/completions
-    Api-->>Tauri: choices[0].message.content
-    Tauri-->>Server: reply
-    Server-->>Client: { reply, action, target, count }
+    Tauri-->>Server: reply + action + params
+    Server-->>Client: { reply, action, target, count, params }
 ```
 
 **图表来源**
 
-- [ai.rs:440-470](../../src-tauri/src/ai.rs#L440-L470)
-- [ai.rs:470-535](../../src-tauri/src/ai.rs#L470-L535)
-- [ai.rs:260-335](../../src-tauri/src/ai.rs#L260-L335)
+- [ai.rs:1470-1540](../../src-tauri/src/ai.rs#L1470-L1540)
+- [ai.rs:1540-1650](../../src-tauri/src/ai.rs#L1540-L1650)
 - [auth.rs](../../src-tauri/src/auth.rs)
 
 **本节来源**
 
-- [ai.rs:440-535](../../src-tauri/src/ai.rs#L440-L535)
-- [ai.rs:696-713](../../src-tauri/src/ai.rs#L696-L713)
+- [ai.rs:1470-1650](../../src-tauri/src/ai.rs#L1470-L1650)
 
-## 动作协议：action / target / count
+## 命令块行动空间
 
-`POST /chat` 的请求体为 `{ "player": "...", "message": "..." }`，响应包含四条字段：
+这是本次迁移的核心。旧版由 Rust 侧 `plan_action` 做关键词路由决定动作；新版改为**模型自己生成指令块**：模型在回复正文末尾追加一个语言标记为 `command` 的代码块，块内是一行 JSON。只有这个块会被执行，正文里举例或谈论指令并不会真的动手——这样模型可以在正文随便聊，不会因为幻觉而误操作。
 
-```json
-{
-  "reply": "好，我去砍树收集木头。",
-  "action": "collect",
-  "target": "log",
-  "count": 3
-}
-```
+### 指令表（`COMMANDS`，共 18 条）
 
-其中 `reply` 是让玩家阅读的回复文本，`action`、`target`、`count` 才是真正由模组落地执行的契约。三端模组都按相同约定读取这三个字段：
+每条指令定义名字、发给模组的动作令牌、描述，以及带类型域的 `ParamSpec` 列表。`ParamKind` 分为 `Int`、`Num`、`Text`；`ParamSpec` 提供 `min`/`max` 取值域、`optional` 与 `default`。下表列出全部条目及其动作令牌：
 
-- `action`：可选值为 `none`、`follow`、`stop`、`come`、`look`、`explore`、`pickup`、`collect`、`fight`、`craft`、`auto`；
-- `target`：采集时是方块类别（`log` / `stone` / `coal_ore` / …），合成为物品 id（`minecraft:stick` 等），其余为空串；
-- `count`：`craft` 缺省 1，`collect` / `pickup` 缺省 4，经 `first_number` 解析后的正整数夹在 `1..=64`。
-
-Rust 侧的 `plan_action(message)` 是这段协议的**唯一生产者**。它按固定优先级做关键词路由（先匹配先返回），顺序与触发关键词示例如下：
-
-| 顺序 | action | 触发关键词（示例） | target / count |
+| 指令名 | 动作令牌 | 必填参数 | 可选参数（类型·取值域·缺省） |
 |---|---|---|---|
-| 1 | `auto` | 自己玩、自己去玩、自行、自动、挂机、自由活动、随便玩、auto、free play | 无 |
-| 2 | `stop` | 停下、停止、待命、别动、别跟、stop、stay、wait | 无 |
-| 3 | `follow` | 跟随、跟着、跟上、follow | 无 |
-| 4 | `come` | 过来、回来、回我、回到我、回身边、come here、come | 无 |
-| 5 | `explore` | 探索、逛逛、转转、四处看看、探险、explore、wander | 无 |
-| 6 | `look` | 看我、look | 无 |
-| 7 | `craft` | 合成、制作、做一把、做一个、做一点、做点、做个、craft、make a | 显式 `minecraft:` 物品 id 优先，否则查 `CRAFT_TARGETS`，如木棍→`minecraft:stick`、工作台、镐/剑/斧/锹、火把、箱子、熔炉等 |
-| 8 | `fight` | 打怪、攻击、战斗、杀怪、打僵尸、怪物、fight、attack、kill | 无 |
-| 9 | `pickup` | 拾取、捡起、捡东西、捡物品、捡掉落、收集物品、收集掉落、pickup、pick up | 数量由 `first_number` 给出，缺省 4 |
-| 10 | `collect` | 收集、采集、砍树、砍木头、挖矿、挖石头、挖方块、collect、gather、mine | `log / stone / coal_ore / iron_ore / diamond_ore / ore / dirt / sand` 等（`矿/矿石/ore` 映射为 `ore`） |
-| — | `none` | 其余聊天 | 仅聊天 |
+| `follow` | `follow` | — | — |
+| `stop` | `stop` | — | — |
+| `come` | `come` | — | — |
+| `look` | `look` | — | `seconds`（int 1~60，默认 5） |
+| `explore` | `explore` | — | `radius`（int 8~48，默认 24） |
+| `collectBlocks` | `collect` | `kind`（text，方块 id 片段） | `num`（int 1~64，默认 4） |
+| `pickupItems` | `pickup` | — | `num`（int 1~64，默认 8） |
+| `craftItem` | `craft` | `item`（text，物品 id） | `num`（int 1~16，默认 1） |
+| `smeltItem` | `smelt` | `item`（text，原料 id） | `num`（int 1~16，默认 1） |
+| `placeHere` | `place` | `type`（text，方块 id） | `num`（int 1~16，默认 1） |
+| `goTo` | `goto` | `x`/`y`/`z`（float，各有限域） | — |
+| `putInChest` | `chest_put` | — | `item`（text）、`num`（int 0~512，默认 0） |
+| `takeFromChest` | `chest_take` | `item`（text，物品 id） | `num`（int 1~64，默认 1） |
+| `viewChest` | `chest_view` | — | — |
+| `givePlayer` | `give` | — | `item`（text）、`num`（int 0~512，默认 0） |
+| `discard` | `discard` | `item`（text，物品 id） | `num`（int 1~512，默认 512） |
+| `fight` | `fight` | — | `mob`（text，实体 id） |
+| `say` | `say` | `message`（text，不超过 60 字） | — |
 
-这里有三处容易被忽略的细节值得单独强调：
+### 别名与容错
 
-- **`come` 的同义词范围更广。** 除“过来 / come here / come”外，“回来”“回我”“回到我”“回身边”也会被归入 `come`，语义都是“传送回玩家身边”，不会误判为收集或其他动作。
-- **`explore` 排在 `look` 之前。** “看看”“转转”这类词会命中 `explore`，而只有“看我 / look”才会命中 `look`；由于 `explore` 的检查出现在前面，含“看”字的探索语例如“到处看看”也会走到探索分支。
-- **`pickup` 优先于 `collect`。** 因为检查顺序靠上，同时含“收集”“捡”的话会落在 `pickup`；若要真正触发 `collect`（挖掘/开采），应使用更靠近采集语义的描述，例如“去挖矿”“挖石头”。
+`find_command` 先按名字查表，再把 `COMMAND_ALIASES` 里的近义词映射到正式名字，等价于 mindcraft 的键名宽容。常见别名包括 `mine`/`chop`/`gather` → `collectBlocks`、`auto`/`wander` → `explore`、`build`/`placeblock` → `placeHere`、`move` → `goTo`、`deposit`/`store` → `putInChest`、`take` → `takeFromChest`、`throw`/`drop` → `discard`、`attack`/`kill` → `fight`、`speak` → `say`。
 
-`COLLECT_TARGETS` 中还有一行 `(&["矿", "矿石", "ore"], "ore")`，它是 `collect` 分支的兜底目标：`plan_action` 用 `find(...).map(|(_, id)| ...).unwrap_or_default()` 取第一个命中项，当话语里没有出现具体资源名时会返回 `ore`。服务端状态机收到 `ore` 后会把它**同时匹配 `stone` 与 `ore` 两类方块**——也就是说“去挖矿”既能挖矿物也能挖石头，这在资源匮乏的早期阶段更适合生存开局。
+### 解析与校验
 
-当 `action == none` 时，服务端仍然会把对话原文发送给 LLM，但不要求模组执行任何操作。当 `action != none` 时，模组在客户端线程调用动作分发，由实际执行逻辑决定如何按键、挖矿、挥砍或摆放配方。由于动作判定在 Rust 侧完成，智谱 GLM 等不支持 structured output 的后端也能正确驱动行为。
+- `parse_command_block` 找出回复里**最后一个** ```` ```command ```` / ```` ```json ```` / 无标签代码块；其它语言标签（`minecraft`、`text` 等）一律不执行，因此模型谈论指令是安全的。块内必须是一个对象，键名宽容接受 `name`/`command` 与 `params`/`parameters`/`args`/`arguments`。
+- `build_command` 按 `ParamSpec` 逐项校验：未知参数名报错、必填缺失报错、数值越界报错（例如 `num` 得在 1 到 64 之间），并把错误信息组织成完整句子回灌给模型重试（最多 `MAX_COMMAND_ATTEMPTS = 3` 次）。
+- `derive_action` 在结构化 `params` 之外还要填旧版模组读的 `target`/`count`：`target` 依次从 `kind`/`type`/`item`/`mob`/`message` 取值；`goto` 把 `x,y,z` 拼成 `"x, y, z"`；`craft` 的目标若无命名空间会自动补 `minecraft:` 前缀；`count` 从 `num`/`seconds`/`radius` 取整数。
+- 每次成功安排动作都会记录一条 `{ type: "指令", detail: ... }` 事件（`record_action`），供后续主动吐槽引用。
+
+### 记忆窗口与确定性压缩
+
+对话历史不再只保留事件摘要，而是维护一个**滚动轮次窗口**：
+
+- `MAX_TURNS = 30`：保留最近 30 轮原文；
+- 超出上限时，最早的一批轮次被压进 `summary` 字符串，每轮截断到 90 个字符、总长不超过 `SUMMARY_CHAR_CAP = 4000`；
+- 压缩是**确定性**的（只做裁剪与拼接），不额外花一次补全调用；
+- 写入受 `memory_lock()` 互斥保护，避免并发覆盖。
+
+### 每轮注入现状
+
+每次请求都重新拼装上下文：更早对话摘要 + 模组实时上报的世界状态（`state_text`，来自 `!stats`/`!entities`/`!nearbyBlocks`/`!inventory` 的合体，最长 2600 字符）+ 最近 20 条操作记录。`with_actions` 为真时在 system 尾部注入完整的 `command_docs()` 动作说明与指令块书写规则。
 
 **本节来源**
 
-- [ai.rs:200-240](../../src-tauri/src/ai.rs#L200-L240)
-- [ai.rs:220-300](../../src-tauri/src/ai.rs#L220-L300)
-- [ai.rs:260-335](../../src-tauri/src/ai.rs#L260-L335)
+- [ai.rs:290-520](../../src-tauri/src/ai.rs#L290-L520)
+- [ai.rs:520-780](../../src-tauri/src/ai.rs#L520-L780)
+- [ai.rs:780-1150](../../src-tauri/src/ai.rs#L780-L1150)
+- [ai.rs:1540-1650](../../src-tauri/src/ai.rs#L1540-L1650)
 
 ## 对话历史、消息格式与记忆存储
 
@@ -260,7 +271,7 @@ Java 模组把玩家行为缓存成 `type|detail` 形式的短字符串，最大
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| `type` | 字符串 | 如“聊天”“死亡”“受伤”“维度切换”“系统消息”等 |
+| `type` | 字符串 | 如“聊天”“死亡”“受伤”“维度切换”“系统消息”“指令”等 |
 | `detail` | 字符串 | 观察具体内容 |
 
 空 detail 的事件会被跳过。
@@ -276,9 +287,15 @@ Java 模组把玩家行为缓存成 `type|detail` 形式的短字符串，最大
 | 字段 | 类型 | 用途 |
 |---|---|---|
 | `events` | 数组 | 最多保留 60 条近期事件 |
+| `turns` | 数组 | 最近 30 轮对话原文（`role` + `content`） |
+| `summary` | 字符串 | 超出窗口的早期轮次压缩摘要 |
 | `last_remark` | 数字 | 上次主动关心时间戳，单位秒 |
 
-超过 60 条时，旧事件被移出，从而让 prompt 中的“最近 12/20 条”始终可用。
+超过 60 条时，旧事件被移出；超过 30 轮时，最早轮次转入 `summary`。两者共同保证 prompt 长度可控。
+
+### 严格格式化
+
+`strict_format` 统一了各家 OpenAI 兼容接口对“中间出现 system 角色”的处理差异：`system` 轮折成 `user` 角色并加 `SYSTEM:` 前缀；连续 `user` 轮合并成一条；连续 `assistant` 轮之间插入占位。这与 mindcraft 的 strictFormat 一致。
 
 ### 主动 remark 流程
 
@@ -311,11 +328,12 @@ flowchart TD
 
 **图表来源**
 
-- [ai.rs:345-440](../../src-tauri/src/ai.rs#L345-L440)
+- [ai.rs:1380-1450](../../src-tauri/src/ai.rs#L1380-L1450)
 
 **本节来源**
 
-- [ai.rs:345-440](../../src-tauri/src/ai.rs#L345-L440)
+- [ai.rs:1380-1450](../../src-tauri/src/ai.rs#L1380-L1450)
+- [ai.rs:880-990](../../src-tauri/src/ai.rs#L880-L990)
 
 ## 密钥 DPAPI 加密与配置流程
 
@@ -343,9 +361,77 @@ Windows 平台使用 Crypt32 的 `CryptProtectData` 进行加密，解密使用 
 
 **本节来源**
 
-- [ai.rs:655-713](../../src-tauri/src/ai.rs#L655-L713)
-- [lib.rs:500-580](../../src-tauri/src/lib.rs#L500-L580)
-- [lib.rs:645-675](../../src-tauri/src/lib.rs#L645-L675)
+- [ai.rs:1650-1740](../../src-tauri/src/ai.rs#L1650-L1740)
+
+## 动作协议：action / target / count / params
+
+`POST /chat` 的请求体为 `{ "player": "...", "message": "...", "state": "..." }`，响应包含五条字段：
+
+```json
+{
+  "reply": "好，我去砍几棵树收集木头。",
+  "action": "collect",
+  "target": "oak_log",
+  "count": 8,
+  "params": { "kind": "oak_log", "num": 8 }
+}
+```
+
+其中 `reply` 是让玩家阅读的回复文本，`action`、`target`、`count`、`params` 才是真正由模组落地执行的契约。三端模组都按相同约定读取这些字段：
+
+- `action`：取自 `COMMANDS` 表的 `action` 列，值为 `none`、`follow`、`stop`、`come`、`look`、`explore`、`collect`、`pickup`、`craft`、`smelt`、`place`、`goto`、`chest_put`、`chest_take`、`chest_view`、`give`、`discard`、`fight`、`say`、`auto`；
+- `target`：采集时是方块类别（`log` / `stone` / `coal_ore` / …），合成为物品 id（`minecraft:stick` 等），其余为空串；`goto` 为 `"x, y, z"`；
+- `count`：由 `derive_action` 从 `num`/`seconds`/`radius` 解析出的正整数；
+- `params`：模型给出的结构化参数对象，1.0.3 起的模组读这个字段；旧模组解析时会忽略多余键。
+
+### 向后兼容
+
+`AiAction` 同时保留 `target` 与 `count` 两个旧字段（注释明确写着“兼容旧模组（1.0.2）”），`params` 是 1.0.3 起新增的结构化参数。Forge 侧 `CompanionServer.handleAction` 保留了四个参数的重载，第四个参数 `params` 为 `JsonObject`；客户端发来的 `paramsJson` 若为空串或解析失败，`ActionMessage.params()` 返回 `null`，服务端即回退到只用 `target`/`count` 执行。这意味着**同一套服务端可同时接纳新旧两代客户端**，不必强制同步升级。
+
+### 本地关键词兜底
+
+`plan_action` 仍然保留，但它现在是**离线兜底**而非主路径：只有在 `chat_turn` 调 LLM 失败（接口不可用）时才会走它，此时回复形如“（线上脑子暂时联系不上，不过这个我听得懂——…）”。在线时动作完全由模型按 `COMMANDS` 表决定。这一改动意味着：以前靠关键词硬编码的行为（如 `come` 同义词表、`explore`/`look` 优先级、`pickup`/`collect` 顺序）不再直接影响在线体验，只影响离线降级表现。
+
+**本节来源**
+
+- [ai.rs:60-120](../../src-tauri/src/ai.rs#L60-L120)
+- [ai.rs:780-900](../../src-tauri/src/ai.rs#L780-L900)
+- [CompanionNetwork.java:60-90](../../mod/companion-forge/src/main/java/me/aurora/companion/forge/CompanionNetwork.java#L60-L90)
+- [CompanionServer.java:95-115](../../mod/companion-forge/src/main/java/me/aurora/companion/forge/CompanionServer.java#L95-L115)
+
+## 结果回灌队列与 /result 端点
+
+动作被安排后，模型下一轮并不知道到底做成没有。为此新增了**结果回灌链路**：
+
+1. 服务端 AI 线程执行完动作后调用 `CompanionResults.push(message)` 把结果入队；
+2. 队列上限 `MAX_PENDING = 8`，超了丢最旧的；单条消息截断到 160 字符；
+3. 客户端每 60 tick 调用一次 `flushResults()`，把 `drain()` 出来的结果拼成 `result` 字段 POST 到 `/result`；
+4. 服务端把它写成一条 `role = "system"` 的轮次，内容形如 `（自动播报）...`；
+5. 下一轮对话模型就能看到这条系统消息，从而知道动作确实完成了，而不是永远说“我这就去”。
+
+`CompanionResults` 还维护一个 `latestState` 快照（模式 + 随身栏），由服务端 AI 线程定期 `publishState`，客户端在 `/chat`、`/observe`、`/hello` 请求里以 `state` 字段带上，供模型了解“我现在在哪、背包里有什么”。多人服务器上客户端没有真实实体，`companionState()` 会退化为“小七只能跟随、待命、探索、看你、说话”的说明。
+
+```mermaid
+flowchart LR
+    ServerAI["服务端 AI 线程<br/>执行动作完成"] --> Push["CompanionResults.push"]
+    Push --> Queue["PENDING 队列<br/>上限 8，单条 ≤160 字符"]
+    Tick["客户端每 60 tick"] --> Drain["CompanionResults.drain()"]
+    Drain --> Post["POST /result<br/>{ player, result }"]
+    Post --> Turn["push_turn(system, （自动播报）...)"]
+    Turn --> NextTurn["下一轮模型可见"]
+```
+
+**图表来源**
+
+- [CompanionResults.java:1-54](../../mod/companion/src/main/java/me/aurora/companion/CompanionResults.java#L1-L54)
+- [ClientCompanion.java:290-300](../../mod/companion-forge/src/main/java/me/aurora/companion/forge/ClientCompanion.java#L290-L300)
+- [ai.rs:1340-1360](../../src-tauri/src/ai.rs#L1340-L1360)
+
+**本节来源**
+
+- [CompanionResults.java:1-54](../../mod/companion/src/main/java/me/aurora/companion/CompanionResults.java#L1-L54)
+- [ClientCompanion.java:250-300](../../mod/companion-forge/src/main/java/me/aurora/companion/forge/ClientCompanion.java#L250-L300)
+- [ai.rs:1330-1360](../../src-tauri/src/ai.rs#L1330-L1360)
 
 ## Fabric Companion 模组行为
 
@@ -358,7 +444,7 @@ Fabric 入口类 `AuroraCompanionMod` 实现 `ModInitializer`，注释明确表�
 1. 初始化时读取 JVM 属性 `aurora.ai.port`、`aurora.ai.token`、`aurora.ai.player`；
 2. 只有端口和令牌都不为空时才激活；
 3. 连接成功时发送 `/hello`，收到 `greeting` 后发送到聊天频道；
-4. 断线时清除单机的 Allay 跟随者；
+4. 断线时清除跟随者与结果队列；
 5. 每 tick 检查生命值骤降、死亡、维度切换；
 6. 每 400 tick 刷新观察缓冲；
 7. 拦截以 `#ai` 开头的消息，将其作为对话发给本地回环；
@@ -394,29 +480,30 @@ classDiagram
         -record(type, detail) void
     }
 
-    class Allay {
-        +setNoAi(boolean) void
-        +setSilent(boolean) void
-        +setCustomName(Component) void
-        +setPos(Vec3) void
+    class CompanionResults {
+        -MAX_PENDING int
+        -PENDING List~String~
+        +push(message) void
+        +drain() List~String~
+        +clear() void
+        +state() String
     }
 
     AuroraCompanionMod ..> AuroraCompanionClient : "Fabric 客户端模组驱动"
-    AuroraCompanionClient --> Allay : "单机模式下创建"
+    AuroraCompanionClient --> CompanionResults : "定时 flushResults()"
 ```
 
 **图表来源**
 
 - [AuroraCompanionMod.java:1-37](../../mod/companion/src/main/java/me/aurora/companion/AuroraCompanionMod.java#L1-L37)
 - [AuroraCompanionClient.java:30-90](../../mod/companion/src/client/java/me/aurora/companion/AuroraCompanionClient.java#L30-L90)
-- [AuroraCompanionClient.java:120-215](../../mod/companion/src/client/java/me/aurora/companion/AuroraCompanionClient.java#L120-L215)
-- [fabric.mod.json:1-32](../../mod/companion/src/main/resources/fabric.mod.json#L1-32)
+- [CompanionResults.java:1-54](../../mod/companion/src/main/java/me/aurora/companion/CompanionResults.java#L1-L54)
 
 **本节来源**
 
 - [AuroraCompanionMod.java:1-37](../../mod/companion/src/main/java/me/aurora/companion/AuroraCompanionMod.java#L1-L37)
 - [AuroraCompanionClient.java:30-215](../../mod/companion/src/client/java/me/aurora/companion/AuroraCompanionClient.java#L30-L215)
-- [fabric.mod.json:1-32](../../mod/companion/src/main/resources/fabric.mod.json#L1-32)
+- [fabric.mod.json:1-32](../../mod/companion/src/main/resources/fabric.mod.json#L1-L32)
 
 ## Forge 1.20.1 Companion 模组行为
 
@@ -427,10 +514,11 @@ Forge 入口类 `AuroraCompanionMod` 定义模组 ID `aurora_companion`，并通
 | 类 | 职责 |
 |---|---|
 | `AuroraCompanionMod` | 模组生命周期与实体类型、属性、网络通道注册 |
-| `ClientCompanion` | 客户端观察、聊天拦截、本地幽灵回退、`#ai` 转发 |
+| `ClientCompanion` | 客户端观察、聊天拦截、结果回灌、多人本地幽灵回退、`#ai` 转发 |
 | `CompanionEvents` | 服务端玩家登录 / 退出 / 重生 / 换维度事件，委托 `CompanionServer` |
-| `CompanionNetwork` | `aurora_companion:actions` 的 `SimpleChannel`，PLAY_TO_SERVER 动作包 |
+| `CompanionNetwork` | `aurora_companion:actions` 的 `SimpleChannel`，PLAY_TO_SERVER 动作包（含 params） |
 | `CompanionServer` | 服务端小七管理：生成、迁移、动作分发、退出交付 |
+| `CompanionResults` | 结果暂存队列与现状快照 |
 | `XiaoqiEntity` / `XiaoqiGeoModel` / `XiaoqiGeoRenderer` / `XiaoqiMeshLayer` | 实体模型、骨骼网格、几何渲染与 mesh 图层 |
 
 `ClientCompanion` 的逻辑与 Fabric 版本非常接近，差异主要体现在事件总线机制和部分 API：
@@ -440,24 +528,41 @@ Forge 入口类 `AuroraCompanionMod` 定义模组 ID `aurora_companion`，并通
 | 聊天监听 | `ClientSendMessageEvents.ALLOW_CHAT` | `ClientChatEvent` |
 | 系统消息监听 | `ClientReceiveMessageEvents.GAME` | `ClientChatReceivedEvent` |
 | 进服生命周期 | `ClientPlayConnectionEvents.JOIN` | `ClientPlayerNetworkEvent.LoggingIn` |
-| 登出清理 | `ClientPlayConnectionEvents.DISCONNECT` | `ClientPlayerNetworkEvent.LoggingOut` |
+| 登出清理 | `ClientPlayConnectionEvents.DISCONNECT` | `ClientPlayerNetworkEvent.LoggingOut`（额外清空 `CompanionResults`） |
 | Tick 回调 | `ClientTickEvents.END_CLIENT_TICK` | `TickEvent.ClientTickEvent` |
 | 放置跟随实体 | Level 1.21 `addEntity` | 1.20.1 private 等价 `putNonPlayerEntity` |
 | 自定义名称可见性 | 未强制开启 | 显式开启 |
-| 登出清理范围 | 只移除跟随者 | 重置最后血量、维度、清空事件缓冲 |
+| 登出清理范围 | 只移除跟随者 | 重置最后血量、维度、清空事件缓冲与结果队列 |
 
-Forge 实现还维护静态 `COMPANION_ENTITY_ID = 95270001`，用于避免与真实实体冲突。1.20.1 无法调用带 int ID 的 `Level.addEntity`，因此改用 `putNonPlayerEntity`。
+Forge 实现还维护静态 `GHOST_ENTITY_ID = 95270001`，用于避免与真实实体冲突。1.20.1 无法调用带 int ID 的 `Level.addEntity`，因此改用 `putNonPlayerEntity`。
 
-多人在集成服务端上的动作链路如下：`ClientCompanion.ask()` 解析响应后调 `CompanionNetwork.sendAction(action, target, count)`，`SimpleChannel` 经 `ActionMessage.encode/decode` 编码为 `FriendlyByteBuf`（action 占 64 字节 utf8，target 占 128 字节 utf8，count 为 varint），服务端消费回调取出 `ServerPlayer` 并交给 `CompanionServer.handleAction`，后者再调用 `XiaoqiEntity.handleServerAction`。
+多人在集成服务端上的动作链路如下：`ClientCompanion.ask()` 解析响应后调 `CompanionNetwork.sendAction(action, target, count, paramsJson)`，`SimpleChannel` 经 `ActionMessage.encode/decode` 编码为 `FriendlyByteBuf`（action 占 64 字节 utf8，target 占 128 字节 utf8，count 为 varint，paramsJson 占 2048 字节 utf8 且超长截断），服务端消费回调取出 `ServerPlayer` 并交给 `CompanionServer.handleAction`，后者再调用 `XiaoqiEntity.handleServerAction`。
+
+```mermaid
+flowchart LR
+    Ask["ClientCompanion.ask()"] --> Resp["POST /chat<br/>reply + action + params"]
+    Resp --> Dispatch["dispatchAction"]
+    Dispatch --> Single["单人：sendAction(...)<br/>paramsJson 序列化为字符串"]
+    Dispatch --> Multi["多人：handleGhostAction<br/>只处理 follow/stop/come/look/say/explore"]
+    Single --> Channel["CompanionNetwork<br/>ActionMessage(64/128/varint/2048)"]
+    Channel --> Handler["CompanionServer.handleAction"]
+    Handler --> Entity["XiaoqiEntity.handleServerAction"]
+```
+
+**图表来源**
+
+- [ClientCompanion.java:400-470](../../mod/companion-forge/src/main/java/me/aurora/companion/forge/ClientCompanion.java#L400-L470)
+- [CompanionNetwork.java:35-60](../../mod/companion-forge/src/main/java/me/aurora/companion/forge/CompanionNetwork.java#L35-L60)
+- [CompanionServer.java:95-115](../../mod/companion-forge/src/main/java/me/aurora/companion/forge/CompanionServer.java#L95-L115)
 
 **本节来源**
 
 - [AuroraCompanionMod.java:1-46](../../mod/companion-forge/src/main/java/me/aurora/companion/forge/AuroraCompanionMod.java#L1-L46)
-- [ClientCompanion.java:20-150](../../mod/companion-forge/src/main/java/me/aurora/companion/forge/ClientCompanion.java#L20-L150)
-- [ClientCompanion.java:150-260](../../mod/companion-forge/src/main/java/me/aurora/companion/forge/ClientCompanion.java#L150-L260)
+- [ClientCompanion.java:20-200](../../mod/companion-forge/src/main/java/me/aurora/companion/forge/ClientCompanion.java#L20-L200)
+- [ClientCompanion.java:200-400](../../mod/companion-forge/src/main/java/me/aurora/companion/forge/ClientCompanion.java#L200-L400)
 - [CompanionEvents.java:1-41](../../mod/companion-forge/src/main/java/me/aurora/companion/forge/CompanionEvents.java#L1-L41)
-- [CompanionNetwork.java:1-76](../../mod/companion-forge/src/main/java/me/aurora/companion/forge/CompanionNetwork.java#L1-L76)
-- [CompanionServer.java:1-128](../../mod/companion-forge/src/main/java/me/aurora/companion/forge/CompanionServer.java#L1-L128)
+- [CompanionNetwork.java:1-98](../../mod/companion-forge/src/main/java/me/aurora/companion/forge/CompanionNetwork.java#L1-L98)
+- [CompanionServer.java:1-135](../../mod/companion-forge/src/main/java/me/aurora/companion/forge/CompanionServer.java#L1-L135)
 
 ## 服务端实体 AI（取代旧 CompanionBot）
 
@@ -473,11 +578,29 @@ Forge 实现还维护静态 `COMPANION_ENTITY_ID = 95270001`，用于避免与�
 | `FIGHT` | 找 16 格内最近的 `Monster`，寻路接近后按冷却造成伤害，目标死亡/消失后回跟随。 |
 | `craft` 指令 | 2×2 随身配方服务端查找并消耗玩家材料，直接产出物品；1.21.4 当前仅提示（配方 API 重写留待后续）。 |
 
+### 新增的可执行动作
+
+配合指令块协议，三端模组新增了一批可落地执行的动作，各自能力如下：
+
+| 动作 | Fabric 1.21.x | Forge 1.20.1 | 实验版 1.21.4 |
+|---|---|---|---|
+| `goto`（走到坐标） | ✅ | ✅ | ✅ |
+| `chest_put`（往箱子里放） | ✅ | ✅ | ✅ |
+| `chest_take`（从箱子里取） | ✅ | ✅ | ✅ |
+| `chest_view`（查看箱子内容） | ✅ | ✅ | ✅ |
+| `place`（脚下放方块） | ✅ | ✅ | ✅ |
+| `smelt`（熔炉烧炼） | ✅ | ✅ | ✅ |
+| `fight` 指定目标怪物 | ✅（`mob` 参数） | ✅（`mob` 参数） | ✅（`mob` 参数） |
+| `give` / `discard` | ✅ | ✅ | ✅ |
+| `say`（发到聊天栏） | ✅ | ✅（多人幽灵也可用） | ✅ |
+
+其中 `chest_view` 的结果会通过结果回灌链路送回启动器，作为下一条系统消息告诉模型“箱子里有什么”，从而形成“查看 → 汇报 → 下一步决策”的闭环。`goto` 的距离太远时会先传送靠近玩家再走过去，避免跨世界长途寻路导致卡死。
+
 Forge 侧的维护链路由三个文件协作完成：
 
 - `CompanionEvents` 订阅 `PlayerLoggedInEvent` / `PlayerLoggedOutEvent` / `PlayerRespawnEvent` / `PlayerChangedDimensionEvent`，在 `server.execute(() -> CompanionServer.ensureCompanion(player))` 中保证在服务端线程调度；
 - `CompanionServer.ensureCompanion` 按玩家 UUID 收集世界中所有属于该玩家的小七实体，优先保留与玩家同维度的实例，缺失时调用 `spawnNew` 创建，并用 `absorbCarriedFrom` / `copyCarriedFrom` 合并携带物品；`relocateForOwner` 用于跨维度/重生时的迁移；`removeFor` 在登出时交付物品并移除；
-- `CompanionServer.handleAction(ServerPlayer, String, String, int)` 是客户端动作包的终点，再委派给 `XiaoqiEntity.handleServerAction`。
+- `CompanionServer.handleAction(ServerPlayer, String, String, int, JsonObject)` 是客户端动作包的终点，再委派给 `XiaoqiEntity.handleServerAction`。
 
 ```mermaid
 flowchart TD
@@ -497,12 +620,12 @@ flowchart TD
 **图表来源**
 
 - [CompanionEvents.java:1-41](../../mod/companion-forge/src/main/java/me/aurora/companion/forge/CompanionEvents.java#L1-L41)
-- [CompanionServer.java:30-128](../../mod/companion-forge/src/main/java/me/aurora/companion/forge/CompanionServer.java#L30-L128)
+- [CompanionServer.java:30-135](../../mod/companion-forge/src/main/java/me/aurora/companion/forge/CompanionServer.java#L30-L135)
 
 **本节来源**
 
 - [CompanionEvents.java:1-41](../../mod/companion-forge/src/main/java/me/aurora/companion/forge/CompanionEvents.java#L1-L41)
-- [CompanionServer.java:1-128](../../mod/companion-forge/src/main/java/me/aurora/companion/forge/CompanionServer.java#L1-L128)
+- [CompanionServer.java:1-135](../../mod/companion-forge/src/main/java/me/aurora/companion/forge/CompanionServer.java#L1-L135)
 
 ## 实验版 Xiaoqi 实体与渲染
 
@@ -529,7 +652,7 @@ flowchart TD
 4. 其余文本交给启动器本地 AI 桥；
 5. 跟随模式下，锚点在玩家身后 2.2 格、右肩侧 0.9 格，高度与玩家一致；
 6. “看我”持续 100 tick 强制看向玩家；
-7. 响应的 `action/target/count` 经 `CompanionBot.handleAction(...)` 落地执行。
+7. 响应的 `action/target/count/params` 经 `handleAction(...)` 落地执行，同样支持 `goto`、开箱 put/take/view、放置、熔炼与指定战斗目标。
 
 ```mermaid
 classDiagram
@@ -558,10 +681,6 @@ classDiagram
         +aiStep() void
         +isPushable() boolean
         +canBeCollidedWith() boolean
-        -faceToward(target) void
-        -playerEyePos() Vec3
-        -movementAnimation(state) PlayState
-        -workAnimation(state) PlayState
     }
 
     class XiaoqiRenderer {
@@ -584,14 +703,11 @@ classDiagram
 
 **图表来源**
 
-- [XiaoqiMod.java:1-34](../../mod/companion-exp/src/main/java/me/aurora/companionexp/XiaoqiMod.java#L1-L34)
 - [XiaoqiEntity.java:20-134](../../mod/companion-exp/src/main/java/me/aurora/companionexp/XiaoqiEntity.java#L20-L134)
-- [XiaoqiEntity.java:200-237](../../mod/companion-exp/src/main/java/me/aurora/companionexp/XiaoqiEntity.java#L200-L237)
 - [XiaoqiRenderer.java:12-17](../../mod/companion-exp/src/client/java/me/aurora/companionexp/XiaoqiRenderer.java#L12-L17)
 
 **本节来源**
 
-- [XiaoqiMod.java:1-34](../../mod/companion-exp/src/main/java/me/aurora/companionexp/XiaoqiMod.java#L1-L34)
 - [XiaoqiEntity.java:20-237](../../mod/companion-exp/src/main/java/me/aurora/companionexp/XiaoqiEntity.java#L20-L237)
 - [XiaoqiRenderer.java:12-17](../../mod/companion-exp/src/client/java/me/aurora/companionexp/XiaoqiRenderer.java#L12-L17)
 - [XiaoqiClient.java:52-200](../../mod/companion-exp/src/client/java/me/aurora/companionexp/XiaoqiClient.java#L52-L200)
@@ -616,7 +732,7 @@ classDiagram
 - `#ai 停下`：实验版进入待命模式。
 - `#ai 过来`：实验版把锚点移到玩家当前位置。
 - `#ai 看我`：实验版短暂（100 tick）看向玩家。
-- `#ai 收集木材 x3`、`#ai 打怪`、`#ai 合成火把`、`#ai 自己玩`：交给 Rust 的 `plan_action` 解析后下发 `{action,target,count}`。
+- `#ai 帮我挖 8 个橡木原木`、`#ai 打僵尸`、`#ai 合成 minecraft:torch`、`#ai 自己去玩`：交给模型按 `COMMANDS` 表生成指令块后下发 `{action,target,count,params}`。
 
 其余 `#ai` 文本会被打包发送给本地回环服务的 `/chat` 接口。
 
@@ -634,21 +750,24 @@ flowchart TD
     Bridge -->|是| Ask["POST /chat"]
     FabricAsk --> Ask
     ForgeAsk --> Ask
-    Ask --> Plan["plan_action(message)"]
-    Plan --> Action{"action == none?"}
+    Ask --> Model["模型生成指令块"]
+    Model --> Validate{"解析 + 参数校验通过?"}
+    Validate -->|否| Retry["错误回灌，最多重试 3 次"]
+    Retry --> Model
+    Validate -->|是| Action{"action == none?"}
     Action -->|是| ReplyOnly["只发 reply"]
-    Action -->|否| ReplyWithAction["返回 reply + action + target + count"]
+    Action -->|否| ReplyWithAction["返回 reply + action + target + count + params"]
     ReplyOnly --> Chat["聊天框显示回复"]
     ReplyWithAction --> Chat
-    ReplyWithAction --> Bot["CompanionBot.handleAction(...)"]
+    ReplyWithAction --> Bot["handleAction(...)"]
+    Bot --> Result["执行结果经 /result 回灌"]
 ```
 
 **图表来源**
 
 - [AuroraCompanionClient.java:125-145](../../mod/companion/src/client/java/me/aurora/companion/AuroraCompanionClient.java#L125-L145)
 - [ClientCompanion.java:80-120](../../mod/companion-forge/src/main/java/me/aurora/companion/forge/ClientCompanion.java#L80-L120)
-- [XiaoqiClient.java:120-190](../../mod/companion-exp/src/client/java/me/aurora/companionexp/XiaoqiClient.java#L120-L190)
-- [ai.rs:440-470](../../src-tauri/src/ai.rs#L440-L470)
+- [ai.rs:1540-1650](../../src-tauri/src/ai.rs#L1540-L1650)
 
 **本节来源**
 
@@ -686,7 +805,7 @@ flowchart TD
 
 **图表来源**
 
-- [ai.rs:536-655](../../src-tauri/src/ai.rs#L536-L655)
+- [ai.rs:1780-1870](../../src-tauri/src/ai.rs#L1780-L1870)
 
 `pick_companion_package` 的匹配规则严格限定；`COMPANION_PACKAGES` 共三项，**版本前缀更长者在前**，这是 Fabric 1.21.4 专用包不被 1.21 通用前缀抢走的关键：
 
@@ -694,9 +813,9 @@ flowchart TD
 |---|---|---|---|
 | loader | `fabric` | `fabric` | `forge` |
 | 版本前缀 | `1.21.4` | `1.21` | `1.20.1` |
-| 下载地址 | GitHub Release v0.7.4.6 | GitHub Release v0.7.4.6 | GitHub Release v0.7.4.6 |
-| 产物文件名 | `xiaoqi-companion-1.0.1.jar` | `aurora-companion-1.0.1.jar` | `aurora-companion-forge-1.20.1-1.0.1.jar` |
-| SHA-256 | `d50880726fc609139f8489cbfd00f55c60e6c8d0e76d12fce1230c3db0e435cc` | `c611a50e060881d15bf7f6d043cdef4871ea351d47ce821aa83be795e0c11733` | `529ab0be4b22c751d8fd2bef049ea3c94a7b63347bd4424fbcce712609dd0026` |
+| 下载地址 | GitHub Release v0.7.4.7 | GitHub Release v0.7.4.7 | GitHub Release v0.7.4.7 |
+| 产物文件名 | `xiaoqi-companion-1.0.2.jar` | `aurora-companion-1.0.2.jar` | `aurora-companion-forge-1.20.1-1.0.2.jar` |
+| SHA-256 | `a3e6c6d8998c335a05ea37b1d56dfd663e9d495bb1ba3da7ff6570030a6dc660` | `a841734b003be9b9d5e3208bc37a890bedcc4fa10131fc357b4a54bcb14c7302` | `903e15fc55948ba15a67e5ce70ce901869b62f5f5c3b5e5aac1d718e312f7435` |
 
 单元测试也确认了重要边界：
 
@@ -710,8 +829,7 @@ flowchart TD
 
 **本节来源**
 
-- [ai.rs:536-655](../../src-tauri/src/ai.rs#L536-L655)
-- [ai.rs:115-170](../../src-tauri/src/ai.rs#L115-L170)
+- [ai.rs:1740-1870](../../src-tauri/src/ai.rs#L1740-L1870)
 
 ## 完整配置示例与 API 报文
 
@@ -755,7 +873,8 @@ Content-Type: application/json
 
 {
   "player": "AuroraUser",
-  "singleplayer": true
+  "singleplayer": true,
+  "state": "小七正在跟随玩家"
 }
 ```
 
@@ -781,7 +900,9 @@ Authorization: Bearer <token>
 Content-Type: application/json
 
 {
-  "message": "我刚刚掉进坑里了，接下来该怎么安全挖矿？"
+  "player": "AuroraUser",
+  "message": "帮我在附近挖 8 个橡木原木",
+  "state": "小七正在跟随玩家"
 }
 ```
 
@@ -794,9 +915,10 @@ Content-Length: ...
 
 {
   "reply": "小七的建议",
-  "action": "",
+  "action": "none",
   "target": "",
-  "count": 0
+  "count": 0,
+  "params": {}
 }
 ```
 
@@ -808,10 +930,38 @@ Content-Type: application/json
 Content-Length: ...
 
 {
-  "reply": "好，我去砍树收集木头。",
+  "reply": "好，我去砍几棵树收集木头。",
   "action": "collect",
-  "target": "log",
-  "count": 3
+  "target": "oak_log",
+  "count": 8,
+  "params": { "kind": "oak_log", "num": 8 }
+}
+```
+
+### Result 请求与应答
+
+**请求**
+
+```text
+POST http://127.0.0.1:<port>/result
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{
+  "player": "AuroraUser",
+  "result": "已收集 oak_log x8，已放到你的脚下"
+}
+```
+
+**成功响应**
+
+```text
+HTTP/1.1 200 OK
+Content-Type: application/json
+Content-Length: ...
+
+{
+  "ok": true
 }
 ```
 
@@ -828,7 +978,7 @@ Content-Length: ...
 | 响应 | 触发原因 |
 |---|---|
 | `401 unauthorized` | 本地接口缺少正确 Bearer Token |
-| `404 not found` | 路径不是 `/hello`、`/observe` 或 `/chat` |
+| `404 not found` | 路径不是 `/hello`、`/observe`、`/chat` 或 `/result` |
 | `413 Payload Too Large` | 请求体超过 256 KB |
 | `503 shutting down` | 本地服务已停止 |
 | HTTP 非成功状态 | OpenAI 后端拒绝或超时 |
@@ -836,9 +986,9 @@ Content-Length: ...
 
 **本节来源**
 
-- [ai.rs:260-335](../../src-tauri/src/ai.rs#L260-L335)
-- [ai.rs:440-535](../../src-tauri/src/ai.rs#L440-L535)
-- [ai.rs:655-713](../../src-tauri/src/ai.rs#L655-L713)
+- [ai.rs:1290-1360](../../src-tauri/src/ai.rs#L1290-L1360)
+- [ai.rs:1470-1650](../../src-tauri/src/ai.rs#L1470-L1650)
+- [ai.rs:1650-1740](../../src-tauri/src/ai.rs#L1650-L1740)
 
 ## 依赖关系分析
 
@@ -851,6 +1001,8 @@ graph LR
     AiModule --> MemoryDir["ai/memory/player_hash.json"]
     AiModule --> JavaModules["Java Companion 模组"]
     JavaModules --> Backends["OpenAI 兼容后端"]
+    JavaModules --> Results["CompanionResults<br/>结果回灌队列"]
+    Results --> AiModule
     Fabric["Fabric Companion"] --> Runtime["127.0.0.1 回环服务"]
     Forge["Forge Companion"] --> Runtime
     Exp["XiaoqiClient"] --> Runtime
@@ -859,9 +1011,8 @@ graph LR
 
 **图表来源**
 
-- [api.ts:455-521](../../src/api.ts#L455-L521)
-- [ai.rs:77-115](../../src-tauri/src/ai.rs#L77-L115)
-- [lib.rs:645-675](../../src-tauri/src/lib.rs#L645-L675)
+- [ai.rs:1200-1360](../../src-tauri/src/ai.rs#L1200-L1360)
+- [CompanionResults.java:1-54](../../mod/companion/src/main/java/me/aurora/companion/CompanionResults.java#L1-L54)
 
 ### 耦合要点
 
@@ -870,26 +1021,42 @@ graph LR
 3. **自动安装依赖准确的 loader 与版本。** 任何不在白名单的组合都会返回清晰的版本不匹配错误；1.21.4 专用包必须排在 1.21 通用前缀之前才能正确匹配。
 4. **记忆文件属于玩家级状态。** 用户名哈希隔离不同存档用户的观察数据。
 5. **DPAPI 是平台相关实现。** Windows 通过系统凭据库，其他平台只是明文解码，不适合简单理解为强加密方案。
-6. **模型资源分离。** GeckoLib 的骨骼几何放在 `geo/`，Blockbench 导出的四边形网格放在 `mesh/`——后者不能放进 `geo/`，否则 GeckoLib 会把所有 JSON 都当作骨骼模型解析并抛 `GeckoLibException`。v0.7.4.6 起这一修复已纳入 `Release Notes`，三个 1.0.1 模组均重建。
+6. **模型资源分离。** GeckoLib 的骨骼几何放在 `geo/`，Blockbench 导出的四边形网格放在 `mesh/`——后者不能放进 `geo/`，否则 GeckoLib 会把所有 JSON 都当作骨骼模型解析并抛 `GeckoLibException`。
+7. **指令块协议是单向的。** 模型只能通过代码块下达意图，不能直接操控实体；执行结果又通过 `/result` 反向回流到对话，形成闭环。
+8. **旧模组兼容靠字段冗余。** `target`/`count` 与 `params` 并存，旧包忽略 `params`，新包优先读 `params`。
 
-## 性能与超时特性
+## 性能与超时策略
 
 | 环节 | 超时或容量限制 | 设计原因 |
 |---|---|---|
 | Java 客户端连接 | 5 秒 | 避免卡顿，找不到本地回环就静默 |
+| Java 客户端单次请求 | 30 秒 | 避免长阻塞拖住 tick |
 | 本地接口请求体 | 256 KB | 防止过大请求阻塞 accept loop |
 | LLM 请求 | 40 秒 | 平衡慢速链路和响应可用性 |
+| 指令块重试次数 | 最多 3 次 | 一次幻觉只多花一次补全，不会变成一次失败的动手 |
 | 模组自动安装 | 120 秒 | 兼容低带宽下载 |
 | 观察刷新 | 400 tick | 减少频繁网络写盘 |
 | 观察缓冲 | 40 条 | 覆盖最近一阶段游戏节奏 |
 | 玩家记忆 | 60 条 | 控制提示词长度 |
+| 对话轮次窗口 | 30 轮 | 与 mindcraft 的 `max_messages` 同量级 |
+| 摘要长度 | 4000 字符 | 压缩后的历史占用上限 |
+| 世界状态注入 | 2600 字符 | 控制 system 提示词膨胀 |
 | 主动 remark 冷却 | 240 秒 | 避免刷屏 |
-| 每次提示词 | 最多 12/20 条最近事件 | 控制上下文窗口占用 |
-| LLM 回复 | 最多 300 token | 控制网络和输出长度 |
+| 结果回灌队列 | 8 条，单条 160 字符 | 防刷屏，超了丢最旧的 |
+| 结果回灌周期 | 60 tick | 与观察刷新错开，避免挤占 tick |
+| 每次提示词 | 最多 20 条最近事件 | 控制上下文窗口占用 |
+| LLM 回复 | 带动作 500 token / 纯说话 300 token | 控制网络和输出长度 |
 | 模组跟随实体位移步长 | 单 tick ≤ 0.45 格 | 实验版；Fabric/Forge 的 Allay 环绕更平滑 |
 | 模组跟随锚点计算 | 每 tick | 保持在玩家身后约 2.2 格、右肩侧约 0.9 格 |
 
-观察刷新采用周期方式，即使玩家长时间安静也不产生空请求。主动 remark 同时要求事件数和冷却时间，适合陪伴体验，而不适合高频战斗场景。
+观察刷新采用周期方式，即使玩家长时间安静也不产生空请求。主动 remark 同时要求事件数和冷却时间，适合陪伴体验，而不适合高频战斗场景。指令块重试会在本地循环内进行，不增加额外的网络往返开销（每次重试仍是一次 LLM 调用），因此最坏情况下一次对话会产生 3 倍 LLM 延迟；`plain_speech` 会把围栏外的正文剥掉，避免把原始代码块泄露到聊天框。
+
+**本节来源**
+
+- [ai.rs:880-990](../../src-tauri/src/ai.rs#L880-L990)
+- [ai.rs:1150-1360](../../src-tauri/src/ai.rs#L1150-L1360)
+- [ClientCompanion.java:250-300](../../mod/companion-forge/src/main/java/me/aurora/companion/forge/ClientCompanion.java#L250-L300)
+- [CompanionResults.java:1-54](../../mod/companion/src/main/java/me/aurora/companion/CompanionResults.java#L1-L54)
 
 ## 常见问题排查
 
@@ -903,7 +1070,7 @@ graph LR
 
 **原因**
 
-`chat_reply` 从 `settings.ai_key` 解密出的值为空，或直接返回缺少密钥错误。也可能存在以下情况：
+`chat_turn` 从 `settings.ai_key` 解密出的值为空，或直接返回缺少密钥错误。也可能存在以下情况：
 
 - 设置了 BaseURL 但没有填写 API Key；
 - 上一次保存时 Key 字段被清空；
@@ -915,7 +1082,7 @@ graph LR
 1. 打开“设置 → AI 伙伴”；
 2. 填写 BaseURL、Model、API Key；
 3. 使用测试消息验证；
-4. 查看启动器日志中是否出现 `[AI]` 本地服务就绪信息；
+4. 查看启动器日志中是否出现 `[AI] 伙伴服务已就绪：127.0.0.1:...` 信息；
 5. 如果是 Linux/macOS，注意 DPAPI 目前是平台相关实现，建议先确认当前环境是否符合预期。
 
 ### 问题二：响应超时
@@ -932,7 +1099,8 @@ graph LR
 - 服务商限流或排队；
 - BaseURL 拼接到错误的子路径；
 - 服务端返回非成功 HTTP 状态；
-- 40 秒请求超时到达后端仍未响应。
+- 40 秒请求超时到达后端仍未响应；
+- 指令块反复校验失败，最多三次重试拉长整体耗时。
 
 **排查步骤**
 
@@ -940,7 +1108,8 @@ graph LR
 2. 确认服务端的 chat completions 路径与 `chat_endpoint` 推导一致；
 3. 检查启动器通用代理设置；
 4. 使用较短、无工具字段的测试消息；
-5. 区分“本机网络超时”与“后端返回错误”，前者通常是网络链路问题，后者多为权限或服务端状态码问题。
+5. 区分“本机网络超时”与“后端返回错误”，前者通常是网络链路问题，后者多为权限或服务端状态码问题；
+6. 如果总是拿到“想了三次也没想明白”，说明模型输出的指令块参数一直不合格，可换更强的模型或简化表述。
 
 ### 问题三：模组版本不匹配
 
@@ -952,9 +1121,9 @@ graph LR
 
 当前只白名单两个加载器与三个版本前缀：
 
-- Fabric + `1.21.4`（专用包 `xiaoqi-companion-1.0.1.jar`，sha256 `d50880…`）；
-- Fabric + `1.21` 前缀（通用包 `aurora-companion-1.0.1.jar`，sha256 `c611a5…`）；
-- Forge + `1.20.1`（包 `aurora-companion-forge-1.20.1-1.0.1.jar`，sha256 `529ab0…`）。
+- Fabric + `1.21.4`（专用包 `xiaoqi-companion-1.0.2.jar`）；
+- Fabric + `1.21` 前缀（通用包 `aurora-companion-1.0.2.jar`）；
+- Forge + `1.20.1`（包 `aurora-companion-forge-1.20.1-1.0.2.jar`）。
 
 `neoforge`、旧版本 Fabric、MC 1.20.x 的其他主版本都不会自动安装。1.21.4 专用条目必须排在 1.21 通用前缀之前才能匹配。
 
@@ -964,7 +1133,8 @@ graph LR
 2. 若确实是 Forge 1.20.1，确保 loader 为 `forge` 而不是 `neoforge`；
 3. 若是其他版本，不要手动把 Forge 模组丢进 Fabric 实例，反之亦然；
 4. 不要随意改名 JAR，因为自动安装写入的是 `package.filename` 指定名称；
-5. 如需在其他环境使用实验版 `XiaoqiEntity`，需单独部署 `mod/companion-exp/`，而不是依赖 companion 或 companion-forge 包。
+5. 如需在其他环境使用实验版 `XiaoqiEntity`，需单独部署 `mod/companion-exp/`，而不是依赖 companion 或 companion-forge 包；
+6. 老包（1.0.2 及更早）不认识 `params` 字段，会出现“动作能触发但参数不对”的表现——请升级到 1.0.3 及以上。
 
 ### 问题四：进入世界后没有任何对话
 
@@ -1026,52 +1196,72 @@ Silver Bell 的网格数据（`silver_bell_mesh.json`）原先放在 `geo/` 目�
 
 **排查步骤**
 
-1. 升级模组至 v0.7.4.6 附带的 1.0.1 版本；
+1. 升级模组至当前 Release 附带的版本；
 2. 确认网格文件位于各自模组的 `assets/<namespace>/mesh/silver_bell_mesh.json`；
 3. 确认 `XiaoqiRenderer` 已追加 `XiaoqiMeshLayer`；
 4. 确认 `build.gradle` 中的构建脚本会遍历 `mesh/` 目录输出。
 
-### 问题八：动作语义不符合预期（come 同义词、explore 与 look、pickup 与 collect 的顺序）
+### 问题八：动作语义不符合预期
 
 **现象**
 
-说“回来”没有召回；“到处看看”走到了收集；想说挖矿却变成了拾取。
+模型理解错了指令，或者明明说了话却迟迟不动手。
 
 **原因**
 
-`plan_action` 的匹配顺序是固定的**先匹配先返回**：`come` 在第 4 位，`explore` 在第 5 位，`look` 在第 6 位，`pickup` 在第 9 位，`collect` 在第 10 位。因此：
+新协议下动作由模型按 `COMMANDS` 表决定，不再走旧关键词路由。可能的情况包括：
 
-- “回来 / 回我 / 回到我 / 回身边”都会被识别为 `come`；如果某句话同时命中前面的分支，会优先落在更早的规则上。
-- “四处看看”会命中 `explore` 而不是 `look`；要强制“看我”，请使用“看我”或 `look`。
-- “收集掉落物”会落到 `pickup`；要挖方块请用“挖矿”“挖石头”等更接近 `collect` 语义的描述。
-
-此外，`collect` 未匹配到具体资源名时 target 为 `ore`，服务端会把 `ore` 同时作为 `stone` 与 `ore` 两类方块处理；也就是说“去挖矿”既能挖矿也能挖石头。若希望只采一种资源，请在语句里写出“煤矿”“铁”“钻石”“圆石”“泥土”“沙子”之一，或通过 `minecraft:` 显式指定目标。
+- 模型在正文里举例提到某个指令，但没写代码块——正文举例**不会**执行，这是安全属性；
+- 模型写了代码块但缺必填参数，例如 `collectBlocks` 少 `kind`；
+- 参数越界，例如 `num` 给了 500（要求在 1~64 之间）；
+- 用了未知动作名且不在别名表里；
+- 模型连续写了两个指令块，只有最后一个生效。
 
 **排查步骤**
 
-1. 用纯短句测试，例如“过来”“看我”“帮我收集木材”“去挖矿”“帮我拾取掉落物”；
-2. 在启动器日志中观察是否出现对应的 remark 或 reply；
-3. 如果确实进入了 `explore`，改用“到我身边来”一类更贴近 `come` 的表达；
-4. 如果希望精准采集，加入具体资源词或使用“合成 minecraft:xxx”形式明确意图。
+1. 用自然语言短句表达，例如“帮我挖 8 个橡木原木”“打掉附近的僵尸”“把 torch 塞进最近的箱子”；
+2. 明确要求时用英文 id，方块与物品一律用不带命名空间的英文 id；
+3. 如果一直返回“想了三次也没想明白”，换更强的模型或把请求拆得更具体；
+4. 若希望模型不做动作，直接问问题即可——正文不提指令就不会有代码块。
+
+### 问题九：动作执行完却没有“自动播报”
+
+**现象**
+
+模型下一次对话仍说“我这就去”，好像没看见执行结果。
+
+**原因**
+
+结果回灌依赖客户端每 60 tick 调一次 `flushResults()`。如果队列被清空（例如刚登出触发 `CompanionResults.clear()`），或消息内容为空，就不会产生 `/result` 请求。
+
+**排查步骤**
+
+1. 确认客户端在活跃状态下运行（`active == true`）；
+2. 检查服务端 AI 线程是否正常调用了 `CompanionResults.push`；
+3. 单条结果超过 160 字符会被截断，不影响送达但会丢失尾部；
+4. 结果队列上限为 8 条，密集操作时较早的结果会被丢弃。
 
 **本节来源**
 
-- [ai.rs:440-535](../../src-tauri/src/ai.rs#L440-L535)
-- [ai.rs:610-670](../../src-tauri/src/ai.rs#L610-L670)
-- [ai.rs:200-300](../../src-tauri/src/ai.rs#L200-L300)
+- [ai.rs:880-990](../../src-tauri/src/ai.rs#L880-L990)
+- [ai.rs:1540-1650](../../src-tauri/src/ai.rs#L1540-L1650)
+- [ClientCompanion.java:250-300](../../mod/companion-forge/src/main/java/me/aurora/companion/forge/ClientCompanion.java#L250-L300)
+- [CompanionResults.java:1-54](../../mod/companion/src/main/java/me/aurora/companion/CompanionResults.java#L1-L54)
 
 ## 结论
 
 “小七”的技术边界已经比较清晰：
 
-- Java 模组只做观察、缓冲、简单本地指令与动作落地；
+- Java 模组只做观察、缓冲、简单本地指令、动作落地与结果回灌；
 - Tauri 后端集中持有 API Key，并使用 DPAPI 降低长期泄露风险；
-- 本地回环服务承担路由、玩家记忆、冷却控制、动作解析与提示词组装；
+- 本地回环服务承担路由、玩家记忆、冷却控制、指令块校验与提示词组装；
+- 动作决策已从 Rust 关键词路由迁移到**模型生成的命令块协议**，`plan_action` 只保留为离线兜底；
+- `COMMANDS` 表定义了 18 条带类型域的动作，配合 30 轮滚动窗口与确定性压缩控制上下文；
+- 新增的 `/result` 端点与 `CompanionResults` 队列让模型能看到自己的执行结果，而不是永远声称“我这就去”；
 - OpenAI 兼容后端只提供文本生成，不获得任何游戏操作权限；
-- Fabric 与 Forge 模组以不同事件机制实现相似行为；
+- Fabric 与 Forge 模组以不同事件机制实现相似行为，Forge 的 `CompanionNetwork` 额外透传 `params` 并保留旧包兼容；
 - 实验版通过 `XiaoqiEntity` 和 `XiaoqiRenderer` 提供带 GeckoLib 骨骼模型的可视化陪伴；
 - 自动安装使用白名单、HTTPS 域名白名单、JAR 魔数与 SHA-256 三重校验；
-- 三端 Companion 模组在 v0.7.4.6 统一升级到 1.0.1，网格资源由 `geo/` 迁移到 `mesh/`，修复了 GeckoLib 骨骼解析崩溃；
 - 旧的 `CompanionBot` 已从三端删除，现在由服务端 `XiaoqiEntity` 的状态机承担跟随 / 待命 / 探索 / 收集 / 拾取 / 战斗行为，Forge 侧由 `CompanionEvents` + `CompanionServer` + `CompanionNetwork` 三路文件协同完成登录态管理与动作分发。
 
-如果需要扩展，优先考虑补充更多 MCP 风格指令，而不是让模组直接操控实体。对于密钥存储，建议在非 Windows 环境引入更通用的安全后端，而不是继续使用 UTF-8 直读。若后续增加多人服务器共享逻辑，还需要明确玩家记忆文件的并发写入约束，当前实现依赖 `write_atomic` 和简单文件 IO，在高并发场景仍需进一步审计。
+如果需要扩展，优先考虑在 `COMMANDS` 表中补充新指令，而不是让模组直接操控实体。对于密钥存储，建议在非 Windows 环境引入更通用的安全后端，而不是继续使用 UTF-8 直读。若后续增加多人服务器共享逻辑，还需要明确玩家记忆文件的并发写入约束，当前实现依赖 `write_atomic` 和简单文件 IO，在高并发场景仍需进一步审计。

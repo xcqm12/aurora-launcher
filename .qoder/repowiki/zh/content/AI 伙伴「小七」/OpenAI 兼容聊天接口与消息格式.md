@@ -16,17 +16,20 @@
 3. [终结点拼接规则](#终结点拼接规则)
 4. [本地回环服务与命令封装](#本地回环服务与命令封装)
 5. [对话请求体结构](#对话请求体结构)
-6. [响应解析与异常分支](#响应解析与异常分支)
-7. [动作解析与“不依赖辅助生成”的限制](#动作解析与不依赖辅助生成的限制)
-8. [模组触发链路](#模组触发链路)
-9. [HTTP 调用示例](#http-调用示例)
-10. [常见问题排查](#常见问题排查)
-11. [性能与超时策略](#性能与超时策略)
-12. [结论](#结论)
+6. [命令块协议与 `/result` 端点](#命令块协议与-result-端点)
+7. [动作指令表（COMMANDS）](#动作指令表commands)
+8. [对话记忆：定长轮次、确定性压缩与现状注入](#对话记忆定长轮次确定性压缩与现状注入)
+9. [响应解析与异常分支](#响应解析与异常分支)
+10. [动作解析与“不依赖辅助生成”的限制](#动作解析与不依赖辅助生成的限制)
+11. [模组触发链路](#模组触发链路)
+12. [HTTP 调用示例](#http-调用示例)
+13. [常见问题排查](#常见问题排查)
+14. [性能与超时策略](#性能与超时策略)
+15. [结论](#结论)
 
 ## 简介
 
-本文面向 Aurora 启动器中的 AI 伙伴「小七」，说明其内置的 OpenAI 兼容聊天接口实现：Rust 端如何构造并发送聊天请求、如何处理 BaseURL、Model 与 API Key、如何解析 `choices[0].message.content`，以及智谱 BigModel 的特殊默认模型与路径补全逻辑。同时记录前端 Tauri 命令封装、游戏内模组如何通过 JVM 参数发起请求，以及为什么当前的动作（follow / craft / collect 等）全部由 Rust 侧关键词路由完成，而不是交给大模型用 assistant prefill 或 `json_schema` 生成。
+本文面向 Aurora 启动器中的 AI 伙伴「小七」，说明其内置的 OpenAI 兼容聊天接口实现：Rust 端如何构造并发送聊天请求、如何处理 BaseURL、Model 与 API Key、如何解析 `choices[0].message.content`，以及智谱 BigModel 的特殊默认模型与路径补全逻辑。同时记录前端 Tauri 命令封装、游戏内模组如何通过 JVM 参数发起请求，以及当前的动作路由方式：**模型在回复末尾用 ```command 代码块携带 `{name, params}` 调用契约，只有该代码块会被真正执行；当模型侧解析或参数校验失败时，完整错误句作为 system 轮次回灌重试（最多 3 次），仍不合法时才退回 Rust 侧的本地关键词兜底路径**。
 
 该文档不直接粘贴长源码块，而是通过精确的文件路径与行号引用实现位置，便于开发者对照阅读。
 
@@ -153,8 +156,11 @@ flowchart TD
 
 推荐调用顺序为：读取设置 → 校验 `key_set` → 填写 `base_url` / `model` / `name` / `key` → `aiSaveSettings` → `aiTestChat` 做一次最小可用性验证。
 
+需要区分两层语义：`aiTestChat` 走的是“只说话”路径（`with_actions = false`），不会向模型注入指令表，也不会产出动作；真正携带动作协商能力的是游戏内 `/chat` 与 `/result` 端点的 HTTP 通道。若后续要在界面中直接展示小七的动作安排，应新增独立的 `aiChatWithCommandBlocks` / `aiGetResult` 类 Tauri 命令分别对应 `/chat` 与 `/result`，其返回结构与下文 HTTP 报文一致（`reply` + `action` + `target` + `count` + `params`）。
+
 **小节来源**
 - [api.ts:493-496](file://src/api.ts#L493-L496)
+- [ai.rs:1600-1660](file://src-tauri/src/ai.rs#L1600-L1660)
 
 ## 对话请求体结构
 
@@ -173,66 +179,202 @@ Rust 侧先把所有字段按 `Value` 反序列化失败降级到 `Null`，再�
 
 ### `/chat` 向 LLM 发出的真实请求
 
-进入 `/chat` 后，内部会先用 `plan_action(message)` 做关键词路由；若结果不是 `none`，会把玩家话语连同动作描述拼装成一条更明确的 user 指令；`none` 则包装成 `玩家对你说：「{message}」。请回应。`。随后由 `chat_reply` 发出最终请求。
+进入 `/chat` 后，内部先 `push_turn(user)` 记录本轮玩家发言，再由 `chat_command` 驱动多轮对话循环；每轮通过 `chat_turn(..., with_actions = true)` 组装并发送请求。请求体字段如下：
 
 | 请求字段 | 取值来源 | 说明 |
 |---|---|---|
 | `model` | `effective_model(&settings)` | 空模型名才会按 BaseURL 回退 |
-| `messages` | 定长数组 | 第一项 `system`，第二项 `user` |
-| `max_tokens` | 字面量 `300` | 限制单条回复长度 |
+| `messages` | `[system] + strict_format(turns)` | system 为首轮，随后是历史 `user`/`assistant` 轮次 |
+| `max_tokens` | `with_actions ? 500 : 300` | 带指令表时放宽到 500 |
 | `temperature` | 字面量 `0.8` | 控制随机性 |
 | Authorization | `bearer_auth(key.trim())` | Key 为空时不写入 header |
 
-`system` 内容包含名字、玩家名、人格设定、“不要代码块/列表”的规则、可执行动作清单，以及最近 20 条操作记录的聚合文本；`user` 内容是上游传入的指令。
+`system` 内容依次包含：人格设定、说话与指令块规则（带 `with_actions` 时注入完整指令表 `command_docs()`）、更早对话摘要（`summary`）、模组上报的当前世界状态（`state_text`）、以及最近 20 条操作记录的聚合文本。历史轮次不再逐条堆叠，而是经 `strict_format` 归一化后追加。
 
 ```mermaid
 sequenceDiagram
     participant Mod as "Minecraft 模组"
     participant Local as "本地回环服务"
-    participant Plan as "plan_action 规则路由"
-    participant Reply as "chat_reply"
+    participant Loop as "chat_command 循环"
+    participant Reply as "chat_turn"
     participant Model as "OpenAI 兼容接口"
 
     Mod->>Local: POST { player, message }
-    Local->>Plan: plan_action(message)
-    Plan-->>Local: AiAction(action,target,count)
-    alt action == "none"
-        Local->>Local: 组装 "玩家对你说…请回应"
-    else action != "none"
-        Local->>Local: 加入动作描述与确认提示
+    Local->>Loop: chat_command(message, state)
+    Loop->>Loop: push_turn("user", message)
+    loop 最多 MAX_COMMAND_ATTEMPTS(3)
+        Loop->>Reply: chat_turn(with_actions=true)
+        Reply->>Model: POST { model, messages, max_tokens=500, temperature=0.8 }
+        Model-->>Reply: choices[0].message.content
+        alt 无指令块
+            Reply-->>Loop: 纯正文
+            Loop-->>Mod: { reply, action:"none" }
+        else 有指令块但非法
+            Loop->>Loop: push_turn("system", 错误句)
+        else 指令块合法
+            Loop-->>Mod: { reply, action, target, count, params }
+        end
     end
-    Local->>Reply: chat_reply(player, instruction)
-    Reply->>Reply: effective_model + chat_endpoint
-    Reply->>Model: POST { model, messages, max_tokens, temperature }
-    Model-->>Reply: { choices[0].message.content }
-    Reply-->>Local: reply 或错误
-    Local-->>Mod: { reply, action, target, count }
+    Note over Local,Mod: 上游不可用时退回 plan_action 关键词兜底
 ```
 
 **图表来源**
-- [ai.rs:360-478](file://src-tauri/src/ai.rs#L360-L478)
-- [ai.rs:690-746](file://src-tauri/src/ai.rs#L690-L746)
+- [ai.rs:1300-1360](file://src-tauri/src/ai.rs#L1300-L1360)
+- [ai.rs:1590-1720](file://src-tauri/src/ai.rs#L1590-L1720)
 
 ### `messages` 的累积方式
 
-历史消息并不是把整份记忆塞进 `messages`，而是：
+真正的上下文由三部分构成，而不是把整份记忆塞进单条 `system`：
 
-1. `recent_events_text(&memory, 20)` 从玩家记忆文件中抽取最近 20 条事件的 `type:detail` 并以中文分号连接；
-2. 这段文本作为 `system` 的一部分注入，形成“系统设定的短期记忆窗口”；
-3. `/observe` 收到事件后，把新条目追加到 `events` 数组，超过 60 条裁剪最早部分；
-4. 主动吐槽走独立冷却路径，最多参考最近 12 条事件生成不超过 25 字的 remark。
+1. **对话轮次**：`conversation(app, player)` 从玩家记忆文件读出 `turns` 数组（每轮 `{role, content}`）与 `summary` 摘要串，再由 `strict_format` 折成 OpenAI 兼容形状（`system` 折为 `user` + `SYSTEM:` 前缀，同角色连续轮次合并，首个 assistant 之前补一条 `SYSTEM: （对话开始）`）；
+2. **系统设定的短期记忆窗口**：`recent_events_text(&memory, 20)` 抽取最近 20 条事件的 `type:detail` 并以中文分号连接，作为 `system` 的一部分注入；
+3. **世界现状**：`state_text(parsed)` 把模组随请求上报的 `!stats` / `!entities` / `!nearbyBlocks` / `!inventory` 合成一段状态文本，一并附在 `system` 尾部。
 
-也就是说，真正的 `messages` 只有两项；对话上下文是靠 `system` 里的玩家名 + 最近操作摘要实现的，而不是逐条追加 conversation history。
+`/observe` 收到事件后，把新条目追加到 `events` 数组，超过 60 条裁剪最早部分；主动吐槽走独立冷却路径，最多参考最近 12 条事件生成不超过 25 字的 remark。
 
 **小节来源**
-- [ai.rs:690-718](file://src-tauri/src/ai.rs#L690-L718)
-- [ai.rs:570-590](file://src-tauri/src/ai.rs#L570-L590)
+- [ai.rs:1008-1050](file://src-tauri/src/ai.rs#L1008-L1050)
+- [ai.rs:1036-1060](file://src-tauri/src/ai.rs#L1036-L1060)
+- [ai.rs:1490-1530](file://src-tauri/src/ai.rs#L1490-L1530)
+
+## 命令块协议与 `/result` 端点
+
+### 协议约定
+
+Rust 侧采用 mindcraft 的做法，不使用各家质量参差的 tool calling，而是让模型把要做的事写进回复**末尾**的代码块：
+
+- 语言标签必须是 `command`（也兼容 `json`、`json5` 与无标签围栏）；其它标签（`minecraft`、`text` 等）**一律不执行**，因此模型可以在正文里谈论指令、举例甚至解释“你可以用 !placeHere”，都不会真的动手。
+- 代码块内容是**一行 JSON 对象**：`{"name": "<动作名>", "params": { ... }}`。键名宽容处理：`name` / `command` 均可，参数键支持 `params` / `parameters` / `args` / `arguments`。
+- `parse_command_block` 扫描全文，**只取最后一个符合标签要求的围栏**，避免连着写两个块时前面的块抢跑；正文（围栏之前的部分）被剥离为 `speech`，即伙伴要说出口的话。
+- 若围栏没有换行或没有闭合，返回一个带完整错误句的 `ParsedBlock`，提示模型重写；JSON 非法、不是对象、缺少 `name` 同样以完整句子告知模型。
+
+由于正文讨论不会触发行为，而“只说不做”的回合（`parse_command_block` 返回 `None`）会直接以 `plain_speech(raw)` 作为回复返回 `action = "none"`，模型的自由发挥空间很大，安全性完全由“仅围栏内执行”这一条约束保证。
+
+### 校验与重试
+
+`build_command(name, raw_params)` 负责把指令块转换为可执行的 `AiAction`：
+
+- `find_command` 对名称做小写、去 `!`、空格转下划线归一化后查 `COMMANDS`，再经 `COMMAND_ALIASES` 映射近义词（如 `stay/wait/idle → stop`、`chop/mine/collect/gather → collectBlocks`、`throw/drop → discard`、`attack/kill → fight` 等）；找不到动作时错误句会列出全部可用动作。
+- `params` 允许写成对象、按声明顺序的数组、或裸字符串（当作第一个参数）。未知参数名报错；必填参数缺失时报错并附正确写法示例；可选参数缺省时用 `ParamSpec.default` 补齐。
+- `convert_arg` 按 `ParamKind` 做类型转换与范围校验：Int 接受数字/字符串/布尔并四舍五入，Num 接受数字/字符串，Text 经 `normalize_text` 清洗（转小写、空白与连字符统一为下划线）；越界或未匹配类型都返回完整的中文错误句。
+
+这些错误句不会直接抛给用户，而是由 `chat_command` 以 `system` 轮次 `push_turn` 回灌给模型，然后重新请求一次；整个流程受 `MAX_COMMAND_ATTEMPTS = 3` 约束。**三次都失败时**，返回上一次出现的正文（若无则 `(小七想了三次也没想明白该怎么做)`），动作置为 `none`。
+
+```mermaid
+flowchart TD
+    Msg["玩家消息"] --> PushUser["push_turn(user)"]
+    PushUser --> Call["chat_turn(with_actions=true)"]
+    Call --> Ok{"请求成功？"}
+    Ok -->|否| Fallback["plan_action 关键词兜底<br/>动作描述写入回复"]
+    Ok -->|是| Parse["parse_command_block"]
+    Parse --> Block{"找到指令块？"}
+    Block -->|否| Plain["plain_speech 作为回复<br/>action=none"]
+    Block -->|是| ErrCheck{"block.error 非空？"}
+    ErrCheck -->|是| Retry["push_turn(system, 错误句) 重试"]
+    ErrCheck -->|否| Build["build_command 校验参数"]
+    Build --> Valid{"校验通过？"}
+    Valid -->|否| Retry
+    Valid -->|是| Done["record_action + 返回 ChatOutcome"]
+    Retry --> Attempts{"已达 3 次？"}
+    Attempts -->|否| Call
+    Attempts -->|是| GiveUp["返回 last_speech，action=none"]
+```
+
+**图表来源**
+- [ai.rs:596-680](file://src-tauri/src/ai.rs#L596-L680)
+- [ai.rs:802-879](file://src-tauri/src/ai.rs#L802-L879)
+- [ai.rs:1660-1740](file://src-tauri/src/ai.rs#L1660-L1740)
+
+### `/result` 端点
+
+模组在动作执行完成后把结果回灌进来，对标 mindcraft 把 `execute_res` 写成 system 轮次的做法。请求体只有一个字段：
+
+| 字段 | 类型 | 是否必填 | 默认行为 |
+|---|---|---|---|
+| `result` | string | 必需 | 空串时忽略，不产生轮次 |
+
+服务端把它包成一条 `system` 轮次写入记忆：`（自动播报）{result}`。下一轮对话中，这条轮次经 `strict_format` 折成 `user` + `SYSTEM:` 前缀进入上下文，于是伙伴就知道自己到底做成没有，而不是永远以为“我这就去”。成功响应固定为 `{"ok": true}`。
+
+提示词中明确要求模型“做完会有『（自动播报）』的系统消息告诉你结果，播报到达前不要把成功挂在嘴边”，与该端点形成闭环。
+
+**小节来源**
+- [ai.rs:1338-1352](file://src-tauri/src/ai.rs#L1338-L1352)
+- [ai.rs:1585-1595](file://src-tauri/src/ai.rs#L1585-L1595)
+
+## 动作指令表（COMMANDS）
+
+`pub static COMMANDS: &[CommandSpec]` 共 **18 条**，是“伙伴能做什么”的唯一权威来源（单元测试断言 `COMMANDS.len() == 18`）。每条包含模型要写的名字、发给模组的动作令牌、人类可读描述，以及一组 `ParamSpec`。
+
+| 指令名（模型写这个名字） | action 令牌 | 参数语义 |
+|---|---|---|
+| `follow` | `follow` | 无参数。开始跟随玩家；已在跟随时不必重复调用 |
+| `stop` | `stop` | 无参数。立刻停下手头任务并原地待命 |
+| `come` | `come` | 无参数。瞬移到玩家身边并恢复跟随 |
+| `look` | `look` | `seconds`（可选 int，1–60，默认 5）：看向玩家的秒数 |
+| `explore` | `explore` | `radius`（可选 int，8–48，默认 24）：以玩家为圆心的探索半径（格） |
+| `collectBlocks` | `collect` | `kind`（必填 text）方块 id 片段；`num`（可选 int，1–64，默认 4）采集个数（不是掉落物个数） |
+| `pickupItems` | `pickup` | `num`（可选 int，1–64，默认 8）最多捡几组 |
+| `craftItem` | `craft` | `item`（必填 text）物品 id；`num`（可选 int，1–16，默认 1）合成次数（不是产出个数） |
+| `smeltItem` | `smelt` | `item`（必填 text）要烧的原料；`num`（可选 int，1–16，默认 1）放多少组原料 |
+| `placeHere` | `place` | `type`（必填 text）方块 id；`num`（可选 int，1–16，默认 1）放几个（优先垫成一条直线） |
+| `goTo` | `goto` | `x`/`y`/`z`（必填 num，Y 限定 −64..320）世界坐标 |
+| `putInChest` | `chest_put` | `item`（可选 text，空=随身栏全放）；`num`（可选 int，0–512，默认 0=全部） |
+| `takeFromChest` | `chest_take` | `item`（必填 text）；`num`（可选 int，1–64，默认 1） |
+| `viewChest` | `chest_view` | 无参数。查看最近箱子内容，结果作为下一条系统消息告知 |
+| `givePlayer` | `give` | `item`（可选 text，空=全部）；`num`（可选 int，0–512，默认 0=全部） |
+| `discard` | `discard` | `item`（必填 text）；`num`（可选 int，1–512，默认 512）丢掉多少个 |
+| `fight` | `fight` | `mob`（可选 text，英文实体 id，空=任何敌对生物） |
+| `say` | `say` | `message`（必填 text）发到游戏聊天栏，不超过 60 个字 |
+
+两类参数提示常量贯穿全表：`BLOCK_HINT` 要求写不带命名空间的英文方块 id（如 `oak_log`、`cobblestone`、`coal_ore`），`ITEM_HINT` 要求写不带命名空间的英文物品 id（如 `oak_planks`、`iron_pickaxe`、`cooked_beef`）。
+
+指令表之外还有 `auto` 令牌，它不由模型写出，而是 `plan_action` 关键词兜底路径专用的自主探索模式。
+
+**小节来源**
+- [ai.rs:351-490](file://src-tauri/src/ai.rs#L351-L490)
+- [ai.rs:523-560](file://src-tauri/src/ai.rs#L523-L560)
+- [ai.rs:1965-1975](file://src-tauri/src/ai.rs#L1965-L1975)
+
+## 对话记忆：定长轮次、确定性压缩与现状注入
+
+记忆持久化在 `data_dir/ai/memory/<sha256(player).json>`，每个玩家一份，原子写入。顶层结构为 `{ turns, summary, events, last_remark }`。
+
+### 30 轮定长记忆
+
+`MAX_TURNS = 30` 是 `turns` 数组的硬上限。每次 `push_turn` 追加一轮后立即调用 `compact_turns` 检查是否需要压缩。
+
+### 确定性压缩
+
+压缩**不额外调用 LLM**，是纯粹的字符串裁剪：
+
+1. 当 `turns.len() >= 30` 时，计算 `take = turns.len() - (MAX_TURNS - MAX_TURNS / 3)`，即每溢出约 10 轮就把最早的一批整体移出；
+2. 被移出的轮次按 `role: content[:90]` 逐行追加进 `summary` 字符串；
+3. `summary` 受 `SUMMARY_CHAR_CAP = 4000` 字符约束，超长时从最早的整行开始丢弃（不足一整行时直接截断）。
+
+因此任意时刻发给模型的 `messages` 长度都有上界：最多 30 轮原文 + 4000 字符摘要 + 最近 20 条操作记录 + 世界现状。这是“确定性压缩”的含义——成本固定、行为可复现，不会出现摘要幻觉。
+
+### 每轮注入小七现状
+
+除了轮次与摘要，`chat_turn` 还会在 `system` 中注入两段动态文本：
+
+- `state_text(&parsed)`：模组随请求上报的 `!stats` + `!entities` + `!nearbyBlocks` + `!inventory` 合体现状，让伙伴知道自己在哪、附近有什么、背包里有什么；
+- `recent_events_text(&memory, 20)`：最近 20 条玩家操作记录（`type:detail`，中文分号连接）。
+
+这两段与 30 轮对话共同构成“小七的现状快照”。测试用例 `conversation_is_folded_for_openai_compatible_apis` 专门校验压缩后轮次数落在 `MAX_TURNS` 以内。
+
+**小节来源**
+- [ai.rs:937-1050](file://src-tauri/src/ai.rs#L937-L1050)
+- [ai.rs:1490-1540](file://src-tauri/src/ai.rs#L1490-L1540)
 
 ## 响应解析与异常分支
 
 ### 成功路径
 
-正常 HTTP 成功后，`chat_reply` 使用 `value.pointer("/choices/0/message/content")` 取值，去掉首尾空白；结果为空串时返回默认提示文本 `（小七想了想，没找到合适的词）`。这是“上游返回 200 但缺少 content 字段”时的兜底表现，也是“总是返回默认提示文本”现象的核心原因。
+正常 HTTP 成功后，`chat_turn` 使用 `value.pointer("/choices/0/message/content")` 取值，去掉首尾空白；结果为空串时返回空字符串，由上层决定兜底文案：
+
+- `/chat` 路径：无指令块且正文为空时回退为 `（小七想了想，没找到合适的词）`；
+- `/hello` 路径：`chat_reply` 对空回复返回 `Err("空回复")`，外层包装为 `（小七在线，但有点迷糊：{error}）`；
+- 指令块校验成功但正文为空时，回复形如 `好，收集材料「xxx」x8。`。
 
 ### 典型错误码与错误信息
 
@@ -241,21 +383,22 @@ sequenceDiagram
 | 无 Authorization 或缺失 Bearer token | 401 `{ "error":"unauthorized" }` | 由本地鉴权层返回 |
 | 请求体 > 256 KiB | 413 `{ "error":"body too large" }` | 防止畸形 body 耗尽内存 |
 | 服务已停止 | 503 `{ "error":"shutting down" }` | `stop.load(SeqCst)` 为 true |
-| 路由不存在 | 404 `{ "error":"not found" }` | 仅处理 `/hello`、`/observe`、`/chat` |
+| 路由不存在 | 404 `{ "error":"not found" }` | 仅处理 `/hello`、`/observe`、`/chat`、`/result` |
 | AI Key 未配置 | `Err` 消息含 `还没有配置 AI 接口密钥` | 解密后的明文仍为空 |
 | upstream 401/404/4xx/5xx | `HTTP {status}：{error.message}` | 组合 HTTP 状态与上游 detail |
 | reqwest 阶段失败 | `请求 AI 接口失败：{e}` | DNS、TLS、超时、拒绝等均落入此分支 |
-| 上游 200 但无内容 | 默认 `（小七想了想，没找到合适的词）` | 仍在 `Ok` 分支返回 |
+| 上游 200 但无内容 | 空串 / `（小七想了想，没找到合适的词）` | 仍在 `Ok` 分支返回 |
+| 指令块 JSON 非法 | 内部重试，最终 `（小七想了三次也没想明白该怎么做）` | 见命令块协议小节 |
 
 注意 `response.json().await.unwrap_or(Value::Null)` 不会中断后续流程，所以即使响应体是 HTML、乱码或截断 JSON，也只是让 error.detail 变成 `接口返回错误`；真正的业务差异还是由 `status.is_success()` 决定。
 
 **小节来源**
-- [ai.rs:240-290](file://src-tauri/src/ai.rs#L240-L290)
-- [ai.rs:718-746](file://src-tauri/src/ai.rs#L718-L746)
+- [ai.rs:1300-1380](file://src-tauri/src/ai.rs#L1300-L1380)
+- [ai.rs:1660-1745](file://src-tauri/src/ai.rs#L1660-L1745)
 
 ## 动作解析与“不依赖辅助生成”的限制
 
-### 数量解析约束
+### 数量解析约束（兜底路径）
 
 所有带数量的动作都由 `first_number(text)` 统一提取第一个正整数，并钳制到 `1..=64` 区间；未检测到数字时按动作语义给出缺省值：
 
@@ -267,7 +410,7 @@ sequenceDiagram
 
 `first_number` 遇到首个非 ASCII 数字即停止累加，因此“做 4 个火把”能正确取到 4，而“做 12 个 64 格的箱子”也只取首次出现的 12。
 
-### 动作匹配顺序与优先级
+### 兜底路径的匹配顺序与优先级
 
 `plan_action` 自顶向下使用 `contains_any` 硬编码匹配，**第一个命中的分支获胜**，因此顺序本身就是优先级。最新匹配顺序如下：
 
@@ -282,62 +425,49 @@ sequenceDiagram
 9. `pickup`：拾取 / 捡起 / 捡东西 / 捡物品 / 捡掉落 / 收集物品 / 收集掉落 / pickup / pick up
 10. `collect`：收集 / 采集 / 砍树 / 砍木头 / 挖矿 / 挖石头 / 挖方块 / collect / gather / mine
 
-由于 `pickup` 排在 `collect` 之前，像 `收集掉落物`、`捡东西` 这类同时命中两个集合的词都会走 `pickup`。这一点与 W058 保持一致：**相同语义下 `pickup` 优于 `collect`**。`pick up` 的写法会被归一化后以 substring 匹配，因此对 `pickup` 也生效。
+由于 `pickup` 排在 `collect` 之前，像 `收集掉落物`、`捡东西` 这类同时命中两个集合的词都会走 `pickup`。`pick up` 的写法会被归一化后以 substring 匹配，因此对 `pickup` 也生效。
 
 `collect` 的目标来自 `COLLECT_TARGETS` 表，新增的 `ore` 条目形如 `(["矿", "矿石", "ore"], "ore")`。它既会命中 `stone`（因为 `collect` 分支同样扫描这些 key），也会命中真正的矿脉——下游模组依据 `target == "ore"` 区分 stone 与 ore 两类方块的开采方式。
 
-`collect` 与 `pickup` 均允许 `count` 落到 1–64 之外的数值被钳制，但它们的 `target` 缺省时仍可能为空（`collect` 未匹配表项、`pickup` 无需目标）。此时 Rust 端仍会把动作推给模组，并由 `describe()` 以 `附近材料 x{count}` 的形式呈现；是否真正落地执行取决于模组侧的容错实现。
+### 命令块优先，关键词路由为回退
+
+这是本节相对早期版本最重要的变化：**动作不再默认由 Rust 侧关键词路由完成**。
+
+- **在线时**：动作由模型按 `COMMANDS` 表决定，写在 ```command 代码块里；Rust 只做类型域校验与规范化，错误作为 system 轮次回灌重试（最多 3 次）。
+- **离线或请求失败时**：`chat_turn` 返回 `Err`，`chat_command` 捕获后调用 `plan_action(message)` 做本地关键词兜底——`none` 时回复 `（小七联系不上思绪：{error}）`，否则回复 `（线上脑子暂时联系不上，不过这个我听得懂——{describe()}）`，并把动作 `record_action` 记入记忆。
+
+`plan_action` 的定义注释明确写着“本地关键词兜底：AI 接口连不上时仍能让『过来』『砍树』这类话有反应。在线时不用它”。
 
 ```mermaid
 flowchart LR
-    Message["玩家消息"] --> Plan["plan_action 自顶向下匹配"]
-    Plan -->|auto| AutoText["自主探索"]
-    Plan -->|stop| StopText["原地待命"]
-    Plan -->|follow| FollowText["跟随玩家"]
-    Plan -->|come| ComeText["传送回玩家身边"]
-    Plan -->|explore| ExploreText["附近自行探索"]
-    Plan -->|look| LookText["看向玩家"]
-    Plan -->|craft| CraftCheck{"能否识别物品 id？"}
-    Plan -->|pickup| PickupText["拾取附近的掉落物"]
-    Plan -->|collect| CollectTarget["通过 COLLECT_TARGETS 查目标"]
-    CraftCheck -->|否| None["动作失效"]
-    CraftCheck -->|是| ActionText
-    CollectTarget --> ActionText
-    PickupText --> ActionText
-    AutoText --> ChatReq["发送给 OpenAI 兼容接口"]
-    StopText --> ChatReq
-    FollowText --> ChatReq
-    ComeText --> ChatReq
-    ExploreText --> ChatReq
-    LookText --> ChatReq
-    ActionText --> ChatReq
-    ChatReq --> Response["选择 text reply + action 元信息"]
+    Message["玩家消息"] --> Cmd["chat_command：指令块路径"]
+    Cmd --> Online{"LLM 可用？"}
+    Online -->|是| Block["parse_command_block + build_command"]
+    Online -->|否| Plan["plan_action 关键词兜底"]
+    Block --> Action["AiAction(action,target,count,params)"]
+    Plan --> Action
+    Action --> Mod["返回模组执行"]
 ```
 
 **图表来源**
-- [ai.rs:206-245](file://src-tauri/src/ai.rs#L206-L245)
-- [ai.rs:360-478](file://src-tauri/src/ai.rs#L360-L478)
+- [ai.rs:230-290](file://src-tauri/src/ai.rs#L230-L290)
+- [ai.rs:1680-1730](file://src-tauri/src/ai.rs#L1680-L1730)
 
-当前 AI 能力的关键边界是：**动作不来自 LLM**。
-
-`plan_action(message)` 返回 `AiAction { action, target, count }`：
+`AiAction` 的结构保持不变，只是 `params` 成为 1.0.3 起模组读取的主字段，`target` / `count` 作为旧模组的兼容位：
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| `action` | `String` | none / follow / stop / come / look / explore / pickup / collect / fight / craft / auto |
-| `target` | `String` | 采集的方块类别（log/stone/coal_ore/iron_ore/diamond_ore/ore/dirt/sand）或合成的物品 id（形如 `minecraft:stick`） |
-| `count` | `u32` | 经 `first_number` 钳制到 `1..=64`；缺省时按动作取 1（craft）或 4（pickup/collect） |
+| `action` | `String` | none / follow / stop / come / look / explore / pickup / collect / fight / craft / smelt / place / goto / chest_* / give / discard / say / auto |
+| `target` | `String` | 兼容旧模组（1.0.2）：方块类别或物品 id |
+| `count` | `u32` | 兼容旧模组的数量字段 |
+| `params` | `Value` | 结构化参数，1.0.3 起的模组读这个字段；旧模组解析时会忽略多余键 |
 
-这些动作之所以必须放在 Rust 侧，是因为智谱 BigModel 的 OpenAI 兼容实现**不支持 assistant prefill，也不支持 `json_schema`**。如果交给大模型生成结构化动作，会出现两种风险：
-
-1. 请求被拒或静默丢出 schema 字段；
-2. 返回内容不可靠，无法稳定落到 `collect` / `craft` 等下游执行点。
-
-因此当前方案是让 Rust 完成确定性路由，`chat_reply` 只在动作命中后向 LLM 追加一句“请用一两句话回应并确认你正在做这件事，不要拒绝或推辞”，让模型只做解释性文本；`/chat` 的成功响应除了 `reply` 外还会返回 `action`、`target`、`count`，供模组侧决定真正调用哪个客户端逻辑。
+之所以优先选择代码块而非 tool calling，是因为智谱 BigModel 的 OpenAI 兼容实现**不支持 assistant prefill，也不支持 `json_schema`**；交给大模型生成结构化动作会出现请求被拒或字段静默丢失的问题。代码块方案的好处是：模型可以在正文里随便聊、随便举例（说到“你可以用 !placeHere”并不会真的去放方块），而参数在发给模组之前就按类型和取值域校验，错误用完整句子回灌给模型重试——**一次幻觉只多花一次补全，不会变成一次失败的动手**。
 
 **小节来源**
-- [ai.rs:94-160](file://src-tauri/src/ai.rs#L94-L160)
-- [ai.rs:200-305](file://src-tauri/src/ai.rs#L200-L305)
+- [ai.rs:206-290](file://src-tauri/src/ai.rs#L206-L290)
+- [ai.rs:90-140](file://src-tauri/src/ai.rs#L90-L140)
+- [ai.rs:879-935](file://src-tauri/src/ai.rs#L879-L935)
 
 ## 模组触发链路
 
@@ -357,7 +487,9 @@ Java 模组启动时读取这些属性，即可直连 `http://127.0.0.1:<port>`�
 | `XiaoqiMod.java` | 实验版入口，注册 `mcne:xiaoqi` 幽灵实体 |
 | `XiaoqiEntity.java` | 渲染、锚点跟随、朝向更新；不提供原版 AI、物理或受伤逻辑 |
 
-核心要点是：**模组里不包含网络请求和 AI 逻辑**，它只呈现位置和外观结果。对话语义解析、动作分发、OpenAI 请求都在 Rust 的本地回环服务完成。因此修改聊天协议或新增 BaseURL 兼容方式时，通常不需要改动模组源码。
+核心要点是：**模组里不包含网络请求和 AI 逻辑**，它只呈现位置和外观结果，以及把玩家的操作事件与 `/result` 执行结果回传给 Rust。对话语义解析、指令块校验、动作分发、OpenAI 请求都在 Rust 的本地回环服务完成。因此修改聊天协议或新增 BaseURL 兼容方式时，通常不需要改动模组源码。
+
+游戏内触发方式是聊天框输入以 `!` 开头的指令（如 `!follow`、`!collect`），模组把消息原文透传给 `/chat`；Rust 侧并不解析 `!` 前缀，它只看文本内容——所以无论是自然语言还是 `!` 指令，都走同一条链。
 
 **小节来源**
 - [ai.rs:145-190](file://src-tauri/src/ai.rs#L145-L190)
@@ -381,18 +513,34 @@ Java 模组启动时读取这些属性，即可直连 `http://127.0.0.1:<port>`�
 curl --location --request POST "http://127.0.0.1:PORT/chat" \
   --header "Authorization: Bearer YOUR_TOKEN" \
   --header "Content-Type: application/json" \
-  --data "{\"player\":\"YourPlayerName\",\"message\":\"今天能帮我找到钻石矿吗\"}"
+  --data "{\"player\":\"YourPlayerName\",\"message\":\"帮我砍几棵橡木\"}"
 ```
 
-成功响应可能包含动作信息：
+成功响应携带完整动作元信息（供模组决定真正调用哪个客户端逻辑）：
 
 ```json
 {
-  "reply": "好的，我去附近找找铁矿，有消息立刻告诉你。",
+  "reply": "好，我去附近找几棵橡木。",
   "action": "collect",
-  "target": "iron_ore",
-  "count": 4
+  "target": "",
+  "count": 8,
+  "params": { "kind": "oak_log", "num": 8 }
 }
+```
+
+回灌执行结果：
+
+```text
+curl --location --request POST "http://127.0.0.1:PORT/result" \
+  --header "Authorization: Bearer YOUR_TOKEN" \
+  --header "Content-Type: application/json" \
+  --data "{\"result\":\"已采集 oak_log x8，放进随身栏\"}"
+```
+
+响应：
+
+```json
+{ "ok": true }
 ```
 
 鉴权失败：
@@ -422,7 +570,7 @@ Connection: close
 Rust 内部使用的是：
 
 - 由 `crate::http_client(app)` 取得共享客户端；
-- `client.post(endpoint).json(&payload).timeout(40s)`；
+- `client.post(endpoint).json(&payload).timeout(Duration::from_secs(40))`；
 - 可选的 `request.bearer_auth(api_key)`；
 - `response.status()` 配合 `response.json().await` 读整个响应体；
 - 成功时用 `value.pointer("/choices/0/message/content")` 取值。
@@ -434,14 +582,15 @@ Rust 内部使用的是：
 ```text
 aiSettings()              → 读基线设置与 key_set
 aiSaveSettings({ base_url, model, name, key }) → 保存并回传新视图
-aiTestChat("你好")        → 用相同 BaseURL 与 Model 跑一次真实请求
+aiTestChat("你好")        → 用相同 BaseURL 与 Model 跑一次真实请求（只说话路径）
 ```
 
-返回类型 `AiReply` 只包含 `reply`，因此上层 UI 应把其它诊断字段视作扩展字段而非契约字段。
+返回类型 `AiReply` 只包含 `reply`，因此上层 UI 应把其它诊断字段视作扩展字段而非契约字段。需要在界面中呈现动作时，参照 `/chat` 的返回结构新增 `aiChatWithCommandBlocks` / `aiGetResult` 命令封装。
 
 **小节来源**
 - [api.ts:493-496](file://src/api.ts#L493-L496)
-- [ai.rs:690-746](file://src-tauri/src/ai.rs#L690-L746)
+- [ai.rs:1590-1660](file://src-tauri/src/ai.rs#L1590-L1660)
+- [ai.rs:1338-1352](file://src-tauri/src/ai.rs#L1338-L1352)
 
 ## 常见问题排查
 
@@ -466,12 +615,12 @@ Key 已经通过 DPAPI 正确解密并使用，错误发生在上游鉴权层；
 
 **对应实现位置**
 
-- `chat_reply` 先解密 `ai_key`，再判空并返回明确错误文案。
+- `chat_turn` 先解密 `ai_key`，再判空并返回明确错误文案。
 - 上游失败路径把 status 与 `error.message` 组合为新错误串。
 
 **小节来源**
-- [ai.rs:696-700](file://src-tauri/src/ai.rs#L696-L700)
-- [ai.rs:720-730](file://src-tauri/src/ai.rs#L720-L730)
+- [ai.rs:1590-1600](file://src-tauri/src/ai.rs#L1590-L1600)
+- [ai.rs:1640-1660](file://src-tauri/src/ai.rs#L1640-L1660)
 
 ### 模型名不匹配
 
@@ -505,7 +654,7 @@ Key 已经通过 DPAPI 正确解密并使用，错误发生在上游鉴权层；
 
 **原因**
 
-`chat_reply` 始终构造 `model`、`messages`、`max_tokens`、`temperature`，正常分支不会出现 messages 为空。如果第三方代理丢弃或重写字段，错误详情会在 `error.message` 中写明。
+`chat_turn` 始终构造 `model`、`messages`、`max_tokens`、`temperature`，正常分支不会出现 messages 为空。如果第三方代理丢弃或重写字段，错误详情会在 `error.message` 中写明。
 
 **排查顺序**
 
@@ -515,14 +664,13 @@ Key 已经通过 DPAPI 正确解密并使用，错误发生在上游鉴权层；
 4. 看错误串中的 `HTTP {code}` 数字，把它和上游文档的状态码对照。
 
 **小节来源**
-- [ai.rs:710-718](file://src-tauri/src/ai.rs#L710-L718)
-- [ai.rs:718-746](file://src-tauri/src/ai.rs#L718-L746)
+- [ai.rs:1620-1660](file://src-tauri/src/ai.rs#L1620-L1660)
 
 ### 网络代理导致的连接失败
 
 **现象**
 
-- 返回 `请求 AI 接口失败：...`。
+- 返回 `请求 AI 接口失败：...`，或直接看到 `（小七联系不上思绪：...）`。
 - 浏览器可以访问该 BaseURL，应用内仍然失败。
 - 长时间等待后达到 40 秒。
 
@@ -531,27 +679,31 @@ Key 已经通过 DPAPI 正确解密并使用，错误发生在上游鉴权层；
 1. 先看 Tauri 设置中的 `proxy` 是否指向可用代理；
 2. 用 `testProxy` 或外部命令确认同一代理能解析 DNS、建立 TCP 并完成 TLS；
 3. 注意 40 秒超时在 `send().await` 之后发生，DNS、握手失败、连接拒绝都是 reqwest 层的 `SendError`；
-4. 若 BaseURL 经过 HTTPS 升级的代理，确认代理允许 tunneling 到目标域名。
+4. 若 BaseURL 经过 HTTPS 升级的代理，确认代理允许 tunneling 到目标域名；
+5. 兜底路径生效后（`plan_action` 仍能听懂“过来”“砍树”），说明问题在上游连通性而非指令理解。
 
 **小节来源**
 - [api.ts:204-215](file://src/api.ts#L204-L215)
-- [ai.rs:718-728](file://src-tauri/src/ai.rs#L718-728)
+- [ai.rs:1650-1660](file://src-tauri/src/ai.rs#L1650-L1660)
+- [ai.rs:1700-1725](file://src-tauri/src/ai.rs#L1700-L1725)
 
-### 动作与数量不符合预期
+### 模型不执行动作 / 动作与数量不符合预期
 
 **现象**
 
+- 模型明明说了“我这就去”，却没有动作。
 - 说“回收拾石头上掉的东西”走了 `collect` 而不是 `pickup`。
-- 说“来个火把”被判定为 `craft` 且目标为空。
 - “收集 2 块”变成 `collect`，count = 64。
 
-**原因**
+**原因与排查**
 
-`plan_action` 的匹配是**自顶向下第一个命中**，`pickup` 排在 `collect` 之前，因此 `收集掉落` 会命中 `collect` 分支；反之，“捡到”“捡起”“捡掉落”才会命中 `pickup`。`craft` 的缺省 count 是 1，`pickup`/`collect` 的缺省 count 是 4，而 `first_number` 一律被钳制到 `1..=64`。`craft` 找不到目标物品 id 或关键字时直接退化为 `none`，不会被误当成普通聊天。
+1. **模型只说不做**：检查回复里是否真的出现了 ```command 围栏。正文提到指令不会触发行为——这是设计如此；如果确实想要动作，看日志里有没有三次重试后放弃的痕迹（`(小七想了三次也没想明白该怎么做)`）。
+2. **指令名不认识**：`build_command` 的错误句会列出全部 18 个可用动作，照着改即可；常用近义词已由 `COMMAND_ALIASES` 自动映射。
+3. **参数越界或类型不符**：例如 `num: 500` 超出 `collectBlocks` 的 1–64 上界，会得到完整的中文错误句并被回灌重试。
+4. **兜底路径的匹配顺序**：`plan_action` 是自顶向下第一个命中，`pickup` 排在 `collect` 之前，因此“收集掉落”会命中 `collect` 分支；反之，“捡到”“捡起”“捡掉落”才会命中 `pickup`。`craft` 的缺省 count 是 1，`pickup`/`collect` 的缺省 count 是 4，而 `first_number` 一律被钳制到 `1..=64`。
+5. **`craft` 找不到目标物品 id 或关键字时直接退化为 `none`**，不会被误当成普通聊天。
 
-`collect` 的目标表新增的 `ore` 词条同时覆盖了 `stone` 与矿类方块的匹配——下游根据 `target == "ore"` 区分这两类开采方式。
-
-**排查顺序**
+**建议动作**
 
 1. 确认语句中的动词出现在哪一行匹配列表中；
 2. 想表达“拿地上已有的掉落物”时用“拾取/捡起”等 `pickup` 关键词；
@@ -560,7 +712,9 @@ Key 已经通过 DPAPI 正确解密并使用，错误发生在上游鉴权层；
 5. 对 `craft` 一定要带上物品名或 `minecraft:` 前缀 ID，否则动作会被静默放弃。
 
 **小节来源**
-- [ai.rs:206-305](file://src-tauri/src/ai.rs#L206-L305)
+- [ai.rs:206-290](file://src-tauri/src/ai.rs#L206-L290)
+- [ai.rs:802-879](file://src-tauri/src/ai.rs#L802-L879)
+- [ai.rs:1712-1745](file://src-tauri/src/ai.rs#L1712-L1745)
 
 ### 模型回退是否符合预期
 
@@ -592,8 +746,10 @@ Key 已经通过 DPAPI 正确解密并使用，错误发生在上游鉴权层；
 | Service Unavailable | 服务已关闭或 `stop` 置位 | 重启实例 |
 | 网络失败 | 代理、DNS、证书或上游拒绝 | 先测代理，再测 curl，再测应用内请求 |
 | 总是返回默认提示文本 | 上游 JSON 中没有有效的 `choices[0].message.content` | 检查上游 `choices` 结构与 field 命名 |
-| 智能回答却重复执行动作 | 动作来自 `plan_action` 硬编码匹配 | 调整关键词，不要把自然语言当作结构化 output |
+| 模型只答话不做事 | 回复里没有 ```command 围栏，或三次重试均失败 | 检查指令名与参数是否在 COMMANDS 取值域内 |
+| 智能回答却重复执行动作 | 动作来自 `plan_action` 硬编码兜底（仅在 LLM 不可用时） | 确认是否为离线兜底；调整关键词 |
 | 收集行为与预期不符 | `pickup` 与 `collect` 的匹配顺序与缺省 count 不同 | 用明确的“拾取”或“收集/采集”措辞 |
+| 伙伴不知道自己做没做成 | 模组没有调用 `/result` 回灌执行结果 | 检查模组侧执行回调 |
 
 ## 性能与超时策略
 
@@ -603,10 +759,13 @@ Key 已经通过 DPAPI 正确解密并使用，错误发生在上游鉴权层；
 | 连接读取超时 | 15 秒 | 防止畸形请求长期占用读通道 |
 | 上游请求超时 | 40 秒 | 防止单次 LLM 请求拖慢界面 |
 | 请求体上限 | 256 KiB | 限制恶意或异常 body 占用的内存 |
-| 历史记录上限 | `events` 最多 60 条 | 控制 `system` 提示长度 |
+| 操作事件上限 | `events` 最多 60 条 | 控制 `system` 提示长度 |
+| 对话轮次上限 | `turns` 最多 30 轮（`MAX_TURNS`） | 超出即确定性压缩，不额外调用 LLM |
+| 摘要长度上限 | `summary` 最多 4000 字符（`SUMMARY_CHAR_CAP`） | 保证压缩行为可复现 |
 | 系统记忆窗口 | 最近 20 条事件 | 兼顾上下文与 token 成本 |
 | 主动吐槽间隔 | `REMARK_COOLDOWN = 240` 秒，且累计至少 3 个新事件 | 减少高频打扰与重复 LLM 调用 |
-| 单条回复上限 | `max_tokens` 300 | 控制输出成本与网络耗时 |
+| 单条回复上限 | `with_actions ? 500 : 300` tokens | 控制输出成本与网络耗时 |
+| 指令重试上限 | `MAX_COMMAND_ATTEMPTS = 3` | 一次幻觉只多花一次补全 |
 | Companion JAR 下载 | 最大 4 MiB，ZIP 头与 SHA256 校验 | 防止伪造模组或超大文件 |
 
 优化建议：
@@ -614,17 +773,19 @@ Key 已经通过 DPAPI 正确解密并使用，错误发生在上游鉴权层；
 1. 如果平均延迟接近 40 秒，优先检查代理链、DNS、证书链和远端负载；
 2. 频繁对话场景可降低 `temperature` 或收紧 `max_tokens`；
 3. 大量玩家同时对话会产生多个并行 LLM 请求，应根据部署规模评估上游限流；
-4. 模组侧可通过合并 `/observe` 上报频率来降低系统提示长度波动。
+4. 指令块校验失败会消耗最多 3 次补全，如果观察到大量“三次也想不明白”，应先修正指令表描述或参数取值域，而不是提高重试次数；
+5. 模组侧可通过合并 `/observe` 上报频率来降低系统提示长度波动。
 
 ## 结论
 
-AI 伙伴「小七」的 OpenAI 兼容聊天能力集中在 Rust 本地回环服务：Java 模组只提供 JVM 安全标识，不持有 BaseURL、API Key 或对话逻辑；Rust 端集中负责鉴权、BaseURL 规范化、模型回退、提示词拼接、上游请求、记忆存储和错误归一；前端通过 `api.ts` 的命令封装完成配置与测试。
+AI 伙伴「小七」的 OpenAI 兼容聊天能力集中在 Rust 本地回环服务：Java 模组只提供 JVM 安全标识，不持有 BaseURL、API Key 或对话逻辑；Rust 端集中负责鉴权、BaseURL 规范化、模型回退、指令表下发、提示词拼接、上游请求、记忆存储、错误归一与动作校验；前端通过 `api.ts` 的命令封装完成配置与测试。
 
-要让它稳定工作，关键不在手写每次请求，而是在四层保持一致：
+要让它稳定工作，关键不在手写每次请求，而是在五层保持一致：
 
 1. **BaseURL 与终结点**：智谱用户可用 `open.bigmodel.cn` 或 `.../api/paas/v4`，其余场景一般用 `/v1/chat/completions`；
 2. **Model 回退**：`effective_model` 仅在用户留空时按 BaseURL 选择默认模型，因此不应随意填写拼错的模型名；
-3. **消息结构**：固定两元 `messages`，上下文通过 `system` 内的最近 20 条玩家记录维持，而非逐条追加历史；
-4. **动作与响应**：`plan_action` 用确定性关键词按固定顺序完成动作解析，以避免智谱不支持 assistant prefill 和 `json_schema` 带来的不确定性；数量统一经 `first_number` 钳制到 `1..=64`，`craft` 缺省 1，`pickup`/`collect` 缺省 4，`pickup` 在匹配顺序上优先于 `collect`。
+3. **消息结构**：首轮 `system` 注入人格、指令表、对话摘要、世界现状与最近 20 条操作记录；其后是 `strict_format` 归一化的对话轮次，不再逐条堆叠原始历史；
+4. **动作与响应**：动作优先来自模型在 ```command 代码块中给出的 `{name, params}`；参数按 `ParamSpec` 的类型与取值域校验，失败时以完整错误句作为 system 轮次回灌重试（最多 3 次）；仅在 LLM 不可用时才退回 `plan_action` 的确定性关键词路由；
+5. **上下文预算**：`turns` 最多 30 轮、`summary` 最多 4000 字符、`events` 最多 60 条、最近 20 条操作记录，均为确定性裁剪，不额外消耗补全。
 
-只要以上四点成立，`/hello`、`/observe`、`/chat` 就能按既定路径把轻量回复与安全元信息送到玩家眼前。
+只要以上各层成立，`/hello`、`/observe`、`/chat`、`/result` 就能按既定路径把轻量回复、动作安排与执行播报送到玩家眼前。

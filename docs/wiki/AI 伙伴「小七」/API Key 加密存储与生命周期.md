@@ -7,6 +7,8 @@
 - [auth.rs](../../src-tauri/src/auth.rs)
 - [lib.rs](../../src-tauri/src/lib.rs)
 - [api.ts](../../src/api.ts)
+- [CompanionResults.java](../../mod/companion/src/main/java/me/aurora/companion/CompanionResults.java)
+- [CompanionResults.java](../../mod/companion-forge/src/main/java/me/aurora/companion/forge/CompanionResults.java)
 
 
 
@@ -22,13 +24,14 @@
 9. [结论](#结论)
 
 ## 简介
-本文档说明 Aurora 启动器内建 AI 伙伴「小七」的 **API Key（LLM 接口密钥）加密存储机制**。实现位于 `src-tauri/src/ai.rs`，通过 `auth::protect` / `auth::unprotect` 复用 `lib.rs` 中的 DPAPI 封装 `dpapi_encrypt` / `dpapi_decrypt`，把密钥以 `enc:` + Base64 密文的形式写入应用数据目录 `settings.json` 的 `ai_key` 字段。前端仅通过 Tauri Command 参数和只读视图 `AiSettingsView.key_set` 交互，密文永不进入 IPC 协议栈。本文同时对比 `auth.rs` 中账号令牌的 DPAPI 落盘方式，并给出调用链示例、配置文件片段、有效期判定与手动清除机制，以及权限不足与 Windows 域环境等典型失败原因。
+本文档说明 Aurora 启动器内建 AI 伙伴「小七」的 **API Key（LLM 接口密钥）加密存储机制**。实现位于 `src-tauri/src/ai.rs`，通过 `auth::protect` / `auth::unprotect` 复用底层 DPAPI 封装，把密钥以 `enc:` + Base64 密文的形式写入应用数据目录 `settings.json` 的 `ai_key` 字段。前端仅通过 Tauri Command 参数和只读视图 `AiSettingsView.key_set` 交互，密文永不进入 IPC 协议栈。本文同时对比 `auth.rs` 中账号令牌的 DPAPI 落盘方式、Key 的有效期与手动清除机制，并补充命令块执行完成后的结果回灌路径——该路径用于把模组侧动作执行结果注入对话上下文，不改变 API Key 本身的生命周期。
 
 ## 项目结构
-- `src-tauri/src/ai.rs`：AI 设置与对话命令（`get_settings_view`、`save_settings`、`test_chat`）、LLM 调用 `chat_reply`、Companion 包解析与安装。
-- `src-tauri/src/lib.rs`：`AppSettings` 结构体及其默认值、`read_settings` / `write_settings`、DPAPI 系统调用封装、全局设置读写 Tauri Command。
+- `src-tauri/src/ai.rs`：AI 设置与对话命令（`get_settings_view`、`save_settings`、`test_chat`）、LLM 调用入口 `chat_reply`、本地回环 HTTP Server（`/hello`、`/observe`、`/chat`、`/result`）、Companion 包解析与安装、命令块解析与执行流程。
+- `src-tauri/src/lib.rs`：`AppSettings` 结构体及其默认值、`read_settings` / `write_settings`、DPAPI 系统调用封装 `dpapi_encrypt` / `dpapi_decrypt`、全局设置读写 Tauri Command。
 - `src-tauri/src/auth.rs`：`protect` / `unprotect` 加解密封装、`encrypt_secret` / `decrypt_secret`、账号令牌相关逻辑。
 - `src/api.ts`：前端类型定义 `AiSettingsView` / `AiSettingsInput` 及对应的 `invoke("ai_get_settings")` / `invoke("ai_save_settings", ...)` / `invoke("ai_test_chat", ...)` 调用入口。
+- `mod/*/CompanionResults.java`：模组侧「动作执行结果」暂存队列（上限 8 条），由客户端 tick 定期 `drain()` 后 POST 给启动器的 `/result`。
 
 ```mermaid
 graph TB
@@ -39,13 +42,19 @@ graph TB
 
     subgraph "Tauri 后端"
         CmdLib["lib.rs<br/>ai_get_settings / ai_save_settings / ai_test_chat"]
-        AiMod["ai.rs<br/>get_settings_view / save_settings / test_chat / chat_reply"]
+        AiMod["ai.rs<br/>get_settings_view / save_settings / test_chat<br/>ensure_server / accept_loop / handle_connection<br/>chat_reply / chat_command / parse_command_block"]
         AuthMod["auth.rs<br/>protect / unprotect / encrypt_secret / decrypt_secret"]
         DpApi["lib.rs<br/>dpapi_encrypt / dpapi_decrypt"]
     end
 
     subgraph "系统与磁盘"
         SettingsJson["data_dir/settings.json<br/>字段: ai_enabled / ai_base_url / ai_model / ai_key / ai_name"]
+        MemoryJson["data_dir/ai/memory/<player>.json<br/>turns / summary / events"]
+    end
+
+    subgraph "游戏模组"
+        CompRes["CompanionResults<br/>push/drain/publishState"]
+        Mod["伴生模组<br/>fabric / forge"]
     end
 
     subgraph "外部服务"
@@ -58,15 +67,18 @@ graph TB
     AiMod --> AuthMod
     AuthMod --> DpApi
     AiMod --> SettingsJson
+    AiMod --> MemoryJson
     AiMod --> LLM
+    Mod --> CompRes
+    CompRes -->|HTTP POST /result| AiMod
 ```
 
 **图源**
 
 - [ai.rs:879-953](../../src-tauri/src/ai.rs#L879-L953)
-- [lib.rs:306-328](../../src-tauri/src/lib.rs#L306-L328)
-- [lib.rs:558-620](../../src-tauri/src/lib.rs#L558-L620)
-- [auth.rs:267-310](../../src-tauri/src/auth.rs#L267-L310)
+- [ai.rs:1110-1180](../../src-tauri/src/ai.rs#L1110-L1180)
+- [ai.rs:1320-1375](../../src-tauri/src/ai.rs#L1320-L1375)
+- [CompanionResults.java:1-54](../../mod/companion/src/main/java/me/aurora/companion/CompanionResults.java#L1-L54)
 
 **章节来源**
 
@@ -79,19 +91,20 @@ graph TB
 - `AiSettingsView`（`ai.rs`）：暴露给前端的只读视图，含 `enabled`、`base_url`、`model`、`key_set`、`name`。`key_set` 由 `!settings.ai_key.trim().is_empty()` 推导，避免将密文传给前端。
 - DPAPI 封装（`lib.rs`）：`dpapi_encrypt(&str) -> Result<Vec<u8>, String>` 与 `dpapi_decrypt(&[u8]) -> Result<String, String>`，Windows 下使用 `CryptProtectData` / `CryptUnprotectData`，非 Windows 分支降级为明文。
 - 账号令牌封装（`auth.rs`）：`protect(value) -> Result<String,String>` 输出 `"enc:" + base64(...)`，`unprotect(value)` 带前缀剥离；内部调用 `encrypt_secret` / `decrypt_secret`，再走同一套 DPAPI。
-- Tauri Command（`lib.rs`）：`ai_get_settings`、`ai_save_settings`、`ai_test_chat`、`ai_install_companion` 暴露为跨进程命令。
+- 本地回环 HTTP Server（`ai.rs`）：绑定 `127.0.0.1:0`，在 `ensure_server` 中生成随机 `token` 并通过 `-Daurora.ai.port/token/player` JVM 参数传给模组；`accept_loop` 分派 `/hello`、`/observe`、`/chat`、`/result`。
+- 命令块执行与结果回灌：`chat_command` 解析出指令后返回 `ChatOutcome`（含 `action`），模组侧通过 `CompanionResults.push` 入队；客户端 tick `drain()` 后 POST 到 `/result`，由 `handle_connection` 调用 `push_turn` 作为 `system` 轮次记入记忆 JSON，供下一轮对话取用。
 
 **章节来源**
 
 - [lib.rs:86-95](../../src-tauri/src/lib.rs#L86-L95)
 - [lib.rs:141-158](../../src-tauri/src/lib.rs#L141-L158)
 - [ai.rs:22-32](../../src-tauri/src/ai.rs#L22-L32)
-- [ai.rs:879-914](../../src-tauri/src/ai.rs#L879-L914)
-- [auth.rs:267-310](../../src-tauri/src/auth.rs#L267-L310)
-- [lib.rs:5743-5770](../../src-tauri/src/lib.rs#L5743-L5770)
+- [ai.rs:1110-1180](../../src-tauri/src/ai.rs#L1110-L1180)
+- [ai.rs:1320-1375](../../src-tauri/src/ai.rs#L1320-L1375)
+- [ai.rs:1640-1660](../../src-tauri/src/ai.rs#L1640-L1660)
 
 ## 架构总览
-AI Key 的生命周期分为四个阶段：**前端写入 → 后端保护 → 加密落盘 → 运行时解密**。
+AI Key 的生命周期分为四个阶段：**前端写入 → 后端保护 → 加密落盘 → 运行时解密**；与之并行的是「命令块执行完成后」的结果回灌路径，它仅向对话记忆追加一条 system 消息，不改变 Key 本身。
 
 ```mermaid
 sequenceDiagram
@@ -192,6 +205,15 @@ classDiagram
         +save_settings(app, input) AiSettingsView
         +test_chat(app, message) AiReply
         +chat_reply(app, player, instruction) String
+        +ensure_server(app, player) Vec~String~
+        +accept_loop(listener, app, stop)
+    }
+
+    class CompanionResults {
+        +push(message) void
+        +drain() List~String~
+        +publishState(state) void
+        +state() String
     }
 
     class AppSettings {
@@ -205,13 +227,15 @@ classDiagram
     AiModule --> AuthProtect : "保护/还原 Key"
     AuthProtect --> LibDpapi : "底层 DPAPI"
     AiModule --> AppSettings : "读取/写入 settings.json"
+    CompanionResults --> AiModule : "POST /result 回灌执行结果"
 ```
 
 **图源**
 
 - [lib.rs:558-620](../../src-tauri/src/lib.rs#L558-L620)
 - [auth.rs:267-310](../../src-tauri/src/auth.rs#L267-L310)
-- [ai.rs:916-953](../../src-tauri/src/ai.rs#L916-L953)
+- [ai.rs:1110-1180](../../src-tauri/src/ai.rs#L1110-L1180)
+- [CompanionResults.java:1-54](../../mod/companion/src/main/java/me/aurora/companion/CompanionResults.java#L1-L54)
 
 **章节来源**
 
@@ -244,7 +268,54 @@ flowchart TD
 
 - [ai.rs:916-953](../../src-tauri/src/ai.rs#L916-L953)
 
-### 4. 密钥有效期与手动清除机制
+### 4. 命令块执行结果的回灌链路
+本节说明「命令块执行完成后」这一关键路径，它是 API Key 生命周期之外的独立子流程。
+
+模组侧使用 `CompanionResults.push(message)` 把动作执行结果放入静态同步队列（上限 8 条，超过丢弃最旧的；每条最长 160 字符）。Java 端 tick 循环 `drain()` 取出批量结果，拼接成 JSON POST 给启动器绑定的回环地址 `/result`。Rust 侧 `handle_connection` 在 `/result` 分支中从 `parsed.get("result")` 取出字符串，若非空则调用 `push_turn(&app, &player, "system", "（自动播报）{result}")`，把结果作为一条 `system` 角色轮次追加到玩家记忆 `data_dir/ai/memory/<player>.json` 的 `turns` 数组末尾，随后做 `compact_turns` 压缩并落盘。
+
+这个链路的设计要点：
+
+- **仅作为本轮上下文反馈**：结果写入内存中的记忆 JSON，不参与 Key 加密、也不影响 `settings.json`。
+- **无显式 emit 通道**：本次提交引入的并非 Rust 侧主动 `emit` 到内存队列再由启动器消费，而是由模组进程发起 HTTP 请求被动触发 `push_turn`。
+- **空结果被静默丢弃**：`if !result.is_empty()` 判断决定了无内容时不调 `push_turn`。
+- **模型未输出有效命令块时的分支**：`chat_command` 若 `parse_command_block` 返回 `None`，会直接把纯文本回复写入对话记录并返回 `AiAction::none()`，此时不会走到模组侧执行分支，自然也不会产生任何 `/result` 回灌。
+
+```mermaid
+sequenceDiagram
+    participant Mod as "伴生模组 (Fabric/Forge)"
+    participant CR as "CompanionResults<br/>push / drain"
+    participant Srv as "ai.rs handle_connection (/result)"
+    participant Mem as "memory/<player>.json"
+
+    Mod->>CR: "push('成功了' | '失败了')"
+    Note over CR: "队列上限 8，单条 ≤160 字符"
+    Mod->>CR: "drain()"
+    CR-->>Mod: "List<String>"
+    Mod->>Srv: "POST http://127.0.0.1:{port}/result"
+    Srv->>Srv: "解析 parsed.result"
+    alt result 非空
+        Srv->>Mem: "push_turn(system, '(自动播报){result}')"
+        Mem-->>Srv: "写入 turns 并 compact_turns"
+        Srv-->>Mod: '{"ok":true}'
+    else result 为空
+        Srv-->>Mod: '{"ok":true}'
+    end
+```
+
+**图源**
+
+- [ai.rs:1320-1375](../../src-tauri/src/ai.rs#L1320-L1375)
+- [ai.rs:947-1020](../../src-tauri/src/ai.rs#L947-L1020)
+- [CompanionResults.java:1-54](../../mod/companion/src/main/java/me/aurora/companion/CompanionResults.java#L1-L54)
+
+**章节来源**
+
+- [ai.rs:1110-1180](../../src-tauri/src/ai.rs#L1110-L1180)
+- [ai.rs:1320-1375](../../src-tauri/src/ai.rs#L1320-L1375)
+- [ai.rs:1661-1735](../../src-tauri/src/ai.rs#L1661-L1735)
+- [CompanionResults.java:1-54](../../mod/companion/src/main/java/me/aurora/companion/CompanionResults.java#L1-L54)
+
+### 5. 密钥有效期与手动清除机制
 当前实现**没有独立的过期时间字段**，Key 的有效性由两个维度判定：
 
 - **存在性判定**：`ai_key` 非空即视为已配置，`AiSettingsView.key_set` 据此置 `true`。
@@ -273,7 +344,7 @@ stateDiagram-v2
 - [ai.rs:916-938](../../src-tauri/src/ai.rs#L916-L938)
 - [ai.rs:694-720](../../src-tauri/src/ai.rs#L694-L720)
 
-### 5. DPAPI 与 `auth.rs` 账号令牌的异同与复用关系
+### 6. DPAPI 与 `auth.rs` 账号令牌的异同与复用关系
 两者共用同一套底层 `dpapi_encrypt` / `dpapi_decrypt`，但应用层职责不同：
 
 | 维度 | AI API Key（`ai.rs`） | 账号令牌（`auth.rs`） |
@@ -302,7 +373,7 @@ flowchart LR
 
 - [auth.rs:267-310](../../src-tauri/src/auth.rs#L267-L310)
 
-### 6. AI Key 写入失败：常见原因与解决方案
+### 7. AI Key 写入失败：常见原因与解决方案
 以下场景都会导致 `save_settings` 的 `write_settings` 或 `dpapi_encrypt` 返回 `Err(String)`，前端收到该错误。
 
 | 常见原因 | 表现 | 解决方案 |
@@ -341,7 +412,7 @@ flowchart TD
 - [ai.rs:916-938](../../src-tauri/src/ai.rs#L916-L938)
 
 ## 依赖关系分析
-AI Key 的依赖链自上而下可分为四层：前端 API 调用 → Tauri Command → 业务模块 → DPAPI 系统调用。
+AI Key 的依赖链自上而下可分为四层：前端 API 调用 → Tauri Command → 业务模块 → DPAPI 系统调用；命令块结果回灌则构成一条横跨「模组 ↔ 启动器」的 HTTP 旁路。
 
 ```mermaid
 graph TB
@@ -359,11 +430,16 @@ graph TB
     AiGet --> ReadSet["lib.rs read_settings"]
     ReadSet --> SettingsFile["data_dir/settings.json"]
     AiGet --> SettingsFile
+    Mod["伴生模组"] -->|HTTP /result| HttpConn["ai.rs handle_connection"]
+    HttpConn --> PushTurn["ai.rs push_turn"]
+    PushTurn --> MemoryFile["data_dir/ai/memory/<player>.json"]
 ```
 
 **图源**
 
 - [ai.rs:879-953](../../src-tauri/src/ai.rs#L879-L953)
+- [ai.rs:1110-1180](../../src-tauri/src/ai.rs#L1110-L1180)
+- [ai.rs:1320-1375](../../src-tauri/src/ai.rs#L1320-L1375)
 - [lib.rs:5743-5770](../../src-tauri/src/lib.rs#L5743-L5770)
 
 **章节来源**
@@ -376,8 +452,8 @@ graph TB
 - `settings.json` 始终采用「临时文件 + rename」原子写入，代价是每次保存生成 `.json.tmp` 中间文件。
 - `chat_reply` 每次请求都重新调用 `auth::unprotect` 解密密文，不缓存明文，安全性优先于极致性能。
 - `AiSettingsView` 只做轻量映射，不涉及网络 IO，渲染成本可忽略。
-
-[本节为通用性能指导，不直接分析具体源码行]
+- 结果回灌链路中，`CompanionResults` 的队列上限为 8 条且单条截断至 160 字符，天然防止长日志刷屏；`push_turn` 通过 `MEMORY_EVENT_CAP = 60` 控制记忆事件数量，并对超出的历史轮次执行确定性摘要压缩。
+- 本地 HTTP 处理线程在收到 `Authorization: Bearer <token>` 后才放行，避免外部进程误触 `/result` 或注入无效状态。
 
 ## 故障排查指南
 - **现象：设置页显示 `key_set` 为 false，但之前已保存**
@@ -388,13 +464,18 @@ graph TB
   - `ai_key` 为空；请在设置页填入 Key 并通过省略 `key` 字段之外的方式重新提交有效密钥。
 - **现象：CurseForge Key 解密失败**
   - 该错误由 `curseforge_key` 上报，提示 `无法解密 CurseForge 配置`；同样可能源于 DPAPI 上下文变化。
+- **现象：模组侧执行了动作，但下一轮对话不知道执行结果**
+  - 排查模组是否成功把结果推入 `CompanionResults` 队列并 POST 到 `/result`；若 `result` 为空字符串，`push_turn` 会被静略过，对话历史中不会出现 `(自动播报)` 条目。
+- **现象：`/result` 请求返回 401 或 404**
+  - 401 表示 Authorization token 不匹配（端口正确但令牌失效）；404 表示模组访问的不是本机回环端口，应核对 JVM 传入的 `-Daurora.ai.port` 实际值。
 
 **章节来源**
 
 - [ai.rs:694-720](../../src-tauri/src/ai.rs#L694-L720)
 - [ai.rs:916-938](../../src-tauri/src/ai.rs#L916-L938)
+- [ai.rs:1320-1375](../../src-tauri/src/ai.rs#L1320-L1375)
 
 ## 结论
-AI 伙伴「小七」的 API Key 通过 `auth::protect` 包裹为 `enc:` 前缀密文，最终经 `lib.rs` 的 `dpapi_encrypt` 使用 Windows DPAPI 加密并存入 `settings.json` 的 `ai_key` 字段。前端仅能看到 `key_set` 布尔标志，密文永不离开后端。与账号令牌相比，两者复用了同一 DPAPI 通道，仅在持久化载体（`settings.json` vs `accounts.json`）与解析入口（`chat_reply` vs 令牌续期）上有所区别。当前实现以「存在性 + 调用时可用性」判定 Key 有效性，不引入过期时间；手动清除受 `AiSettingsInput.key` 的 `Option<String>` 语义约束——只有传入非空 `Some(value)` 才覆写，`None` 或不传 `key` 都不会变更已有密文。常见问题集中在磁盘权限、域环境 DPAPI 限制与运行上下文一致性方面。
+AI 伙伴「小七」的 API Key 通过 `auth::protect` 包裹为 `enc:` 前缀密文，最终经 `lib.rs` 的 `dpapi_encrypt` 使用 Windows DPAPI 加密并存入 `settings.json` 的 `ai_key` 字段。前端仅能看到 `key_set` 布尔标志，密文永不离开后端。与账号令牌相比，两者复用了同一 DPAPI 通道，仅在持久化载体（`settings.json` vs `accounts.json`）与解析入口（`chat_reply` vs 令牌续期）上有所区别。当前实现以「存在性 + 调用时可用性」判定 Key 有效性，不引入过期时间；手动清除受 `AiSettingsInput.key` 的 `Option<String>` 语义约束——只有传入非空 `Some(value)` 才覆写，`None` 或不传 `key` 都不会变更已有密文。
 
-[本节为总结性内容，不引用具体源码行]
+在 Key 生命周期之外，本仓库引入了「命令块执行结果回灌」机制：模组侧 `CompanionResults.push` 把执行结果入队（上限 8 条），客户端 tick 取出后 POST 到启动器的 `/result`，由 `handle_connection` 调用 `push_turn` 作为 system 轮次写入玩家记忆 JSON。该路径仅用于构建下一轮对话的上下文，**不参与 API Key 的任何生命周期阶段**；当模型未输出有效命令块时，流程停留在纯文本回复分支，不会产生新的执行状态。常见问题集中在磁盘权限、域环境 DPAPI 限制、运行上下文一致性，以及模组端结果未能成功投递到 `/result` 等几个方面。

@@ -1,11 +1,12 @@
 # Aurora Launcher
 
-Windows 优先的 Minecraft 启动器：Rust + Tauri 2 + React 19。真正的游戏启动与加载器自动安装、微软正版 / LittleSkin / 离线登录、模组资源中文搜索与安装、本地音乐舱、EasyTier 联机、游戏内 AI 伙伴。仓库保持 MIT 开源。
+Windows 优先的 Minecraft 启动器：Rust + Tauri 2 + React 19。真正的游戏启动与加载器自动安装、微软正版 / LittleSkin / 离线登录、模组资源中文搜索与安装、本地音乐舱、EasyTier 联机、游戏内 AI 伙伴。仓库保持 MIT 开源。**安卓线自 0.7.5 起单独走 `aurora-launcher-android` 分支**（桌面包仍出自 `main`），两边共用同一份 Rust 后端，只在启动链上分叉。
 
 - 仓库：<https://github.com/xcqm12/aurora-launcher>
 - 最新 Release：<https://github.com/xcqm12/aurora-launcher/releases/latest>
 - 分发下载页：<https://aurora.qlm.org.cn/>（原 mcdles.us.ci）
 - 历史版本更新记录：[RELEASE_NOTES.md](RELEASE_NOTES.md)
+- 安卓线分支：<https://github.com/xcqm12/aurora-launcher/tree/aurora-launcher-android>（APK 与安卓 Java 运行层索引都发布在这条线上）
 
 ## 预览
 
@@ -32,6 +33,7 @@ Windows 优先的 Minecraft 启动器：Rust + Tauri 2 + React 19。真正的游
   支持 DeepSeek / 智谱 GLM（`https://open.bigmodel.cn/api/paas/v4`，默认模型 `glm-5.4`）等 OpenAI 兼容接口；
   还能按指令自行寻路探索、收集材料、拾取掉落物交给玩家、打怪、合成，或传送到玩家身边；小七是服务端独立实体，不会接管玩家操作（多人无模组时退化为本地跟随幽灵）；模组提供 Forge 1.20.1 / Fabric 1.21.1 / Fabric 1.21.4 三个版本；API Key 仅在 Rust 侧 DPAPI 加密。
 - **内置 Java 运行时**：按 Mojang 官方 `javaRuntime` 清单（与原版启动器同一条 `all.json` → `manifest.json` → 逐文件 SHA-1）下载并缓存官方精简 runtime，本机没装 Java、或装的版本不对也能直接启动；缓存在 `<数据目录>/runtime/<平台>/<组件>-<版本>/`，1.21.1 用 `java-runtime-delta`（Java 21，401 个文件约 86 MiB，跳过 javac 才需要的 `lib/ct.sym`）。设置 → 启动与性能 三档策略：自动（系统 Java 不满足要求时才下载，默认）/ 内置优先（始终用自带 runtime）/ 关闭（只用系统 Java）；实例里手动指定过 Java 时不抢方向盘，下载或自检失败则退回原来的提示，不会把启动卡死。缓存不在「清除游戏缓存」的清理目标里，下载一次长期复用，设置页显示版本、文件数、占用与 `java -version` 自检结果，可单个删除。
+- **安卓（实验）**：同一个 APK 里直接 `dlopen libjvm.so` 起**进程内 JVM**，不 exec、不依赖手机上有 Java——运行层按 Termux 口径的 `aarch64` / `arm` 索引下载官方 OpenJDK（sha512 校验后解到 `<数据目录>/android-runtime/jre<主版本>-<abi>/`），并按实例版本 JSON 要求的 Java 大版本挑选：MC 26.4.1 要 25、老版本要 21，两份可以并存（一个进程只能有一个 JVM，换版本要把启动器从最近任务里划掉重开）。实例卡片上「进程内启动」按 ①附加线程 → ②系统属性 → ③`URLClassLoader` → ④`Class.forName` → ⑤取 `main` → ⑥反射调用逐段记账，失败也保留已经走过的路，同时写进该实例日志面板与 logcat（前缀 `[aurora-boot]`）；「渲染自测」由 Rust 自己握 EGL 上下文把颜色真正上屏几帧，用来把「这台机器有没有可用的 GL」和「游戏起不起得来」分成两件事量。渲染档位（Mesa Zink / Turnip / llvmpipe / ANGLE / GL4ES）只改 `-Dorg.lwjgl.*.libname` 与环境变量、不改游戏本体，缺哪个文件就报哪个。要真玩整合包，当前路线仍是「`.mrpack` → 手机上的 FCL / Zalith / Amethyst」。
 - **清理与维护**：设置 → 「清除游戏缓存」一键删除共享目录与所有实例下的 `assets`（可重新下载的官方资源）；`libraries` 一律保留（含原版库与 Forge / OptiFine 等安装器生成的文件）。完成后显示清理目录数与释放空间，存档、模组、资源包、配置不受影响，目录重叠时自动去重，被占用的文件单独列出；启动 Forge 实例前会自检安装文件，缺失时提示重新安装加载器。
 - **实例内容管理**：模组启停（保留文件名）、光影 / 资源包 / 原理图 / 存档管理、截图墙、`servers.dat` 服务器列表与配置文件编辑，改动自动备份。
 - **模组自动检查更新与选择性更新**：打开实例管理或「模组」页时自动向 Modrinth / CurseForge 双源检查已安装模组的更新（10 分钟缓存，只读检查运行中也可用），页签与面板显示可更新数量；更新列表可逐项勾选（默认全选可下载项，支持全选 / 全不选 / 行内单独升级），点「更新所选」只升级勾选的模组；升级前自动备份旧文件到 `mods/backup/`，下载校验后替换并保留禁用状态。
@@ -49,9 +51,11 @@ Windows 与 Linux 发行变体随版本发布（见 Release 或分发站 `downlo
 | Windows | `standard` | 海外/标准环境 | 便携版 exe（免安装）/ NSIS 安装版 exe |
 | Windows | `cn-restricted` | 中国大陆锁区版（资源下载受限提示） | 便携版 / 安装版 |
 | Linux（x64，预览） | `standard` / `cn-restricted` | 同上 | AppImage 便携包 / deb / rpm 安装包 |
+| Android 7.0+（API 24，arm64-v8a / armeabi-v7a） | `standard` | 尝鲜与验证，尚未能进入游戏本体 | 已签名 APK（与桌面包同一批 Release 资产） |
 
 - Windows 产物均带自签名代码签名（`CN=SevenZeroMeowTeam`，未受公共信任，首次运行可能有 SmartScreen 提示），并附 `SHA256SUMS.txt` 供校验。
 - Linux 版为早期预览：界面与在线更新已可用（AppImage 自替换、deb/rpm 经 pkexec 授权安装并自动重启），游戏启动链路仍以 Windows 为主，建议仅尝鲜。
+- Android 产物命名为 `Aurora-Launcher-<版本>-<arm64|armv7|universal>-release.apk`，随 `v*` tag 一起发布，附在 `SHA256SUMS.txt` 里；APK 不在线更新范围内（在线更新只挑桌面资产），升级要重新下载安装。包内 `versionName` 仍是三段 semver（Tauri 的限制），分辨具体版本请以 SHA256 为准。
 - **在线更新**（0.7.1.8 起）：设置 → 关于 → 「检查更新」，自动比对 GitHub Release 四段全量版本，按当前平台、架构与发行变体筛选资产（Windows setup / portable exe，Linux AppImage / deb / rpm，macOS dmg 仅下载手动安装），下载并做 SHA256 校验；安装版（0.7.3.5 起）校验通过后静默就地升级并自动重启，便携版（0.7.4.1 起）自动替换当前程序并重启，旧版本文件自动清除，实例、账户与设置完整保留。下载优先走自建分发站镜像（0.7.4.3 起，5 秒探测不可达自动回退 GitHub，双向兜底）；弱网支持 Range 断点续传，失效的 GitHub 令牌会自动回退匿名请求。
 
 ## 快速上手
@@ -73,6 +77,20 @@ node scripts/build-variant.mjs standard      # target/release（Windows: NSIS；
 node scripts/build-variant.mjs cn            # target/cn（锁区变体）
 ```
 
+安卓线（在 `aurora-launcher-android` 分支上）需要 NDK 与 JDK，ABI flavor 由 `src-tauri/gen/android/buildSrc` 里的 rust 插件按 `-P abiList / archList / targetList` 现建：
+
+```powershell
+$env:NDK_HOME = "$env:LOCALAPPDATA\Android\Sdk\ndk\30.0.14904198"
+$env:CARGO_TARGET_DIR = "C:\aurora-android\target"   # 与桌面的 F:\963\target 分开，交叉产物互不干扰
+$env:RUSTFLAGS = "-landroid -llog -lOpenSLES"
+npm run build                                        # 必须先于 cargo：build.rs 的 generate_context! 编译期读 dist/
+cargo build --release --target aarch64-linux-android # armv7 用 armv7-linux-androideabi
+cd src-tauri\gen\android
+./gradlew.bat -P abiList=arm64-v8a -P archList=arm64 -P targetList=aarch64 assembleArm64Release
+```
+
+之后 `zipalign` + `apksigner` 出正式包（keystore 放在仓库外，不入库）。出包前有**三道只在真机上才暴露的保险**，都过一遍再装机：`cargo check --target armv7-linux-androideabi`（Windows 的 `cargo check` 默认根本不编译 `cfg(target_os = "android")`，32 位那遍才是门）；按 NDK 头核对 EGL / GL 常量数值（填错不报错，只在真机上回 `EGL_BAD_ATTRIBUTE`，和「这台硬件不支持」长得一模一样）；把包内 `.so` 的未解析符号对着**真机的导出表**核一遍（手写 `#[link]` 引一个目标上不存在的库，后果是 `System.loadLibrary` 直接失败——启动器打不开，且没有任何 Java 层报错）。
+
 发布：小版本不改版本文件，递增四段 tag（`v0.7.1.8` → `v0.7.1.9`，第四段到 9 后第三段顺延）；推送 `v*` tag 触发 CI（Windows + Linux 双平台、standard / cn-restricted 双变体构建 + 自动签名 + SHA256SUMS + Release）。CI 构建时注入 `AURORA_BUILD_VERSION`（tag 全量版本）供在线更新比较。更新正文写进 `RELEASE_NOTES.md`，会同时作为 Release 正文与启动器内置「更新内容」页。
 
 ## 文档索引
@@ -89,6 +107,10 @@ node scripts/build-variant.mjs cn            # target/cn（锁区变体）
 - CurseForge 搜索与文件列表默认走自建免 Key 代理，有自定义 Key/代理时优先使用；镜像或官方接口返回与查询无关的结果时会被整体拒收（CurseForge 对中文检索支持较差，中文搜索推荐用 Modrinth 来源）；Modrinth 中文搜索由 MCIM 简介索引 + 自建 MC百科中文名库（精准匹配，不受当前实例版本过滤限制）双路支撑；中文名库覆盖模组与整合包（服务端每天自动同步 MC百科；材质包/数据包/光影包走中文名种子），多源分发（自建同步服务 / 分发站 / jsDelivr / GitHub Release），启动器自动择可用源下载并缓存 14 天。
 - 1.21.1 本地 asset index 与版本 JSON 声明不一致时会按严格校验重新下载，属预期行为。
 - Linux 版为早期预览：在线更新已适配（AppImage 自替换、deb/rpm 系统安装），游戏启动与加载器安装链路仍以 Windows 为主，联机（EasyTier）仅支持 Windows。
+- **安卓目前进不了游戏本体，原因是量出来的不是猜的**（Redmi 9A / armeabi-v7a / 自带 Java 21，2026-12-30）：Mojang 只发 glibc 的 `natives-linux` `.so`——那只 `liblwjgl.so` 的 ELF 头是 ELF64 / x86-64，32 位真机 `dlopen` 原样报 `is 64-bit instead of 32-bit`，链接器在 ELF 类别这一步就拒了；它的 `DT_NEEDED` 是 `libc.so.6`、`libdl.so.2`、`libpthread.so.0`，这三个 soname 在 bionic 上一个都不存在。版本元数据也没有别的路：MC 26.4.1 的 natives classifier 只有 `linux / macos / windows`，android 条目为 0；`java-runtime-epsilon` 要求 Java 25；测试机驱动只有 PowerVR Rogue GE8320 / OpenGL ES 3.2，没有桌面 GL。进程内启动链 ①—⑤ 已在真机跑绿、⑥ 反射调用进了 Fabric Loader（`No game providers present on the class path!` 来自那个实例本身没装全），但**没有一条路径真正进到世界**。
+- 安卓渲染档位的天花板在窗口层：MC 26.4 起版本 JSON 把 `org.lwjgl:lwjgl-glfw` 换成了 `org.lwjgl:lwjgl-sdl`，而 Termux main 里既没有 `glfw` 也没有 `sdl` 包。上游各家是自己重写了 `org.lwjgl.glfw` 的 Java 实现（GPL，我们不能搬）才顶到 26.3-snapshot-3；我们拿不到 bionic 版 SDL 时，这一档直接报「不可用 + 缺哪几项」，不提供按下去没反应的开关。
+- 安卓 arm64（arm64-v8a）包已完成构建与包内校验，**尚无真机验证**（手上的测试机是 32 位）；`.so` 依赖是按真机导出表核过的，但装机与游玩行为未经确认，不要当成可用版本分发。
+- 手机灭屏与后台：安卓会随时回收后台进程，进程内 JVM 一旦被判死就只能划掉重开；`screen_off_timeout` 这类系统设置由用户自己掌控，启动器不改。
 - LabyMod 4 是独立启动器，只提供官方下载页跳转；LiteLoader 仅支持 ≤1.12.2。
 - 真正的服务端锁区需要部署 region-gate 并只发布网关链接；`cn-restricted` 客户端检查只是提示，可被绕过。
 - 樱花随机图接口返回内容不受本项目控制，功能默认关闭、可自建接口。
@@ -105,7 +127,13 @@ Aurora 依赖并受益于以下开源项目与公共服务（排名不分先后�
 - [LRCLIB](https://lrclib.net/) — 开源歌词库，音乐舱歌词的主要来源。
 - [MC百科](https://www.mcmod.cn/) — 模组与整合包中文名数据来源（自建中文名搜索库的事实性名称映射，数据版权归 MC百科）。
 - [HMCL](https://github.com/HMCL-dev/HMCL)、[PCL2](https://github.com/Hex-Dragon/PCL2) / [PCL-CE](https://github.com/PCL-Community/PCL-CE) — 启动流程、微软设备码登录对齐与联机原理的参考对象。
+- **安卓渲染与运行层路线的参考对象**（本仓库不含它们的任何源码，见下方说明）：
+  - [FoldCraftLauncher](https://github.com/FCL-Team/FoldCraftLauncher)（GPL-3.0）与 [ZalithLauncher2](https://github.com/ZalithLauncher/ZalithLauncher2)（GPL-3.0）——「换渲染后端 = 换一组 `-Dorg.lwjgl.*.libname` + 一组环境变量 + 一个能被 dlopen 到的 `.so`，游戏本体一个字节都不改」这套做法的来路；`src-tauri/src/android_renderer.rs` 里那张档位表就是按这个事实重写的，档位顺序与回退思路参考了它们。
+  - [Amethyst-Android](https://github.com/AngelAuraMC/Amethyst-Android)（LGPL-3.0）与 [PojavLauncher](https://github.com/PojavLauncherTeam/PojavLauncher)（LGPL-3.0）——把 Minecraft 搬进安卓的两条主路，Termux 口径的运行层目录布局、glvnd / Mesa / ANGLE 的组合方式，以及「哪一步会失败」的大量事实来自它们踩过的坑。
+
 - [Tauri](https://tauri.app/) / [Rust](https://www.rust-lang.org/) / [React](https://react.dev/) 及整个开源工具链。
+
+以上四家的许可证（GPL-3.0 / LGPL-3.0）与本项目 MIT **不兼容**，所以本仓库只吸收**协议事实**，不搬代码：属性名、环境变量名、`.so` 的 soname 与清单路径、以及实测结论。这些事实每条都在本工程里重新核对过——LWJGL 的属性名取自 MC 26.4.1 实际携带的 `lwjgl-3.4.3-mojang.jar`（`org.lwjgl.<module>.libname` 与仍然存在的 `org.lwjgl.librarypath` / `SharedLibraryLoader`），soname 与路径取自 Termux main 上 `mesa 26.3.3`、`libglvnd 1.7.1`、`angle-android`、`mesa-vulkan-icd-*`、`vulkan-loader-android` 各包的文件清单。它们各自重写的 `org.lwjgl.glfw` 是 GPL 实现，不能搬，也不该搬。
 
 ## 免责声明
 

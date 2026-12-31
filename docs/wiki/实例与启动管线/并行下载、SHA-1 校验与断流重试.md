@@ -6,6 +6,7 @@
 - [lib.rs](../../src-tauri/src/lib.rs)
 - [launch.rs](../../src-tauri/src/launch.rs)
 - [packs.rs](../../src-tauri/src/packs.rs)
+- [runtime.rs](../../src-tauri/src/runtime.rs)
 - [Cargo.toml](../../src-tauri/Cargo.toml)
 
 
@@ -47,8 +48,9 @@ Aurora Minecraft Launcher（`aurora-launcher`）在启动流程中需要下载�
 | 文件 | 职责 |
 | --- | --- |
 | [lib.rs](../../src-tauri/src/lib.rs) | `DOWNLOAD_ATTEMPTS`、`friendly_download_error`、`stream_response_body`、`download_bytes_retry`、`resource_client`、`download_resource_with`、`try_download_resource`、`download_curseforge_resource`、`write_atomic`、`hide_console` |
-| [launch.rs](../../src-tauri/src/launch.rs) | 启动准备、`prepare` 流水线、`DownloadItem`、`download_all`、`download_one`、`download_streaming`、`try_download_stream`、候选 URL 生成 |
+| [launch.rs](../../src-tauri/src/launch.rs) | 启动准备、`prepare` 流水线、`DownloadItem`、`download_all`、`download_one`、`download_streaming`、`try_download_stream`、候选 URL 生成、`part_path` 临时文件命名 |
 | [packs.rs](../../src-tauri/src/packs.rs) | `.mrpack` / CurseForge 打包导入、`download_pack_file`、`allowed_pack_host` 白名单、`safe_relative` 安全检查 |
+| [runtime.rs](../../src-tauri/src/runtime.rs) | 内置 Java 运行时清单解析与 `plan` 产出 `DownloadItem`，并调用 `launch::download_all` |
 | [Cargo.toml](../../src-tauri/Cargo.toml) | 声明 `reqwest` 的 `stream` 特性、`sha1`/`sha2`、`hex`、`futures`、`zip` 等依赖 |
 
 ```mermaid
@@ -98,36 +100,64 @@ graph TB
 
 **图表来源**
 
-- [launch.rs:661-798](../../src-tauri/src/launch.rs#L661-L798)
+- [launch.rs:685-915](../../src-tauri/src/launch.rs#L685-L915)
 - [lib.rs:1560-2000](../../src-tauri/src/lib.rs#L1560-L2000)
 - [packs.rs:82-160](../../src-tauri/src/packs.rs#L82-L160)
 
 **本节来源**
 
 - [lib.rs:1530-2000](../../src-tauri/src/lib.rs#L1530-L2000)
-- [launch.rs:640-900](../../src-tauri/src/launch.rs#L640-L900)
+- [launch.rs:640-915](../../src-tauri/src/launch.rs#L640-L915)
 - [packs.rs:70-200](../../src-tauri/src/packs.rs#L70-L200)
+- [runtime.rs:238-435](../../src-tauri/src/runtime.rs#L238-L435)
 - [Cargo.toml:22-36](../../src-tauri/Cargo.toml#L22-L36)
 
 ## 核心组件
 
 ### DownloadItem 结构体
 
-`DownloadItem` 是整条启动下载管线的最小可调度单元，定义在 [launch.rs](../../src-tauri/src/launch.rs)：
+`DownloadItem` 是整条启动下载管线的最小可调度单元，定义在 [launch.rs](../../src-tauri/src/launch.rs)。它的可见性已从内部私有改为 `pub(crate)`，以便 [runtime.rs](../../src-tauri/src/runtime.rs) 直接构造并使用，这是两者共享下载原语的公开契约——`runtime::plan` 同样产出 `DownloadItem` 交给 `launch::download_all` 执行。
 
 | 字段 | 类型 | 含义 |
 | --- | --- | --- |
 | url | String | 下载地址（可能来自 Manifest、索引 JSON、版本 JSON） |
-| path | PathBuf | 落盘目标路径（最终会被 `.aurora.part` 重命名） |
+| path | PathBuf | 落盘目标路径（最终会被 `part_path(&path)` 重命名后的同名 `.aurora.part` 原子覆盖） |
 | sha1 | Option<String> | 期望的 SHA-1 十六进制串，`None` 表示跳过校验 |
 | size | u64 | 期望字节数，`0` 表示未知大小 |
 
-该结构在 `build_asset_items`、`prepare` 等处被构造，随后被统一交给 `download_all` → `download_one` → `download_streaming` → `try_download_stream` 处理。注意其 `size` 字段为 `u64`（而非 `Option<u64>`），下游 `try_download_stream` 以 `item.size > 0` 判断是否做长度校验。
+该结构在 `build_asset_items`、`prepare`、`runtime::plan` 等处被构造，随后被统一交给 `download_all` → `download_one` → `download_streaming` → `try_download_stream` 处理。注意其 `size` 字段为 `u64`（而非 `Option<u64>`），下游 `try_download_stream` 以 `item.size > 0` 判断是否做长度校验。
 
 **本节来源**
 
-- [launch.rs:200-206](../../src-tauri/src/launch.rs#L200-L206)
+- [launch.rs:206-211](../../src-tauri/src/launch.rs#L206-L211)
 - [launch.rs:1237-1448](../../src-tauri/src/launch.rs#L1237-L1448)
+- [runtime.rs:240-260](../../src-tauri/src/runtime.rs#L240-L260)
+
+### 临时文件命名约定 part_path
+
+旧版描述写作 `item.path.with_extension("aurora.part")`，本轮已由辅助函数 `part_path(target: &Path) -> PathBuf` 取代。其语义要点：
+
+- 保留原后缀：对 `bin/java.exe` 得到 `bin/java.exe.aurora.part`，对 `bin/java.dll` 得到 `bin/java.dll.aurora.part`；
+- 若直接使用 `with_extension`，同主名的 `java.exe` 与 `java.dll` 都会被映射为 `bin/java.aurora.part`，导致并行下载时先完成的一方 rename 走临时文件后，另一方报 `os error 2`（内置运行时清单里正好有这 5 对同名文件）。
+
+因此所有临时路径都通过 `part_path(&item.path)` 计算，并在成功时 `fs::rename(&part, &item.path)` 完成原子落盘。
+
+**本节来源**
+
+- [launch.rs:689-695](../../src-tauri/src/launch.rs#L689-L695)
+- [launch.rs:697-732](../../src-tauri/src/launch.rs#L697-L732)
+
+### 原子写入约定
+
+`write_atomic(tmp -> rename)` 的实现约定是：**先写同名的 `.aurora.part` 文件，再 `rename` 覆盖目标**。`rename` 前文件不可见，避免读半截数据。
+
+在 `try_download_stream` 中，临时路径统一通过 `part_path(&item.path)` 获取；校验通过后执行 `fs::rename(&part, &item.path)` 使其可见。在 `download_pack_file` 中也通过 `crate::write_atomic` 保证落盘原子性。这是「无半成品落盘」的关键保证。
+
+**本节来源**
+
+- [lib.rs:1996-2000](../../src-tauri/src/lib.rs#L1996-L2000)
+- [launch.rs:689-732](../../src-tauri/src/launch.rs#L689-L732)
+- [packs.rs:140-152](../../src-tauri/src/packs.rs#L140-L152)
 
 ### 并发度与 StreamExt 驱动
 
@@ -156,11 +186,11 @@ flowchart TD
 
 **图表来源**
 
-- [launch.rs:830-882](../../src-tauri/src/launch.rs#L830-L882)
+- [launch.rs:833-882](../../src-tauri/src/launch.rs#L833-L882)
 
 **本节来源**
 
-- [launch.rs:830-882](../../src-tauri/src/launch.rs#L830-L882)
+- [launch.rs:833-882](../../src-tauri/src/launch.rs#L833-L882)
 
 ### 重试上限 DOWNLOAD_ATTEMPTS
 
@@ -176,19 +206,6 @@ flowchart TD
 
 - [lib.rs:1597](../../src-tauri/src/lib.rs#L1597)
 - [launch.rs:661-680](../../src-tauri/src/launch.rs#L661-L680)
-
-### 原子写入约定
-
-`write_atomic` 的实现约定是：**先写同名的 `.aurora.part` 文件，再 `rename` 覆盖目标**。`rename` 前文件不可见，避免读半截数据。
-
-在启动管线的 `try_download_stream` 中，临时文件由 `part_path()` 生成：**保留原后缀再追加**，即 `bin/java.exe` → `bin/java.exe.aurora.part`；校验通过后执行 `fs::rename(&part, &item.path)` 使其可见。这是「无半成品落盘」的关键保证。
-
-命名不能图省事用 `path.with_extension("aurora.part")`。`with_extension` 会**替换**掉原后缀，于是同一目录下同主名不同后缀的文件（`bin/java.exe` 与 `bin/java.dll`）映射到同一个临时名：`download_all` 是并发的，先完成的一方把临时文件 rename 走了，另一方就在 `fs::rename` 处拿到 `os error 2`；更坏的情况是两路字节流往同一个句柄路径交替写入，落盘的 DLL 内容损坏，Java 报 `Unable to load native library`。这个坑是内置运行时清单（含 5 对同主名文件）踩出来的，见 [runtime.rs](../../src-tauri/src/runtime.rs)；回归用例是 `launch.rs` 的 `part_paths_stay_unique_per_target`。资源管线 `try_download_resource` 的断点续传仍以 `<target>.aurora.part` 为约定，那边是单目标串行写入，不存在同名竞争。
-
-**本节来源**
-
-- [lib.rs:2163-2167](../../src-tauri/src/lib.rs#L2163-L2167)
-- [launch.rs:686-754](../../src-tauri/src/launch.rs#L686-L754)
 
 ## 架构总览
 
@@ -215,13 +232,13 @@ sequenceDiagram
     loop "逐个候选 URL"
         One->>Stream: "download_streaming(client, url, item)"
         Stream->>Try: "try_download_stream"
-        Try->>Fs: "File::create(part_path)"
+        Try->>Fs: "part_path(&item.path) 创建 .aurora.part"
         loop "response.chunk()"
             Try->>Hash: "hasher.update(chunk)"
             Try->>Fs: "file.write_all(chunk)"
         end
         Try->>Hash: "hasher.finalize()"
-        Try->>Fs: "rename(part_path -> item.path)"
+        Try->>Fs: "fs::rename(part_path -> item.path)"
     end
     One-->>All: "Ok(true)"
     All-->>Caller: "Result<(), String>"
@@ -229,7 +246,7 @@ sequenceDiagram
 
 **图表来源**
 
-- [launch.rs:661-882](../../src-tauri/src/launch.rs#L661-L882)
+- [launch.rs:685-915](../../src-tauri/src/launch.rs#L685-L915)
 
 ## 关键组件详解
 
@@ -239,7 +256,7 @@ sequenceDiagram
 
 1. 发起 `GET` 请求；
 2. 状态码非 2xx 时区分：`4xx` 标记为 **Terminal**（终止重试），其他为 **Retryable**；
-3. 以 `part_path(&item.path)`（`<原文件名>.aurora.part`，保留原后缀）打开临时文件，必要时先 `create_dir_all(parent)`；
+3. 以 `part_path(&item.path)` 打开临时文件；
 4. 创建 `Sha1::new()`，逐块调用 `hasher.update(&chunk)` 并同时写入文件；
 5. 流结束后检查 `size` 与 `sha1`，任一不符则 `fs::remove_file(&part)` 删除残片并返回 `Retryable`；
 6. 全部通过后 `fs::rename` 原子落盘。
@@ -253,19 +270,20 @@ flowchart TD
     STATUS -->|否| DECIDE{"4xx 属于 (400..500)?"}
     DECIDE -->|是| TERM["DownloadFail::Terminal"]
     DECIDE -->|否| RET["DownloadFail::Retryable"]
-    STATUS -->|是| OPEN["File::create(part_path)"]
+    STATUS -->|是| PART["part = part_path(&item.path)<br/>create_dir_all(parent)"]
+    PART --> OPEN["File::create(part)"]
     OPEN --> LOOP["loop response.chunk()"]
     LOOP --> UPDATE["hasher.update(chunk)<br/>downloaded += len<br/>file.write_all"]
     UPDATE --> MORE{"chunk 为空?"}
     MORE -->|否| LOOP
     MORE -->|是| SIZECHK{"size > 0 && downloaded != size?"}
-    SIZECHK -->|是| DEL1["删除 part_path<br/>返回 Retryable"]
+    SIZECHK -->|是| DEL1["删除 part<br/>返回 Retryable"]
     SIZECHK -->|否| HASHCHK{"有期望 sha1?"}
     HASHCHK -->|是| CMP{"实际 == 期望?"}
-    CMP -->|否| DEL2["删除 part_path<br/>返回 Retryable"]
-    CMP -->|是| RENAME["fs::rename(part_path -> path)"]
+    CMP -->|否| DEL2["删除 part<br/>返回 Retryable"]
+    CMP -->|是| RENAME["fs::rename(part -> item.path)"]
     HASHCHK -->|否| RENAME
-    RENAME --> OK(["Ok(()))"])
+    RENAME --> OK(["Ok(())"])
     DEL1 --> RET
     DEL2 --> RET
     TERM --> FAIL(["上层继续换候选"])
@@ -273,12 +291,12 @@ flowchart TD
 
 **图表来源**
 
-- [launch.rs:680-730](../../src-tauri/src/launch.rs#L680-L730)
+- [launch.rs:697-732](../../src-tauri/src/launch.rs#L697-L732)
 
 **本节来源**
 
-- [launch.rs:680-730](../../src-tauri/src/launch.rs#L680-L730)
-- [launch.rs:661-730](../../src-tauri/src/launch.rs#L661-L730)
+- [launch.rs:697-732](../../src-tauri/src/launch.rs#L697-L732)
+- [launch.rs:667-732](../../src-tauri/src/launch.rs#L667-L732)
 
 ### 组件 B：五类条目的清单收集与时序
 
@@ -353,7 +371,7 @@ flowchart TD
 
 **本节来源**
 
-- [launch.rs:550-650](../../src-tauri/src/launch.rs#L550-L650)
+- [launch.rs:556-650](../../src-tauri/src/launch.rs#L556-L650)
 
 ### 组件 D：资源下载专用管线（resource_client / download_resource_with / try_download_resource）
 
@@ -535,7 +553,7 @@ flowchart TD
 
 **本节来源**
 
-- [launch.rs:680-730](../../src-tauri/src/launch.rs#L680-L730)
+- [launch.rs:697-732](../../src-tauri/src/launch.rs#L697-L732)
 - [lib.rs:1800-1920](../../src-tauri/src/lib.rs#L1800-L1920)
 
 ## 依赖关系分析
@@ -596,7 +614,7 @@ classDiagram
 
 **图表来源**
 
-- [launch.rs:200-206](../../src-tauri/src/launch.rs#L200-L206)
+- [launch.rs:206-211](../../src-tauri/src/launch.rs#L206-L211)
 - [launch.rs:187-206](../../src-tauri/src/launch.rs#L187-L206)
 - [packs.rs:38-62](../../src-tauri/src/packs.rs#L38-L62)
 - [lib.rs:1600-1615](../../src-tauri/src/lib.rs#L1600-L1615)
@@ -609,11 +627,13 @@ classDiagram
 | [packs.rs](../../src-tauri/src/packs.rs) | [lib.rs](../../src-tauri/src/lib.rs) | `http_client`、`read_instances`、`safe_filename`、`write_atomic`、`DOWNLOAD_ATTEMPTS` |
 | [lib.rs](../../src-tauri/src/lib.rs) | [launch.rs](../../src-tauri/src/launch.rs) | `DownloadFail`、`stream_response_body`、`download_bytes_retry` |
 | [launch.rs](../../src-tauri/src/launch.rs) | [lib.rs](../../src-tauri/src/lib.rs) | `hide_console`（JVM 启动） |
+| [runtime.rs](../../src-tauri/src/runtime.rs) | [launch.rs](../../src-tauri/src/launch.rs) | `DownloadItem`、`Pipeline`、`download_all`（启用并行下载计划） |
 
 **本节来源**
 
-- [launch.rs:1-900](../../src-tauri/src/launch.rs#L1-L900)
+- [launch.rs:1-915](../../src-tauri/src/launch.rs#L1-L915)
 - [packs.rs:1-6](../../src-tauri/src/packs.rs#L1-L6)
+- [runtime.rs:1-80](../../src-tauri/src/runtime.rs#L1-L80)
 - [lib.rs:1530-2000](../../src-tauri/src/lib.rs#L1530-L2000)
 
 ## 性能考量
@@ -656,7 +676,7 @@ classDiagram
 
 - [lib.rs:1599-1605](../../src-tauri/src/lib.rs#L1599-L1605)
 - [lib.rs:1725-1780](../../src-tauri/src/lib.rs#L1725-L1780)
-- [launch.rs:830-882](../../src-tauri/src/launch.rs#L830-L882)
+- [launch.rs:833-882](../../src-tauri/src/launch.rs#L833-L882)
 
 ### 校验不符（SHA-1 / SHA-512）
 
@@ -666,7 +686,7 @@ classDiagram
 
 **处理方式**：
 
-- 在 `try_download_stream` 中：发现不符则 `fs::remove_file(&part_path)` 删除残片，返回 `Retryable`，外层会继续换候选 URL；
+- 在 `try_download_stream` 中：发现不符则 `fs::remove_file(&part)` 删除残片，返回 `Retryable`，外层会继续换候选 URL；
 - 在 `download_pack_file` 中：先判 SHA-512（存在时），再判 SHA-1，不符则 `last_error` 并继续下一个地址；
 - 在资源管线 `try_download_resource` 中：`hash_ok` 判定失败会删除 part 并返回 `ResourceFail::Retryable("文件哈希校验失败")`；
 - 在 `download_resource_with` 的已存在剪短路径中，`resource_hash_matches` 通过 `hex_digest_file(path, sha512)` 区分 SHA-1 / SHA-512，任意一种匹配即认为可用。
@@ -706,7 +726,7 @@ classDiagram
 
 **本节来源**
 
-- [launch.rs:680-700](../../src-tauri/src/launch.rs#L680-L700)
+- [launch.rs:697-700](../../src-tauri/src/launch.rs#L697-L700)
 - [launch.rs:760-798](../../src-tauri/src/launch.rs#L760-L798)
 - [lib.rs:1725-1900](../../src-tauri/src/lib.rs#L1725-L1900)
 - [packs.rs:100-160](../../src-tauri/src/packs.rs#L100-L160)
@@ -760,7 +780,7 @@ flowchart TD
 
 **图表来源**
 
-- [launch.rs:661-882](../../src-tauri/src/launch.rs#L661-L882)
+- [launch.rs:685-915](../../src-tauri/src/launch.rs#L685-L915)
 
 ## 结论
 
@@ -772,6 +792,11 @@ Aurora Launcher 的下载子系统围绕 `DownloadItem` 这一个最小单元构
 - **可回退**：`candidates` 与资源管线的候选 URL 列表提供镜像/自建反代多地址回退，并在校验链上支持 SHA-512 优先、SHA-1 兜底；
 - **安全底线**：`download_pack_file` 使用白名单严格限定合法 host，`write_atomic` 保证无半成品落盘，新资源管线将安全上限提升到 2 GiB；
 - **体验细节**：`DOWNLOAD_ATTEMPTS` 控制重试上限，`friendly_download_error` 产出可读错误信息，`hide_console` 屏蔽子进程控制台输出。
+
+本次更新特别修正了两处与实现不一致的描述：
+
+1. **临时文件命名**：旧描述写的 `item.path.with_extension("aurora.part")` 已被 `part_path(&item.path)` 取代，其语义是“保留原后缀后拼接 `.aurora.part`”，即 `bin/java.exe` → `bin/java.exe.aurora.part`、`bin/java.dll` → `bin/java.dll.aurora.part`，避免同主名的 exe/dll 抢同一个临时文件并在 rename 时报 `os error 2`；
+2. **访问权限约定**：`DownloadItem` 已由 launch.rs 内部私有改为 `pub(crate) struct DownloadItem { ... }`，供 runtime.rs 直接使用，这是两者共享下载原语的契约变化；同时 `download_all` 也已提升为 `pub(crate)`，enable parallel download plan from runtime.rs。
 
 需要特别指出的是：下载实现已从通用的 `verified_bytes_streaming` + `download_bytes_retry` 演进为专用的 `resource_client` / `download_resource_with` / `try_download_resource` 管线，带来了更合理的连接/读空闲超时、已存在文件的大小+哈希快速跳过、以及基于 `.aurora.part` 与 `Range` 的断点续传。而传统的 `try_download_stream`（启动管线）目前仍未启用 Range 续传，续传能力主要由“重试 + 候选 URL 切换”承担；若未来需要同步该能力，可按 `try_download_resource` 的模式在 `try_download_stream` 中引入断点偏移与 `seek` 续写。
 
@@ -785,13 +810,14 @@ Aurora Launcher 的下载子系统围绕 `DownloadItem` 这一个最小单元构
 | `DownloadFail::Terminal` / `Retryable` | [launch.rs:640-645](../../src-tauri/src/launch.rs#L640-L645) | 区分确定性失败与可重试错误 |
 | `ResourceHash::None` / `Sha1` / `Sha512` | [lib.rs:1600-1615](../../src-tauri/src/lib.rs#L1600-L1615) | 资源管线哈希模式 |
 | `ResourceFail::Terminal` / `Retryable` | [lib.rs:1617-1629](../../src-tauri/src/lib.rs#L1617-L1629) | 资源管线失败分类 |
-| `concurrency = 16`（Native） | [launch.rs:830-845](../../src-tauri/src/launch.rs#L830-L845) | 原生管线默认并发度 |
+| `concurrency = 16`（Native） | [launch.rs:833-845](../../src-tauri/src/launch.rs#L833-L845) | 原生管线默认并发度 |
 | `MODRINTH_MIRROR_URL_CDN` | [lib.rs:1766](../../src-tauri/src/lib.rs#L1766) | 自建反代 base |
 | `resource_client` | [lib.rs:1565-1585](../../src-tauri/src/lib.rs#L1565-L1585) | 连接超时 15 s + 读空闲 30 s |
 | `download_resource_with` | [lib.rs:1640-1724](../../src-tauri/src/lib.rs#L1640-L1724) | 上限 2 GiB + 已存在复用 + 候选轮询 |
 | `try_download_resource` | [lib.rs:1726-1920](../../src-tauri/src/lib.rs#L1726-L1920) | Range 续传 + 双哈希 + 262 KiB 进度上报 |
 | `write_atomic(tmp -> rename)` | [lib.rs:1996-2000](../../src-tauri/src/lib.rs#L1996-L2000) | 原子落盘约定 |
-| `allowed_pack_host` | [packs.rs:104-113](../../src-tauri/src/packs.rs#L104-L113) | 白名单 host 检查 |
+| `allowed_pack_host` | [packs.rs:82-94](../../src-tauri/src/packs.rs#L82-L94) | 白名单 host 检查 |
+| `part_path(target)` | [launch.rs:689-695](../../src-tauri/src/launch.rs#L689-L695) | 保留原后缀的临时文件名 |
 
 ### 依赖声明摘要
 

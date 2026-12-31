@@ -11,6 +11,7 @@
 - [lib.rs](../../src-tauri/src/lib.rs)
 - [auth.rs](../../src-tauri/src/auth.rs)
 - [ai.rs](../../src-tauri/src/ai.rs)
+- [moddb.rs](../../src-tauri/src/moddb.rs)
 - [build.rs](../../src-tauri/build.rs)
 - [sign-windows.ps1](../../scripts/sign-windows.ps1)
 - [trust-codesign-cert.ps1](../../scripts/trust-codesign-cert.ps1)
@@ -34,7 +35,7 @@
 本章聚焦 Aurora Launcher 在 Tauri 2 下的“前端渲染进程 — Rust 后端”权限隔离模型，以及当前工程所采用的最小能力（Capabilities）策略。文档逐项解析：capabilities 白名单、内容安全策略（CSP）、自定义协议与 URL 访问、敏感数据落盘保护、Windows 代码签名与 Mojang MCE 应用审查，并给出常见“权限拒绝”问题的排障思路。目标是帮助开发者在不破坏安全边界的条件下正确扩展功能。
 
 ## 项目结构
-Aurora Launcher 使用双仓结构：前端由 Vite + TypeScript 构建产物放置于 `dist`，Rust 后端位于 `src-tauri`。安全相关的核心配置集中在 `src-tauri/capabilities/default.json` 与 `src-tauri/tauri.conf.json`，而实际的数据落地与系统级加密逻辑则在 Rust 侧实现。
+Aurora Launcher 使用双仓结构：前端由 Vite + TypeScript 构建产物放置于 `dist`，Rust 后端位于 `src-tauri`。安全相关的核心配置集中在 `src-tauri/capabilities/default.json` 与 `src-tauri/tauri.conf.json`，而实际的数据落地与系统级加密逻辑则在 Rust 侧实现。Tauri 后端还承担凭据处理与安全边界职责，并由 `build.rs` 在编译期注入模组中文名数据库的 ECDSA 公钥与 URL 表。
 
 ```mermaid
 graph TB
@@ -52,6 +53,8 @@ graph TB
         LIB["lib.rs"]
         AUTH["auth.rs"]
         AI["ai.rs"]
+        MODDB["moddb.rs<br/>MC 百科全书名索引"]
+        BR["build.rs<br/>ECDSA 公钥 / URL 表注入"]
     end
     subgraph "系统能力"
         DPAPI["Windows DPAPI<br/>CryptProtectData / CryptUnprotectData"]
@@ -66,6 +69,8 @@ graph TB
     MAIN --> LIB
     LIB --> AUTH
     LIB --> AI
+    LIB --> MODDB
+    BR --> MODDB
     AUTH --> DPAPI
     LIB --> DPAPI
     LIB --> OPENER
@@ -76,7 +81,7 @@ graph TB
 
 - [default.json:1-7](../../src-tauri/capabilities/default.json#L1-L7)
 - [tauri.conf.json:1-49](../../src-tauri/tauri.conf.json#L1-L49)
-- [Cargo.toml:1-37](../../src-tauri/Cargo.toml#L1-L37)
+- [Cargo.toml:1-38](../../src-tauri/Cargo.toml#L1-L38)
 - [main.rs:1-66](../../src-tauri/src/main.rs#L1-L66)
 - [lib.rs:4490-4597](../../src-tauri/src/lib.rs#L4490-L4597)
 
@@ -92,11 +97,11 @@ graph TB
 2. **运行时 capability 白名单**：`capabilities/default.json` 将能力绑定到 `identifier: default`，并把 `windows` 数组限制在 `["main"]`，只授予 `core:default`、`core:event:default`、`opener:default` 三项能力。
 3. **浏览器端约束**：`tauri.conf.json` 中的 `app.security.csp` 用 `default-src 'self'` + 白名单子指令关闭一切非必要外发。
 
-这三层共同构成“前端只能看到被显式放行的通道”，任何未在白名单中的能力对前端渲染进程默认不可见。
+这三层共同构成“前端只能看到被显式放行的通道”，任何未在白名单中的能力对前端渲染进程默认不可见。此外，`build.rs` 在编译期把模组中文名数据库的 ECDSA 公钥与 URL 表编译进二进制，使运行期无需从远端信任加载校验素材，进一步强化了下载链路的安全性。
 
 **节内引用来源**
 
-- [Cargo.toml:1-37](../../src-tauri/Cargo.toml#L1-L37)
+- [Cargo.toml:1-38](../../src-tauri/Cargo.toml#L1-L38)
 - [default.json:1-7](../../src-tauri/capabilities/default.json#L1-L7)
 - [tauri.conf.json:1-49](../../src-tauri/tauri.conf.json#L1-L49)
 
@@ -109,6 +114,7 @@ sequenceDiagram
     participant Tauri as "Tauri IPC 层<br/>tauri::Builder"
     participant Cmd as "Rust 命令<br/>#[tauri::command]"
     participant Sec as "安全层<br/>dpapi_encrypt/decrypt"
+    participant ModDB as "模组中文名数据库<br/>moddb.rs"
     participant FS as "本地磁盘<br/>data_dir/settings.json"
     participant Sys as "系统能力<br/>Windows DPAPI / opener"
 
@@ -119,6 +125,8 @@ sequenceDiagram
     Sec->>Sys: CryptProtectData / CryptUnprotectData
     Sys-->>Sec: 返回受系统用户上下文保护的密文
     Sec-->>FS: 以密文回写
+    Cmd->>ModDB: 查询模组中文索引与签名材料
+    ModDB-->>Cmd: 脱敏结果（不含 key）
     Cmd-->>Tauri: 序列化后的视图对象（不含明文）
     Tauri-->>UI: 响应
 ```
@@ -194,7 +202,7 @@ sequenceDiagram
 
 **节内引用来源**
 
-- [Cargo.toml:29-37](../../src-tauri/Cargo.toml#L29-L37)
+- [Cargo.toml:29-38](../../src-tauri/Cargo.toml#L29-L38)
 - [tauri.conf.json:5-11](../../src-tauri/tauri.conf.json#L5-L11)
 - [tauri.conf.json:22-26](../../src-tauri/tauri.conf.json#L22-L26)
 
@@ -253,7 +261,7 @@ flowchart TD
 - `scripts/trust-codesign-cert.ps1` 要求管理员权限，将证书的公钥导入 `LocalMachine\Root` 与 `LocalMachine\TrustedPublisher` 存储，可用于在 CI Runner 或测试机上让自签名包被视为可信发布者。
 - `.github/workflows/build-windows.yml` 在发布阶段以可选方式读取 `WINDOWS_CERT_PFX_BASE64` 与 `WINDOWS_CERT_PASSWORD` 进行签名，未配置则跳过，确保未签名制品也能产出（便于内部验证），但公开发布务必启用。
 
-**Mojang MCE 应用审查**
+**Mojang MCE 应用审核**
 
 - `docs/mce-review-application.md` 说明了 Aurora 自有 Azure 公共客户端 `Client ID` 已通过 Mojang Enforcement 白名单审核；文档还明确了**不能复用他人 Client ID**、申请时的应用类型/平台/权限配置要点，以及 `login_with_xbox` 返回 `Invalid app registration` 的典型原因。
 - 合规约束直接作用于安全边界：Mojang 的审批绑定具体 `AppID`，意味着“应用身份 — Client ID — 站点/隐私页”是一体三要素。更换 AppID 必须重新走审核，不能在发行版中硬编码未过审的 ID 或冒充他人的应用。
@@ -313,6 +321,8 @@ graph LR
     CORE --> CMD["Rust #[tauri::command]"]
     CMD --> AUTH["auth.rs<br/>refresh_token_enc"]
     CMD --> AI["ai.rs<br/>ai_key"]
+    CMD --> MODDB["moddb.rs<br/>模组中文名索引 / 签名校验"]
+    BUILD["build.rs"] --> MODDB
     AUTH --> DPAPI["Windows DPAPI"]
     AI --> DPAPI
     CMD --> OPENER["tauri-plugin-opener"]
@@ -362,4 +372,4 @@ graph LR
 - [mce-review-application.md:88-108](../../docs/mce-review-application.md#L88-L108)
 
 ## 结论
-Aurora Launcher 在 Tauri 2 下采用了“三层最小权限”设计：编译期 `Cargo.toml` 只开启必要的 `custom-protocol`；运行时 `capabilities/default.json` 以 `identifier` + `windows: ["main"]` 精确划定能力边界，仅授予 `core:default`、`core:event:default`、`opener:default`；浏览器层则通过严格的 CSP 阻止外部脚本注入。与此同时，所有敏感数据（刷新令牌、Secret、CurseForge Key、AI Key）均在 Rust 侧通过 Windows DPAPI 加密落盘，前端只能收到脱敏视图或布尔标记。再加上 Windows 代码签名与 Mojang MCE 应用审查的外部约束，整体形成了一个从“编译期 → 运行时 → 浏览器 → 系统凭据 → 分发渠道”的全链路安全边界。未来新增功能时，应始终遵循同一原则：先在 `capabilities/` 中声明必要能力，再考虑配置项，最后才评估是否放宽 CSP，绝不反过来操作。
+Aurora Launcher 在 Tauri 2 下采用了“三层最小权限”设计：编译期 `Cargo.toml` 只开启必要的 `custom-protocol`；运行时 `capabilities/default.json` 以 `identifier` + `windows: ["main"]` 精确划定能力边界，仅授予 `core:default`、`core:event:default`、`opener:default`；浏览器层则通过严格的 CSP 阻止外部脚本注入。与此同时，所有敏感数据（刷新令牌、Secret、CurseForge Key、AI Key）均在 Rust 侧通过 Windows DPAPI 加密落盘，前端只能收到脱敏视图或布尔标记。除此之外，Tauri 后端承担凭据处理与安全边界职责，`build.rs` 在编译期把模组中文名数据库的 ECDSA 公钥与 URL 表注入二进制，进一步收敛信任锚。再加上 Windows 代码签名与 Mojang MCE 应用审查的外部约束，整体形成了一个从“编译期 → 运行时 → 浏览器 → 系统凭据 → 分发渠道”的全链路安全边界。未来新增功能时，应始终遵循同一原则：先在 `capabilities/` 中声明必要能力，再考虑配置项，最后才评估是否放宽 CSP，绝不反过来操作。

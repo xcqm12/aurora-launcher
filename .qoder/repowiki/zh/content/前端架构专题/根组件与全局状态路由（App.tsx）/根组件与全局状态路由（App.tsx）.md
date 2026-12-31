@@ -5,6 +5,7 @@
 - [src/App.tsx](file://src/App.tsx)
 - [src/api.ts](file://src/api.ts)
 - [src/main.tsx](file://src/main.tsx)
+- [src/styles.css](file://src/styles.css)
 - [package.json](file://package.json)
 - [README.md](file://README.md)
 </cite>
@@ -15,34 +16,36 @@
 2. [项目结构](#项目结构)
 3. [核心类型与常量入口](#核心类型与常量入口)
 4. [根组件 `App` 的整体职责](#根组件-app-的整体职责)
-5. [路由：`View` 条件渲染与函数式切换](#路由view-条件渲染与函数式切换)
-6. [全局 UI State 组织方式](#全局-ui-state-组织方式)
-7. [`useEffect` 初始化流程与 Tauri 事件监听](#useeffect-初始化流程与-tauri-事件监听)
-8. [图标库 `lucide-react` 的使用约定](#图标库-lucide-react-的使用约定)
-9. [与 `./api` 的契约关系](#与-api-的契约关系)
-10. [后端调用、事件回调与 `setState` 刷新模式](#后端调用事件回调与setstate-刷新模式)
-11. [按功能划分的子组件边界建议](#按功能划分的子组件边界建议)
-12. [重构定位清单](#重构定位清单)
-13. [常见问题与排查建议](#常见问题与排查建议)
-14. [结论](#结论)
+5. [导航结构与视图布局：横屏页眉、七项顶级入口与桌面最小宽度条件](#导航结构与视图布局横屏页眉七项顶级入口与桌面最小宽度条件)
+6. [路由：`View` 条件渲染与函数式切换](#路由view-条件渲染与函数式切换)
+7. [全局 UI State 组织方式](#全局-ui-state-组织方式)
+8. [`useEffect` 初始化流程与 Tauri 事件监听](#useeffect-初始化流程与-tauri-事件监听)
+9. [图标库 `lucide-react` 的使用约定](#图标库-lucide-react-的使用约定)
+10. [与 `./api` 的契约关系](#与-api-的契约关系)
+11. [后端调用、事件回调与 `setState` 刷新模式](#后端调用事件回调与setstate-刷新模式)
+12. [按功能划分的子组件边界建议](#按功能划分的子组件边界建议)
+13. [重构定位清单](#重构定位清单)
+14. [常见问题与排查建议](#常见问题与排查建议)
+15. [结论](#结论)
 
 ---
 
 ## 文档目的与定位
 
-Aurora Launcher 的前端采用 Tauri 2 + React 19 架构，`main.tsx` 直接挂载一个单根组件 `App`；`src/App.tsx` 同时承担应用外壳、侧边栏导航、视图路由、全局设置、账户管理、实例管理、资源下载进度、联机状态、更新检查等多个业务域的职责。
+Aurora Launcher 的前端采用 Tauri 2 + React 19 架构，[main.tsx](file://src/main.tsx) 直接挂载一个单根组件 `App`；[App.tsx](file://src/App.tsx) 同时承担应用外壳、侧边栏导航、视图路由、全局设置、账户管理、实例管理、资源下载进度、联机状态、更新检查等多个业务域的职责。
 
-本文面向两种读者：
+当前该组件已膨胀到约 7713 行，远超“单一页面”合理规模，因此本文不仅记录现有结构，还给出可操作的拆分建议。更新后的内容重点说明以下变化：
 
-- **前端维护者**：需要知道哪些逻辑应拆出独立文件、哪个方法负责哪类操作、如何安全替换或扩展 `render()` 分支。
-- **跨语言开发者**：在不熟悉该仓库的前提下，也能理解 `View`、`invoke()`、Tauri 事件、`AppSettings`、`Instance` 之间的关系。
-
-文件当前约 5901 行，说明它已经明显超出“单一页面”的合理规模。因此本文不仅记录现有结构，还给出可操作的拆分建议。
+- 移动端导航由原侧栏全部条目精简为七个顶级入口（总览 / 资源 / 安装包），资源细分类改在页面内的 chip 行承接。
+- 桌面端 `body` 的 `min-width: 1080px` 仅构成整体宽度约束，而 `@media (max-width: 1079px)` 内的“手机布局”才真正解除这一约束并进入纵向流式；横屏则由单独的 `@media (max-width: 1079px) and (orientation: landscape)` 把侧栏收回到左栏 196px。
+- 这些是 Android WebView 与窗口尺寸共同作用的结果，不是单纯的 CSS hack。
 
 **章节来源**
 
 - [src/main.tsx:1-10](file://src/main.tsx#L1-L10)
-- [src/App.tsx:1-100](file://src/App.tsx#L1-L100)
+- [src/App.tsx:1-200](file://src/App.tsx#L1-L200)
+- [src/styles.css:62-76](file://src/styles.css#L62-L76)
+- [src/styles.css:3240-3469](file://src/styles.css#L3240-L3469)
 
 ---
 
@@ -70,7 +73,7 @@ graph TB
 | --- | --- | --- |
 | HTML 容器 | 提供根 DOM 节点 | [index.html](file://index.html) |
 | 运行时入口 | 创建 React 根并加载主组件 | [src/main.tsx](file://src/main.tsx) |
-| 样式 | 主题、布局、动画 | [src/styles.css](file://src/styles.css) |
+| 样式 | 主题、布局、动画、响应式断点 | [src/styles.css](file://src/styles.css) |
 | 应用壳与业务根 | 路由、全局状态、后端通信 | [src/App.tsx](file://src/App.tsx) |
 | TypeScript 类型与 API 包装 | 向后端导出类型、集中 `invoke()` 调用 | [src/api.ts](file://src/api.ts) |
 | 依赖声明 | React、Tauri、Lucide、Vite、TypeScript | [package.json](file://package.json) |
@@ -163,6 +166,106 @@ flowchart TD
 
 ---
 
+## 导航结构与视图布局：横屏页眉、七项顶级入口与桌面最小宽度条件
+
+### 为什么需要三套布局逻辑
+
+Aurora Launcher 会在两种完全不同的环境下运行：
+
+- **桌面版**：浏览器或 Tauri 窗口足够宽，左侧固定侧栏 + 右侧滚动的双栏布局最清晰。
+- **Android APK（窄窗口）**：默认竖屏高度有限，横向可用像素也常被系统导航条占用；转为横屏后整屏只有三百多 CSS 像素高，如果仍让内容排在整个视口下方，要滚动两屏才能摸到“设置”。
+
+因此 `styles.css` 中不存在“用一套 media query 解决所有问题”的方案，而是分层处理。
+
+### 桌面版的最小宽度条件
+
+根样式中 `html/body/#root` 统一 `height: 100%`，随后 `body` 设定 `min-width: 1080px` 与 `overflow: hidden`。这构成一个硬性的设计基准：桌面布局以 1080 CSS px 为准，低于这个宽度会出现水平滚动，说明这不是预期的桌面窗口大小。
+
+### 窄屏（竖屏）纵向流式布局
+
+`@media (max-width: 1079px)` 是“手机端/窄窗口”的入口：
+
+| 规则 | 行为 |
+| --- | --- |
+| `body` | `min-width: 0`、`overflow: auto` |
+| `.app-shell` | `flex-direction: column`、`height: auto` |
+| `.sidebar` | `width: 100%`、`border-right: none`、`border-bottom` 分隔 |
+| `.nav-mobile` | `display: grid` |
+| `.nav-sub` | `display: none` |
+| `.kind-tabs` | `display: flex` |
+| `.main-content` | `height: auto`、`padding: 16px 14px 90px` |
+| 所有网格类 | 恢复 `grid-template-columns: 1fr` |
+| `.modal.wide.manager-modal` | `width: 100vw`，遮罩不右推 |
+
+也就是说，窄屏下侧栏整条铺满、正文堆在它下面，资源分类和加载器分组被隐藏，改为由页面内的 chip 行承接。
+
+### 横屏布局决策
+
+在同一个 1079px 断点上叠加 `(orientation: landscape)`，得到 `@media (max-width: 1079px) and (orientation: landscape)`：
+
+| 规则 | 行为 |
+| --- | --- |
+| `body` | `overflow: hidden`（禁止整个页面横向滚出屏幕） |
+| `.app-shell` | 恢复 `flex-direction: row`、`height: 100vh/100dvh` |
+| `.sidebar` | `flex: none; width: 196px`，四边按 `env(safe-area-inset-*)` 留安全区 |
+| `.brand-copy small` | 字号回落到 9px |
+| `.main-content` | 固定到 `100vh/100dvh` 并 `overflow-y: auto` |
+| `.topbar h1` | 缩小字体，留出更多行数给正文 |
+| `.side-section`、`.side-button` | 减小间距与按钮高度至 34px |
+| 所有网格类 | 恢复 `repeat(2, minmax(0, 1fr))` |
+| `.modal`、`.modal.wide` | 改为 `min(92vw, 720px)` 居中对齐，不再撑满全高 |
+
+注意此处使用的是 `width: 196px` 而非媒体查询内定义的新变量——横屏侧栏宽度是写死的 196px。
+
+### 七项顶级入口
+
+在 JSX 中，侧栏顶部有一段注释明确指出：手机侧栏只保留七个顶级入口，参考 FCL 的 `left_menu`；桌面端的 6 个资源类目 + 9 个加载器在 360 CSS px 的横屏里要滚两屏才摸到“设置”，因此这些细分类交由页面内 chip 行承接，`nav-sub` 在桌面端显示，而在 `@media (max-width: 1079px)` 中被隐藏。
+
+| 顶级入口 | `view` 值 | 图标 |
+| --- | --- | --- |
+| 总览 | `home` | `Sparkles` |
+| 资源 | `browse` | `FolderOpen` |
+| 安装包 | `loaders` | `Download` |
+
+其余四个入口仍然位于 `.nav-sub` 下，分别是“游戏实例”（`instances`）、“音乐舱”（`music`）、“更新内容”（`changelog`）、“设置”（`settings`）。
+
+侧栏底部还有一个 `.account-card`，点击会进入实例页，显示当前实例名称、Minecraft 版本与加载器缩写。
+
+### 与 `main.tsx` 的组合关系
+
+```mermaid
+flowchart LR
+    Root["index.html"] --> AppShell["div.app-shell<br/>Flex 容器"]
+    AppShell --> SideBar["aside.sidebar"]
+    AppShell --> Main["main.main-content"]
+    Main --> Header["header.topbar<br/>eyebrow + titles[view]"]
+    Main --> ViewRoute{"条件渲染"}
+    ViewRoute -->|"home"| PageHome["Home"]
+    ViewRoute -->|"browse"| PageBrowse["Browse"]
+    ViewRoute -->|"instances"| PageInstances["Instances"]
+    ViewRoute -->|"loaders"| PageLoaders["Loaders"]
+    ViewRoute -->|"settings"| PageSettings["SettingsPage"]
+    ViewRoute -->|"changelog"| PageChangelog["ChangelogPage"]
+    ViewRoute -->|"music"| PageMusic["MusicDeck"]
+```
+
+**图表来源**
+
+- [src/App.tsx:400-580](file://src/App.tsx#L400-L580)
+- [src/App.tsx:700-760](file://src/App.tsx#L700-L760)
+
+### 本段对旧文档的影响
+
+旧文档提到 `nav-mobile`、`nav-sub` 等概念，但没有说明它们是“七项顶级入口 + 页面内 chip”的实现手段；也没有说明横屏是把侧栏收回左栏、正文走右侧独立滚动。本次更新补充了这两个机制与 1079px / landscape 断点的关系，并把 `1080px` 的作用范围限定为桌面版设计基准，而不是全局生效。
+
+**章节来源**
+
+- [src/App.tsx:400-580](file://src/App.tsx#L400-L580)
+- [src/styles.css:62-76](file://src/styles.css#L62-L76)
+- [src/styles.css:3240-3469](file://src/styles.css#L3240-L3469)
+
+---
+
 ## 路由：`View` 条件渲染与函数式切换
 
 ### 现有实现
@@ -173,7 +276,7 @@ flowchart TD
 | --- | --- |
 | 点击资源分类按钮 | `kind`、`view` |
 | 点击加载器入口 | `loaderFocus`、`view` |
-| 点击管理项：实例/音乐/更新/设置 | `view` |
+| 点击顶栏实例下拉中的实例 | `activeId` |
 | 顶栏搜索或详情跳转 | `kind`、`view` |
 | 新建成功 | `activeId`、`view` |
 
@@ -346,7 +449,7 @@ sequenceDiagram
 
 ### 导入方式
 
-`App.tsx` 一次性导入了数十个 Lucide 图标，包括 `Boxes`、`Download`、`Settings2`、`Moon`、`Sun`、`Trash2`、`EyeOff`、`Wrench`、`Music2`、`ScrollText`、`Gamepad2`、`Flame` 等。这意味着所有图标都来自 `lucide-react` 的同名命名导出。
+`App.tsx` 一次性导入了数十个 Lucide 图标，包括 `ArrowUpCircle`、`Boxes`、`Download`、`Settings2`、`Moon`、`Sun`、`Trash2`、`EyeOff`、`Wrench`、`Music2`、`ScrollText`、`Gamepad2`、`Flame`、`FolderOpen`、`Database`、`Layers3`、`PackageOpen`、`Globe2`、`Sparkles`、`Search`、`Brush`、`Check`、`ChevronRight`、`Clock`、`ExternalLink`、`Eye`、`Feather`、`FileText`、`Heart`、`History`、`Image`、`LoaderCircle`、`MapIcon`、`Monitor`、`Play`、`Plus`、`RefreshCw`、`RotateCcw`、`ServerIcon`、`Share2`、`ShieldCheck`、`X` 等。这意味着所有图标都来自 `lucide-react` 的同名命名导出。
 
 ### `Icon` 类型约束
 
@@ -407,6 +510,9 @@ type Icon = typeof Boxes;
 | 联机模型 | `MpStatus` | EasyTier 房间、虚拟 IP、连接数 |
 | 元数据 | `CurseForgeFile`、`ResourceVersion`、`ResourceFile`、`DependencyInfo` | CurseForge 与 Modrinth 文件信息 |
 | 媒体模型 | `MusicTrack`、`LyricsResult`、`PlaylistTrack`、`RemotePlaylist`、`SavedPlaylist` | 音乐舱所需模型 |
+| Android | `AndroidRuntimeStatus`、`AndroidBootReport`、`AndroidBootError`、`AndroidRuntimeSelftest` | Android 运行时自检 |
+| 兼容性报告 | `CompatOutcome`、`CompatReport`、`CompatMod`、`ConfigAdjust`、`ModUpdateEntry`、`ModUpdateReport` | 兼容性与模组更新摘要 |
+| 运行时 | `RuntimeOverview`、`RuntimeProgressEvent`、`WorldSnapshot` | 运行环境与存档快照 |
 
 类型与实现分离的做法降低了 `App.tsx` 直接依赖 `invoke()` 的细节暴露面。
 
@@ -590,7 +696,7 @@ graph LR
 
 **章节来源**
 
-- [src/App.tsx:4100-4250](file://src/App.tsx#L4100-L4250)
+- [src/App.tsx:4100-4250](file://src/App.tsx#L4100-4250)
 
 ---
 
@@ -623,7 +729,7 @@ graph LR
 
 ### 分层拆分顺序建议
 
-建议不要一次性迁移 5901 行代码，而是按“先稳定、后解耦”的顺序：
+建议不要一次性迁移 7713 行代码，而是按“先稳定、后解耦”的顺序：
 
 1. 第一批：`Sidebar`、`Topbar`、`MultiplayerCard`、`LoaderProgressLine`、`useLoaderProgress`。它们相对自洽且当前已接近独立组件形态。
 2. 第二批：`Home`、`Instances`、`CreateInstance`、`LogPanel`。这些组件已接收较多 props，适合抽取。
@@ -670,6 +776,7 @@ graph LR
 | 账号登录 | `loginLittleskin`、`finishLittleskin`、`startMsLogin`、`pollMsLogin` | `App` | 应抽出认证工作流 |
 | 更新检查 | `runUpdateCheck`、`downloadUpdateAsset` | `App` | 事件与下载状态耦合 |
 | 实用工具 | `formatBytes`、`formatDate`、`sortOptions`、`formatNumber` | `App` | 建议移到 `src/utils` |
+| 布局断点 | `min-width: 1080px`、`@media (max-width: 1079px)`、`landscape` | `src/styles.css` | 不要在此组件内新增窗口尺寸判断 |
 
 **章节来源**
 
@@ -677,6 +784,7 @@ graph LR
 - [src/App.tsx:201-701](file://src/App.tsx#L201-L701)
 - [src/App.tsx:1500-1780](file://src/App.tsx#L1500-L1780)
 - [src/App.tsx:3601-4441](file://src/App.tsx#L3601-L4441)
+- [src/styles.css:62-76](file://src/styles.css#L62-L76)
 
 ---
 
@@ -690,6 +798,14 @@ graph LR
 - 页面内部的返回导航；
 - `titles` 映射是否包含新键；
 - 条件渲染分支是否新增。
+
+### 为什么手机上“设置”很难找到
+
+因为 `@media (max-width: 1079px)` 下 `nav-sub` 被设置为 `display: none`，原侧栏的全部分类只在桌面端显示。如果希望某项始终出现在七项顶级入口中，需要同时修改 JSX 中的 `nav-mobile` 片段与视觉层级，而不能只加一个新的 `SideButton`。反之，如果把常用入口移进 `nav-sub`，就会在手机横屏消失。
+
+### 为什么横屏后侧栏变窄、标题变小
+
+这是 `@media (max-width: 1079px) and (orientation: landscape)` 的行为：侧栏固定 196px，`.topbar h1` 字号降至 21px，`.brand-copy small` 降至 9px，`.side-button` 高度降至 34px。这些值是为了在只有三百多 CSS 像素高的横屏中挤出更多内容。若某次横屏适配调整破坏了 `safe-area-inset-*` 安全区，品牌文字或按钮可能被刘海与底部导航条遮挡。
 
 ### 为什么登录后实例或账户没有更新
 
@@ -705,17 +821,22 @@ graph LR
 
 ### 为什么主题切换后颜色不符合预期
 
-主题是先在 `resolveTheme` 内计算，再写入 `data-theme`，最后同步 `meta theme-color`。如果 CSS 变量未正确挂在 `:root` 或 `[data-theme="dark/light"]`，主题切换看起来无效果。建议先确认 HTML 根节点属性，再排查样式。
+主题是先在 `resolveTheme` 内计算，再写入 `data-theme`，最后同步 `meta theme-color`。如果 CSS 变量未正确挂在 `:root` 或 `[data-theme="light"]`，主题切换看起来无效果。建议先确认 HTML 根节点属性，再排查样式。
 
 ### 为什么某些请求失败只显示一条提示
 
 `App` 使用 `notice` 作为通用错误提示。当多个异步调用并发失败时，可能互相覆盖。未来建议改为消息队列，并按来源区分提示。
+
+### 为什么窄屏下 modal 被右边缘截掉
+
+`@media (max-width: 1079px)` 中针对 `.modal.wide.manager-modal` 专门写了 `width: 100vw`。旧版文档曾误以为 selector 特异性导致 100vw 不生效；当前代码已通过 `.modal.wide.manager-modal` 三重 class 选择器修正，并把 `body.overflow-x` 设为 hidden，使遮罩不再横向推动面板。
 
 **章节来源**
 
 - [src/App.tsx:220-320](file://src/App.tsx#L220-L320)
 - [src/App.tsx:1500-1600](file://src/App.tsx#L1500-L1600)
 - [src/App.tsx:3601-3700](file://src/App.tsx#L3601-L3700)
+- [src/styles.css:3240-3469](file://src/styles.css#L3240-L3469)
 
 ---
 
@@ -729,18 +850,30 @@ graph LR
 4. **后端通信层**：`api.ts` 的 `invoke()` 调用、`listen()` 订阅、`setState` 刷新。
 5. **页面与弹窗层**：`Home`、`Browse`、`Instances`、`Loaders`、`SettingsPage`、`ChangelogPage`、`MusicDeck`、`InstanceManager`、`CreateInstance` 等。
 
+响应式布局不在 App 中实现，而是在 `styles.css` 中以三层组合：
+
+- 桌面基准：`body { min-width: 1080px }`。
+- 竖屏/窄窗口：`@media (max-width: 1079px)`，侧栏全宽纵向排列，隐藏 `nav-sub`，由页面内 chip 承接资源分类。
+- 横屏：`@media (max-width: 1079px) and (orientation: landscape)`，侧栏收回 196px 左栏，正文右侧独立滚动，modal 回归居中对话框。
+
 推荐的后续演进顺序是：
 
 - 先把图标常量、工具函数、`useLoaderProgress`、`MultiplayerCard` 等相对独立的单元移出。
 - 再把设置页、实例管理、文件内容面板、浏览页、音乐舱依次拆成文件或目录。
 - 最后考虑把根级 `view`、`instances`、`settings` 抽离为 Context、Zustand store 或轻量状态模块，使 `App` 回归为“应用装配器”，而不是“应用大脑”。
 
-在完成上述步骤之前，最稳妥的维护策略是：**任何修改前先确认三类关联点——`View` 类型、`title` 映射、条件渲染分支**，并确保所有持久化变更都有对应的刷新调用。
+在完成上述步骤之前，最稳妥的维护策略是：
+
+- 修改导航时，同时检查 `View` 类型、`title` 映射、条件渲染分支与 `.nav-mobile` / `.nav-sub` 两组 class 是否都需要调整；
+- 修改布局时，不要在组件内新增窗口尺寸判断，统一放到 `src/styles.css` 的媒体查询里；
+- 所有持久化变更后，确认有对应的 `refreshInstances` / `loadAccounts` 等刷新调用。
 
 **章节来源**
 
 - [src/main.tsx:1-10](file://src/main.tsx#L1-L10)
 - [src/App.tsx:201-701](file://src/App.tsx#L201-L701)
 - [src/App.tsx:3601-4441](file://src/App.tsx#L3601-L4441)
+- [src/styles.css:62-76](file://src/styles.css#L62-L76)
+- [src/styles.css:3240-3469](file://src/styles.css#L3240-L3469)
 - [package.json:1-30](file://package.json#L1-L30)
 - [README.md:1-60](file://README.md#L1-L60)

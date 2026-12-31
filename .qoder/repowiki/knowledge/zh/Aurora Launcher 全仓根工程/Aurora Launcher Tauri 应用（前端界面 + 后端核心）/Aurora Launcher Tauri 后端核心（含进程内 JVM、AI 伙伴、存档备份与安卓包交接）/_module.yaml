@@ -1,6 +1,6 @@
 schema_version: 1
 module_path: launcher_app/backend_core
-title: Aurora Launcher Tauri 后端核心
+title: Aurora Launcher Tauri 后端核心（含进程内 JVM、AI 伙伴、存档备份与安卓包交接）
 scope:
     - src-tauri/src/
 source_files: []
@@ -17,16 +17,16 @@ kk_ordinal: 1
 kk_cards:
     architecture_design:
         id: 54fb8262-3576-4734-b687-2198ed0ea993
-        title: Aurora Launcher Tauri 后端核心
+        title: Aurora Launcher Tauri 后端核心（含进程内 JVM、AI 伙伴、存档备份与安卓包交接）
     coding_conventions:
         id: 8d974515-be19-41a4-b413-5be2b96ff138
-        title: Aurora Launcher Tauri 后端核心
+        title: Aurora Launcher Tauri 后端核心（含进程内 JVM、AI 伙伴、存档备份与安卓包交接）
     overview:
         id: 8b8c744b-cde7-402b-bec1-52cfc8ce4ac3
-        title: Aurora Launcher Tauri 后端核心
+        title: Aurora Launcher Tauri 后端核心（含进程内 JVM、AI 伙伴、存档备份与安卓包交接）
     tech_stack:
         id: 47e4ecc9-d19a-4870-81e3-9c665bfa9131
-        title: Aurora Launcher Tauri 后端核心
+        title: Aurora Launcher Tauri 后端核心（含进程内 JVM、AI 伙伴、存档备份与安卓包交接）
     unique_setup_and_commands:
         id: a735af77-5708-4ec7-841d-3b54d7fe065a
-        title: Aurora Launcher Tauri 后端核心
+        title: Aurora Launcher Tauri 后端核心（含进程内 JVM、AI 伙伴、存档备份与安卓包交接）

@@ -309,16 +309,18 @@ flowchart TD
 | 4 | `https://cdn.jsdelivr.net/gh/xcqm12/aurora-launcher@v0.7.5/moddb/moddb.json.gz` | jsDelivr 仓库快照（固定 tag） |
 | 5 | `https://github.com/xcqm12/aurora-launcher/releases/download/v0.7.2/moddb.json.gz` | GitHub Release 离线快照 |
 
-第五个仍是 `v0.7.2` 分支（历史残留），实际推荐迁移到与源码一致的 tag；第四、五项都是静态快照，本身不提供 `.sig`。
+第一至第三个地址对应自建同步服务及其镜像，第四个是 jsDelivr 以 `@v0.7.5` tag 锁定的提交快照（不是分支引用），第五个是历史残留的 GitHub Releases 归档。
 
 把地址改成全部 HTTPS 是有意的安全决策：这段注释明确指出，这份库决定「中文名 → 哪个模组」，中间人改内容就能把用户导向同名恶意模组，明文 HTTP 源会让后面的验签机制白做。
+
+把 jsDelivr 的引用从 `@main` 改为固定 `@v0.7.5` 同样是为了避免风险：jsDelivr 对分支引用会缓存数天，数据库更新后容易出现「旧 .gz + 新 .sig」组合，导致验签失败。固定 tag 指向的是打包好的提交，`.gz` 与源码版本一起升级，永远保持一致。注意，第四、五项都是静态快照本身不提供 `.sig`，属于「取不到签名就作为兜底候选」的处理面。
 
 ### 签名公钥与体积上限
 
 | 常量 | 值 | 作用 |
 | --- | --- | --- |
 | `MODDB_SIGN_PUBKEY_B64` | base64 编码的 SPKI DER | 对应 ECDSA P‑256 / SHA‑256 公钥，私钥只在 45 的 `/root/moddb-sign.key` |
-| `MODDB_MAX_SIG` | 4096 字节 | 挡住灌入的异常 `.sig` 包 |
+| `MODDB_MAX_SIG` | 4096 字节 | 挡住灌入的异常 `.sig` 包（DER 编码的 P‑256 签名约 72 字节，留足余量） |
 | `MODDB_MAX_DECOMPRESSED` | 64 MB | 挡住 gzip 炸弹 |
 | `MODDB_MAX_DOWNLOAD` | 32 MB | 限制压缩态下载体积 |
 | `MODDB_MAX_ENTRIES` | 200 000 | 条目数超限则拒绝入库 |
@@ -344,7 +346,7 @@ flowchart TD
    - 取签名报错 → 同样作为 `unsigned` 候选处理（攻击者可以让 `.sig` 请求失败返回 404，此时断掉反而会把可用数据丢掉）。
 3. 循环结束后，如果收集到至少一个 `unsigned` 条目就返回 `Ok((bytes, false))`，否则返回 `Err(last_error)`。
 
-也就是说行为是：**有签过 → 使用；有签没过 → 跳过；无签/取签失败 → 作为最后兜底**。只有在所有候选都无法取得有效签名时才回落到 `unsigned`；任何一路通过校验都不会走兜底。
+行为语义可归纳为：**有签过 → 使用；有签没过 → 跳过；取不到签名/取签名失败 → 作为兜底候选**。只有在所有候选都无法取得有效签名时才回落到 `unsigned`；任何一路通过校验都不会走兜底。
 
 ```mermaid
 flowchart TD
@@ -434,9 +436,9 @@ flowchart TD
 ```
 
 **图表来源**
-- [src-tauri/src/moddb.rs:203-252](file://src-tauri/src/moddb.rs#L203-L252)
-- [src-tauri/src/moddb.rs:253-277](file://src-tauri/src/moddb.rs#L253-L277)
-- [src-tauri/src/moddb.rs:278-375](file://src-tauri/src/moddb.rs#L278-L375)
+- [src-tauri/src/moddb.rs:203-252](file://src-tauri/src/moddb.rs#L203-252)
+- [src-tauri/src/moddb.rs:253-277](file://src-tauri/src/moddb.rs#L253-277)
+- [src-tauri/src/moddb.rs:278-375](file://src-tauri/src/moddb.rs#L278-375)
 
 **本节源文件**
 - [src-tauri/src/moddb.rs:1-53](file://src-tauri/src/moddb.rs#L1-L53)
@@ -445,7 +447,7 @@ flowchart TD
 - [src-tauri/src/moddb.rs:148-192](file://src-tauri/src/moddb.rs#L148-L192)
 - [src-tauri/src/moddb.rs:193-277](file://src-tauri/src/moddb.rs#L193-L277)
 - [src-tauri/src/moddb.rs:278-375](file://src-tauri/src/moddb.rs#L278-L375)
-- [src-tauri/src/moddb.rs:376-539](file://src-tauri/src/moddb.rs#L376-L539)
+- [src-tauri/src/moddb.rs:376-539](file://src-tauri/src/moddb.rs#L376-L375)
 - [src-tauri/src/moddb.rs:540-800](file://src-tauri/src/moddb.rs#L540-L800)
 
 ## 旧版构建脚本（已弃用）

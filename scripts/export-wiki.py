@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import html
+import os
 import re
 import shutil
 import sys
@@ -27,7 +28,10 @@ SITE_OUT = ROOT / "server" / "distribution-site" / "wiki"
 ASSETS = ROOT / "server" / "distribution-site" / "wiki-assets"
 
 REPO = "xcqm12/aurora-launcher"
-BRANCH = "main"
+# 站内 blob 链接指向的分支。安卓线（`android_renderer.rs` 等）只在
+# `aurora-launcher-android` 上存在，从那条分支发布时要 AURORA_WIKI_BRANCH 指过去，
+# 否则页脚的源码链接会 404。
+BRANCH = os.environ.get("AURORA_WIKI_BRANCH", "main")
 SITE = "https://aurora.qlm.org.cn"
 
 ROOT_ORDER = ["项目总览", "快速上手", "联机（实验）", "故障排查与已知限制", "贡献指南与开发规范"]

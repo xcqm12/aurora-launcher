@@ -84,14 +84,6 @@ graph TB
 - [mcdles-proxy-locations.conf:36-46](../../server/mcdles-proxy-locations.conf#L36-L46)
 - [cf-proxy.service:1-14](../../server/systemd/cf-proxy.service#L1-L14)
 
-**小节来源**  
-
-- [cf-proxy.py:1-98](../../server/cf-proxy.py#L1-L98)
-- [mcdles-proxy-locations.conf:1-60](../../server/mcdles-proxy-locations.conf#L1-L60)
-- [cf-proxy.service:1-14](../../server/systemd/cf-proxy.service#L1-L14)
-- [check-curseforge-key.ps1:1-73](../../scripts/check-curseforge-key.ps1#L1-L73)
-- [save-curseforge-key.ps1:1-64](../../scripts/save-curseforge-key.ps1#L1-L64)
-
 ## 核心组件
 
 ### 配置常量
@@ -156,10 +148,10 @@ flowchart TD
     ErrorCheck -->|否| NormalResp["读取上游响应体"]
     ForwardErr --> Done(["结束"])
     NormalResp --> CleanHeaders["清理响应头"]
-    CleanHeaders --> EnsureType["缺失 content-type 时补充 application/json"]
-    EnsureType --> CloseConn["发送 Connection close 与 Access-Control-Allow-Origin"]
-    CloseConn --> WritePayload["写出 Content-Length 与 body"]
-    WritePayload --> Done
+    EnsureType["缺失 content-type 时补充 application/json"]
+    CloseConn["发送 Connection close 与 Access-Control-Allow-Origin"]
+    WritePayload["写出 Content-Length 与 body"]
+    Done
 ```
 
 **图表来源**  
@@ -174,7 +166,7 @@ flowchart TD
 
 该服务属于典型的上游反向代理模型：Nginx 做域名、TLS、缓存、限流、静态资源和跨域应答，Python 服务只承担一次性的 HTTP 转发与请求头注入。由于监听的是回环地址，任何非本地进程都无法直接访问端口 8898，这本身构成了一层网络隔离。
 
-部署上，`mcdles-proxy-locations.conf` 内容内联在 `mcdles.us.ci.conf` 的 `listen 8080/8443` 块中（不是默认的 443），`/curseforge/` location 把请求转发给 `http://127.0.0.1:8898/`，并使用 `qlm_req zone=qlm_req burst=20 nodelay` 与 `limit_conn qlm_api_conn 8` 限制并发与速率，避免无保护的裸探测打满 CurseForge 的 API Key 配额。同时该 location 明确 `proxy_hide_header Access-Control-Allow-Origin; proxy_hide_header X-Content-Type-Options;`，再由自己重新签发一份通配的 CORS 与安全头。
+部署上，`mcdles-proxy-locations.conf` 内容内联在 `mcdles.us.ci.conf` 的 `listen 8080/8443` 块中（不是默认的 443），`/curseforge/` location 把请求转发给 `http://127.0.0.1:8898/`，并使用 `limit_req zone=qlm_req burst=20 nodelay` 与 `limit_conn qlm_api_conn 8` 限制并发与速率，避免无保护的裸探测打满 CurseForge 的 API Key 配额。同时该 location 明确 `proxy_hide_header Access-Control-Allow-Origin; proxy_hide_header X-Content-Type-Options;`，再由自己重新签发一份通配的 CORS 与安全头。
 
 ```mermaid
 sequenceDiagram
@@ -326,18 +318,11 @@ flowchart LR
 
 `from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer` 使用 `http.server` 包。在主进程入口处使用 `ThreadingHTTPServer(LISTEN, Handler).serve_forever()`，每个请求由独立线程处理，适合高并发扫描 Mod、查询 Pack、同步数据库等场景。
 
-脚本注释声明 Python2/3 双兼容目标，但在当前写法中使用：
-
-- 三目表达式与隐式 Unicode 处理
-- `print(...)` 函数语法
-- `bytes.decode()` 调用
-- `with open(...) as f` 上下文管理器
-
-这些都是 Python 3 风格。若要在 Python 2 上运行，仍需额外处理字节解码差异，不建议在生产环境中依赖这一兼容性。
+脚本 shebang 为 `#!/usr/bin/env python3`，即必须以 Python 3 运行；源码中并未包含对 Python 2 的特殊兼容代码，因此不应在生产环境中假设它能被 Python 2 解释器执行。
 
 **小节来源**  
 
-- [cf-proxy.py:8-15](../../server/cf-proxy.py#L8-L15)
+- [cf-proxy.py:1-9](../../server/cf-proxy.py#L1-L9)
 - [cf-proxy.py:96-98](../../server/cf-proxy.py#L96-L98)
 
 ## 依赖关系分析
@@ -346,10 +331,10 @@ flowchart LR
 
 | 依赖 | 用途 |
 |---|---|
-| Python 标准库 `http.server` | 提供 `BaseHTTPRequestHandler` 与 `ThreadingHTTPServer` |
-| Python 标准库 `urllib.request` | 发起上游 HTTP 请求 |
-| Python 标准库 `subprocess` | 调用系统 `openssl` 执行解密 |
-| Python 标准库 `os`、`sys`、`json` | 路径、进程退出与 JSON 序列化 |
+| Python 3 标准库 `http.server` | 提供 `BaseHTTPRequestHandler` 与 `ThreadingHTTPServer` |
+| Python 3 标准库 `urllib.request` | 发起上游 HTTP 请求 |
+| Python 3 标准库 `subprocess` | 调用系统 `openssl` 执行解密 |
+| Python 3 标准库 `os`、`sys`、`json` | 路径、进程退出与 JSON 序列化 |
 | `openssl` 命令 | AES-256-CBC + PBKDF2 解密 |
 | systemd | Linux 下重启、限权与开机自启 |
 
@@ -578,7 +563,7 @@ CurseForge API 代理服务以极小的职责边界完成了三件事：保密�
 
 生产部署中，Nginx 扮演了第二个安全面：`mcdles-proxy-locations.conf` 不仅承担转发，还统一签发 CORS、HSTS 与 `X-Content-Type-Options`，并通过 `proxy_hide_header Access-Control-Allow-Origin` 吃掉上游的那份，避免上游 Key 所在的服务对外暴露自身的跨域策略；同时通过 `qlm_req burst=20 nodelay` 与 `qlm_api_conn 8` 限制流量，防止裸探测打满 CurseForge 配额。
 
-它的缺点也值得记录：`Content-Length` 缺失时被静默降级、上游 4xx 原样透出但容易和业务期望不符、默认关闭 HTTP 长连接、以及 Python 注释中的 Python2 兼容在当前实现上并不成立。此外，CORS 的最终归属依赖于 Nginx location 块内的 `proxy_hide_header`/`add_header` 配对，任何 include 切分或 `always` 丢失都可能让跨域失效。生产使用中建议配合 Nginx 监控日志、systemd 健康检查、上游状态码告警，以及针对大响应体的分块读写改造。
+它的缺点也值得记录：`Content-Length` 缺失时被静默降级、上游 4xx 原样透出但容易和业务期望不符、默认关闭 HTTP 长连接、以及脚本虽声明 Python2/3 兼容目标，但 shebang 与语法均以 Python 3 为准。此外，CORS 的最终归属依赖于 Nginx location 块内的 `proxy_hide_header`/`add_header` 配对，任何 include 切分或 `always` 丢失都可能让跨域失效。生产使用中建议配合 Nginx 监控日志、systemd 健康检查、上游状态码告警，以及针对大响应体的分块读写改造。
 
 ## 附录：调用示例与脚本配合
 

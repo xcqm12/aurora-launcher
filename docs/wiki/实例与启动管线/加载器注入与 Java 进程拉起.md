@@ -6,7 +6,12 @@
 - [lib.rs](../../src-tauri/src/lib.rs)
 - [launch.rs](../../src-tauri/src/launch.rs)
 - [loaders.rs](../../src-tauri/src/loaders.rs)
+- [android_runtime.rs](../../src-tauri/src/android_runtime.rs)
+- [android_boot.rs](../../src-tauri/src/android_boot.rs)
+- [compat.rs](../../src-tauri/src/compat.rs)
+- [device.rs](../../src-tauri/src/device.rs)
 - [Cargo.toml](../../src-tauri/Cargo.toml)
+
 
 
 
@@ -15,22 +20,21 @@
 1. [引言](#引言)
 2. [项目结构与职责划分](#项目结构与职责划分)
 3. [启动上下文与管线分叉入口](#启动上下文与管线分叉入口)
-4. [加载器安装与注入流程](#加载器安装与注入流程)
-5. [版本清单合并与 `json_provides_client` 判断](#版本清单合并与-json_provides_client-判断)
-6. [JVM 参数、游戏参数与 `Prepared` 构造](#jvm-参数游戏参数与-prepared-构造)
-7. [Java 进程拉起、日志回传与退出码返回](#java-进程拉起日志回传与退出码返回)
-8. [端到端调用顺序示例](#端到端调用顺序示例)
-9. [依赖关系分析](#依赖关系分析)
-10. [性能考虑](#性能考虑)
-11. [常见启动失败排查指引](#常见启动失败排查指引)
-12. [结论](#结论)
+4. [桌面端：版本解析、下载与 `prepare` 构造 `Prepared`](#桌面端版本解析下载与-prepared-构造-prepared)
+5. [安卓端：计划先行、平台身份注入与模组配置降级](#安卓端计划先行平台身份注入与模组配置降级)
+6. [AndroidPlan 到反射调用的衔接](#androidplan-到反射调用的衔接)
+7. [`json_provides_client` 判断逻辑](#json_provides_client-判断逻辑)
+8. [加载器安装与注入流程](#加载器安装与注入流程)
+9. [Java 进程拉起、日志回传与退出码返回](#java-进程拉起日志回传与退出码返回)
+10. [端到端调用顺序示例](#端到端调用顺序示例)
+11. [依赖关系分析](#依赖关系分析)
+12. [性能考虑](#性能考虑)
+13. [常见启动失败排查指引](#常见启动失败排查指引)
+14. [结论](#结论)
 
 ## 引言
 
-Aurora 启动器的核心目标是把「实例配置 → 下载资源 → 解析加载器 → 拉起 JVM」串成一条可观测的流水线。本次技术设计聚焦两个部分：
-
-1. **加载器注入**：Fabric、Forge、NeoFabric、Cleanroom、LiteLoader、OptiFine 等加载器如何自动安装、扫描 manifest，并把 launchable version JSON 写回 `<实例>/game/versions/...`。
-2. **Java 进程拉起**：`launch.rs` 如何通过 `prepare` 生成 `Prepared { java, args, cwd }`，再通过 `std::process::Command` 拼接 JVM 参数（Xms/Xmx、GC 预设、JVM optimize 开关）、Minecraft 运行参数、窗口参数，最终 spawn 子进程并把日志、退出码推给前端。
+Aurora 启动器的核心目标是把「实例配置 → 下载资源 → 解析加载器 → 拉起 JVM」串成一条可观测的流水线。当前实现已经由桌面端子进程管线和安卓端进程内管线共同组成，因此本节在保留原有文档目标的同时，补全安卓侧的行为边界：`launch::prepare` **只负责桌面端实际拉起**，而安卓端的“是否缺库、缺少哪份原生包、主类是什么”先通过 `plan_android` 算出 `AndroidPlan`，再交给 `android_boot.rs` 和 `android_runtime.rs` 完成预加载、属性下发与反射 `main` 调用。
 
 本文不直接粘贴源码，而是通过路径引用定位实现位置，以便读者在仓库中逐行核对。
 
@@ -43,28 +47,40 @@ Rust Tauri crate 的模块组织遵循功能分层：
 | 模块 | 职责 |
 |---|---|
 | `lib.rs` | 暴露 Tauri 命令；装配 `LaunchContext`；处理账号、设置、实例状态、PID 表、日志队列；定义 `install_loader` / `launch_instance` / `smoke_launch` 等命令。 |
-| `launch.rs` | 启动管线：`pipeline_of`、`prepare`、`spawn`、`load_version`、`find_java`、`mirror_url`、`candidates`、`gc_preset_args`、`heap_args`、`json_provides_client` 等。 |
+| `launch.rs` | 启动管线：`pipeline_of`、`prepare`、`spawn`、`load_version`、`find_java`、`mirror_url`、`candidates`、`gc_preset_args`、`heap_args`、`json_provides_client`、`plan_android`、`unpack_android_natives`。 |
 | `loaders.rs` | 各加载器安装器安装逻辑、安装过程进度上报、失败库预下载、安装后版本扫描与实例元数据更新。 |
+| `android_runtime.rs` | 安卓侧 `build_jvm` 按 FCL 顺序预加载 `libc++_shared`、`libandroid-spawn`、`libjli`（`RTLD_GLOBAL`），并通过 `-Dos.name=Linux`、`-Dos.version=Android-API`、`-Dcpu.name`、`-XX:ActiveProcessorCount` 下发平台身份，同时回读校验。 |
+| `android_boot.rs` | 安卓端 `attempt()` 协调 `plan_android`、classpath 检查、JVM 选择与 Surface 线程排队；非安卓平台不 exec 外部 JVM。 |
+| `compat.rs` | 模组兼容性转换：第五层对 `config/` 中已存在的模组配置按渲染档位钉到安全值并改前备份。 |
+| `device.rs` | 安卓 `api_level()` / `soc_name()` 读取系统属性，为空时退回旧属性名，供 identity_opts 按需下发。 |
 | `Cargo.toml` | crate 声明为 staticlib/cdylib/rlib，依赖 reqwest、tokio、zip、serde_json 等。 |
 
 ```mermaid
 graph TB
     Tauri["Tauri 命令层<br/>lib.rs"] --> Launcher["Launcher 状态与日志桥<br/>lib.rs"]
-    Launcher --> Prepare["prepare<br/>launch.rs"]
-    Launcher --> Spawn["spawn<br/>launch.rs"]
-    Tauri --> Install["install / install_optifine / install_liteloader<br/>loaders.rs"]
+    Launcher --> Prepare["prepare / spawn<br/>launch.rs（桌面端）"]
+    Launcher --> Plan["plan_android<br/>launch.rs（只读计划）"]
+    Plan --> Boot["attempt<br/>android_boot.rs"]
+    Boot --> Runtime["build_jvm + default_opts<br/>android_runtime.rs"]
+    Boot --> Compat["downgrade_configs<br/>compat.rs"]
+    Tauri --> Install["install_loader<br/>loaders.rs"]
     Prepare --> LoadVersion["load_version / merge_child<br/>launch.rs"]
     Prepare --> Download["mirror_url / candidates / download_all<br/>launch.rs"]
     Prepare --> GC["gc_preset_args / heap_args<br/>launch.rs"]
-    Spawn --> Process["std::process::Command<br/>launch.rs"]
-    LoadVersion --> LoaderCheck["json_provides_client<br/>launch.rs"]
+    Spawn["spawn"] --> Process["std::process::Command<br/>launch.rs"]
+    LoadVersion --> ClientCheck["json_provides_client<br/>launch.rs"]
 ```
 
 **图表来源**
 
 - [lib.rs:3654-3810](../../src-tauri/src/lib.rs#L3654-L3810)
 - [launch.rs:1266-1810](../../src-tauri/src/launch.rs#L1266-L1810)
-- [loaders.rs:600-1050](../../src-tauri/src/loaders.rs#L600-L1050)
+- [launch.rs:1410-1589](../../src-tauri/src/launch.rs#L1410-L1589)
+- [loaders.rs:570-1050](../../src-tauri/src/loaders.rs#L570-L1050)
+- [android_runtime.rs:712-770](../../src-tauri/src/android_runtime.rs#L712-L770)
+- [android_runtime.rs:842-863](../../src-tauri/src/android_runtime.rs#L842-L863)
+- [android_boot.rs:70-140](../../src-tauri/src/android_boot.rs#L70-L140)
+- [compat.rs:1113-1130](../../src-tauri/src/compat.rs#L1113-L1130)
 
 **Section sources**
 
@@ -121,6 +137,242 @@ flowchart TD
 
 - [launch.rs:54-68](../../src-tauri/src/launch.rs#L54-L68)
 - [launch.rs:1530-1645](../../src-tauri/src/launch.rs#L1530-L1645)
+
+## 桌面端：版本解析、下载与 `prepare` 构造 `Prepared`
+
+`prepare(ctx, report)` 是桌面端唯一“补齐文件 + 拉起 JVM”的路径，输出 `Prepared { java, args, cwd }`：
+
+1. 按 proxy 情况建立 bootstrap HTTP Client，解析 effective download source（`resolve_download_source` 对 `auto` 有 10 分钟进程内缓存）。
+2. 通过 `pipeline_of` 选择管线；compat 模式下报告“兼容模式”。
+3. `load_version` 拿到完整清单，从中读 `javaVersion.majorVersion`（缺省 17）。
+4. `find_java(preferred, required_java)` 选出满足最小版本的 Java：优先同名/同路径的 preferred，其次精确等于 required，其次更高的首个 JDK，最后汇总所有候选路径和版本号报错。Java 探测结果通过 `probe_java_map` 缓存 5 分钟，并发 spawn 减少多 JDK 机器上的启动耗时。
+5. 若用户未指定 `java` 且 `runtime_mode == managed`，则通过 `crate::runtime::ensure_java` 按 `javaVersion.component` 选取内置运行时；缺失组件按主版本猜。内置运行时不可用时退回到“提示安装 Java”的错误分支，而不是自行替换 Java。
+6. 扫描 `version.libraries`：按 `rules.allow/disallow` 过滤，解析 `library_artifact`（classifier 优先），补齐 maven 相对路径，已有则跳过，否则加入下载清单；同时解析 `natives-windows` 模板里的 `${arch} → 64` 模板，收集 natives 解压任务。
+7. 解析 assetIndex；按管线决定是“index 先行 + 剩余批量并行”，还是“全部打包一次并行 + 后续 resources 再并行”。
+8. 若 index 标记 `virtual`/`map_to_resources`，把虚拟资源映射为 `resources` 或 `virtual/legacy` 下的副本。
+9. `natives` 目录按 `.aurora-natives` marker 中的 client jar SHA-1 做失效判断；不同 jar 自动删掉旧 natives 重解压。
+10. 按 `json_provides_client` 决定 classpath 是否包含 client jar。
+11. 填充 placeholders：`auth_player_name`、`version_name`、`game_directory`、`assets_root`、`assets_index_name`、`auth_uuid`、`auth_access_token`、`clientid`、`auth_xuid`、`user_type`、`version_type`、`natives_directory`、`launcher_name`/`launcher_version`、`classpath`、`classpath_separator`、`library_directory`、`user_properties`、`resolution_width`、`resolution_height`。
+12. 组装 JVM 参数：先收集 `arguments.jvm`，如未出现 `-cp/-classpath` 则注入；补充 authlib agent 参数、AI 参数；确保 `-Djava.library.path=<natives>`、`-Dminecraft.launcher.brand=Aurora`、`-Dminecraft.launcher.version=<crate_version>`。
+13. **JVM 优化注入（仅 native + jvm_optimize）**：
+    - 调用 `gc_preset_args(jvm_gc, required_java)`；
+    - 若返回非空，先 `retain(|arg| !COLLECTORS.contains(...))` 移除版本清单自带的 GC 标志，再注入预设，随后追加 `ctx.extra_jvm_args` 拆分后的每项；
+    - 随后注入 `heap_args(memory_mb)`，即 `-Xmx<memory>M` 和 `-Xms<Xmx/2 夹在 512..2048>M`；
+    - 关闭管线或非优化模式只追加 `-Xmx`，不注入 `-Xms`。
+14. 强制追加 `mainClass`，作为最后一个 JVM 选项之前的必要参数；接着追加 `arguments.game`（或使用旧的 `minecraftArguments` 按空白切分）。
+15. **Native pipeline 特化**：追加 `ctx.extra_game_args` 拆开的每一项，若 `fullscreen` 为真则追加 `--fullscreen`。
+16. 返回 `Prepared { java: java_path, args, cwd: ctx.instance_dir }`。
+
+**重要细节**
+
+- `--tweakClass` 不是由 launcher 硬编码，而是由 LiteLoader 安装器在生成的 `minecraft-LiteLoader` 版本 JSON 的 `minecraftArguments` 中注入，启动时被 `collect_args` 原样带入。
+- `--username`、`--uuid`、`--accessToken`、`--authserver`、`--sessionserver` 属于 Minecraft 客户端协议参数，实际注入来源是版本清单 `arguments.game` 或历史 `minecraftArguments` 中的占位符替换结果；launcher 负责准备 `auth_player_name`、`auth_uuid`、`auth_access_token` 等占位符，具体 key 名取决于对应加载器清单写法。
+- 窗口尺寸来自 `resolution_width` / `resolution_height` 占位符，全屏由 `-fullscreen` 控制。
+- 最终 `cwd` 指向实例目录而非 game 目录，因此 Minecraft 会正常读写 `<instance>/saves` 等用户数据。
+
+```mermaid
+flowchart LR
+    Context["LaunchContext"] --> Pipeline["pipeline_of"]
+    Pipeline --> Prepare["prepare"]
+    Prepare --> Version["load_version"]
+    Version --> Java["find_java + probe_java_map"]
+    Java --> Libraries["扫描 libraries/rules/natives"]
+    Libraries --> Assets["下载 assetIndex/resources"]
+    Assets --> Classpath["json_provides_client → build_classpath"]
+    Classpath --> Placeholders["填充 ${...} 占位符"]
+    Placeholders --> JVM["collect args.jvm + gc_preset + heap"]
+    JVM --> GameArgs["collect game arguments"]
+    GameArgs --> NativeFix["native: extra_game_args / --fullscreen"]
+    NativeFix --> Prepared["Prepared{java,args,cwd}"]
+```
+
+**图表来源**
+
+- [launch.rs:1266-1645](../../src-tauri/src/launch.rs#L1266-L1645)
+- [launch.rs:970-1120](../../src-tauri/src/launch.rs#L970-L1120)
+
+**Section sources**
+
+- [launch.rs:1266-1645](../../src-tauri/src/launch.rs#L1266-L1645)
+- [launch.rs:970-1145](../../src-tauri/src/launch.rs#L970-L1145)
+- [loaders.rs:1051-1140](../../src-tauri/src/loaders.rs#L1051-L1140)
+
+## 安卓端：计划先行、平台身份注入与模组配置降级
+
+安卓端与桌面端的最大区别在于：**`launch.rs` 不再负责拉起真正的 Java 子进程**。它的职责被拆成两段——
+
+### `plan_android`：只读版本清单，返回 AndroidPlan
+
+`plan_android(&LaunchContext) -> Result<AndroidPlan, String>` 只做三件事：
+
+1. 调用 `load_version` 拿合并后的 `VersionJson`；没有 `mainClass` 立即报错。
+2. 按 rules 遍历 `libraries`，用 `library_artifact` + `maven_path` 解析 artifact，把磁盘上存在的放进 `classpath`，不存在的放进 `missing`；对 natives 按 `android_natives_key`（优先看 JSON 里有没有给 `android` 留条目，没有才退回 `linux`，都没有则为 `none`）找出 `NativeJob` 或 `missing_natives`。
+3. 把 `arguments.game` / `minecraftArguments` 通过 `replace_placeholders` 转换成 `game_args`，并组装 `classpath` 冒号拼接串（桌面端是分号、安卓是冒号，因为这里没有 shell 参与，且 `os.name=Linux` 的运行层也只认冒号）。
+
+它还会补充若干诊断 notes：
+
+- 若 `natives_key != "android"`，提示该版本 JSON 没给 android 原生包，目前只能拿到 glibc 版的 linux `.so`；
+- `missing` 非空时提示先去安装包页面重装；
+- 索引缺失时提示进游戏会报缺资源。
+
+函数不下载任何文件、不写 natives、不 exec 外部 JVM，只返回可供前端展示的“到底缺什么”。
+
+**Section sources**
+
+- [launch.rs:1410-1589](../../src-tauri/src/launch.rs#L1410-L1589)
+
+### `attempt`：与 `boot_body` 的衔接
+
+`android_boot.rs::attempt(app, &LaunchContext)` 是当前层的总调度：
+
+- 先在 `stage = "计划"` 跑 `plan_android`；
+- 拼装真实 classpath（`client_jar` + `plan.classpath`），空则记录 stage 为 `classpath` 并返回错误；
+- **非安卓目标**（桌面端编译产物）：不执行任何 exec，直接返回 plan，消息形如“桌面端走子进程管线，进程内启动链只在安卓上有效”，从而把控制权交还给桌面 `prepare`；
+- 安卓目标：走 `boot_android`，依次完成 `installed_java_home` → `ensure_jvm` → `unpack_android_natives` → `default_opts(identity_opts)` 的 JVM 预检，再把真正的主类调用排进 `android_gl::boot_on_surface`，让 Surface EGL 上下文已经 current 的线程执行。
+
+这一衔接保证了同一个 `plan_android` 的输出既能在桌面展示“还差哪些库”，也能在安卓用来真实拉起运行层。
+
+**Section sources**
+
+- [android_boot.rs:70-170](../../src-tauri/src/android_boot.rs#L70-L170)
+- [android_boot.rs:140-200](../../src-tauri/src/android_boot.rs#L140-L200)
+
+### `build_jvm` 与 `identity_opts`：预加载 libc++_shared 并下发平台身份
+
+`android_runtime.rs::build_jvm` 按照 Fabric Companion Launcher 的顺序，先把 C++ 运行库、`libandroid-spawn`、`libjli` 以全局符号表方式打开，再 dlopen `lib/server/libjvm.so`。这样 libjvm 的 `DT_NEEDED` 可以复用已加载实例，避免两份 `libc++_shared` 抢占符号——这是安卓上最难排查的一类 dlopen 故障。失败时会把“预加载失败”的具体 so 名也带上，方便区分“缺运行库”和“找不到 JNI_CreateJavaVM”。
+
+`default_opts` 先给出 `-Xmx`、`-Xss1m`、`-Djava.home`、`-Dfile.encoding=UTF-8`、`-Dsun.java.command=aurora.runtime.boot`、`-Djava.library.path={java_home}/libs`，然后接上 `identity_opts(api_level, soc_name, available_parallelism)`，最后追加调用方传入的 extra opts。
+
+`identity_opts` 的语义是：**宁缺毋滥**——只有真正读到值的属性才会被下发：
+
+- API level > 0 时下发 `-Dos.name=Linux` 与 `-Dos.version=Android-{api_level}`；
+- SoC 名非空时才加 `-Dcpu.name={soc}`；
+- 可用处理器数 > 1 时才加 `-XX:ActiveProcessorCount={processors}`。
+
+`device.rs::system_property` 通过 bionic `__system_property_get` 取 `ro.build.version.sdk` 与 `ro.soc.model`；若新 ROM 未导出 `ro.soc.model`，`soc_name` 退回 `ro.hardware`。这些值之后通过 `crate::android_runtime::property(vm, ...)` 回读并在 UI 中展示，形成闭环校验。
+
+| 属性 | 下发时机 | 用途 |
+|---|---|---|
+| `-Dos.name=Linux` | 读到 API level > 0 | LWJGL 与模组按 Linux 路径分隔符解析 |
+| `-Dos.version=Android-API` | 同上 | 模组据此选择 Android 变体原生包 |
+| `-Dcpu.name` | 从 `ro.soc.model` 或 `ro.hardware` 取出 | 按 SoC 选择原生库 |
+| `-XX:ActiveProcessorCount` | 多线程计数 > 1 | 避免某些构建下 `availableProcessors()` 恒为 1 |
+
+**Section sources**
+
+- [android_runtime.rs:712-770](../../src-tauri/src/android_runtime.rs#L712-L770)
+- [android_runtime.rs:810-863](../../src-tauri/src/android_runtime.rs#L810-L863)
+- [device.rs:213-240](../../src-tauri/src/device.rs#L213-L240)
+
+### `compat::downgrade_configs`：第五层按渲染档位钉配置，改前备份
+
+当桌面端模组切换到安卓运行层时，部分模组自身的 `config/` 文件仍然按桌面 JVM 假设写入过键值，若不调整就会在 GL 翻译层崩溃。`compat.rs` 提供的 `downgrade_configs(run_dir, overlay)` 正是这个兜底机制：
+
+1. 以 `run_dir/.aurora-compat-backup/config` 为备份根，**只对真正存在**的文件动手，不创建也不覆盖其它内容；
+2. 对每个文件逐行匹配 `overlay`（GL 翻译 / 桌面）对应的规则集；
+3. 命中键值时，把旧值落盘到备份根同级目录的原始文件名下，再写入安全值；
+4. 幂等：重复调用不会反复改写，测试结果保证 `backup/` 内内容不变。
+
+它与“字节码转换”“AWT/Swing 引用检测”“Mixin 目标判定”“推荐补装模组”并列，但只改配置文件、风险更低；FCL 走的是同一条思路，本模块只参考机制并自实现。
+
+**Section sources**
+
+- [compat.rs:1-20](../../src-tauri/src/compat.rs#L1-L20)
+- [compat.rs:1113-1130](../../src-tauri/src/compat.rs#L1113-L1130)
+
+## AndroidPlan 到反射调用的衔接
+
+桌面端的 `Prepare` + `std::process::Command` 路径与安卓端 `URLClassLoader` 路径在此分离：
+
+- 桌面：`prepare` 生成 `-cp` 经典类路径参数，再由 `spawn` 调 `Command::new(java).args(args).current_dir(cwd)`。
+- 安卓：由于 JVM 已在同进程中由 `JNI_CreateJavaVM` 拉起，**不能用 `-cp`**，只能自己建 `URLClassLoader`，逐个 jar 走 `File.toURI().toURL()`。这样做的原因是直接拼 `file://` 会把路径中的 `%` 误作转义，实例名带中文或空格时可能加载到别的文件，而且报错只会说“找不到类”。
+
+反射调用分六个可观测步骤，任何一步失败都留下前面走过的阶段：
+
+1. 附加线程（Surface 线程必须已经是 EGL current 的线程）。
+2. 设置 `org.lwjgl.librarypath` / `java.library.path` / `org.lwjgl.util.Debug` 三个属性。
+3. 构造 `URLClassLoader`，打印成功时附带 jar 个数。
+4. `Class.forName(mainClass, false, loader)`，并用 `getClassLoader` 判断类是否真的来自我们的加载器，否则说明父加载器里残留了同名类。
+5. `getMethod("main", new Class[]{String[].class})`，注意参数描述符是 `[Ljava/lang/String;`，写成 `String.class` 会得到看似“主类不存在”的假错误。
+6. 先建 `Object[]` 包装一个 `String[]` 再 `invoke`；忘记这层包装会让 Java 把 varargs 摊开并报 “wrong number of arguments”。
+
+```mermaid
+sequenceDiagram
+    participant FE as "前端"
+    participant Attempt as "android_boot::attempt"
+    participant Plan as "launch::plan_android"
+    participant VM as "android_runtime::ensure_jvm"
+    participant Sur as "android_gl::boot_on_surface"
+    participant Body as "boot_body"
+
+    FE->>Attempt: attempt(LaunchContext)
+    Attempt->>Plan: load_version + 扫描 libraries
+    Plan-->>Attempt: AndroidPlan
+    alt classpath 为空
+        Attempt-->>FE: stage=classpath，缺库数量
+    else 桌面端编译产物
+        Attempt-->>FE: 提示走子进程管线
+    else 安卓端
+        Attempt->>VM: installed_java_home + ensure_jvm
+        VM-->>Attempt: running_java
+        Attempt->>Sur: boot_on_surface(boot_body)
+        Sur->>Body: ①→②→③→④→⑤→⑥
+        Body-->>Sur: 阶段串 + 异常链
+        Sur-->>FE: ok=true 并按阶段写入实例日志
+    end
+```
+
+**图表来源**
+
+- [android_boot.rs:70-200](../../src-tauri/src/android_boot.rs#L70-L200)
+- [android_boot.rs:200-360](../../src-tauri/src/android_boot.rs#L200-L360)
+- [launch.rs:1410-1589](../../src-tauri/src/launch.rs#L1410-L1589)
+
+**Section sources**
+
+- [android_boot.rs:200-360](../../src-tauri/src/android_boot.rs#L200-L360)
+- [launch.rs:1410-1589](../../src-tauri/src/launch.rs#L1410-L1589)
+
+## `json_provides_client` 判断逻辑
+
+该函数的核心问题是：**这条版本的 classpath 里是否需要放上原版 `<id>.jar`？**
+
+1. **非继承型（原版 JSON）**：默认需要放原版 jar；但若其 `libraries` 已经显式引用 `net.minecraft:client`，就不重复放入。
+2. **继承型**：看 `mainClass`（转小写）是否命中自装配标记集合：
+   - `net.minecraftforge`
+   - `net.neoforged`
+   - `cpw.mods.modlauncher`
+   - `bootstraplauncher`
+   - `cleanroom`
+
+如果命中，则 `false`——即 Forge/NeoForge/Cleanroom/modlauncher/BootstrapLauncher 系加载器自己组装客户端（SRG 化的 `client` 由 installer patch 体系产出），原版 jar 在 classpath 上会被提升为自动模块，与生成的 `minecraft` 模块导出同样包，导致 `ResolutionException`。
+
+反之返回 `true`，表示需要原版 jar，用于：
+
+- Fabric/LegacyFabric（Knot）：Knot 没有自装配逻辑，靠扫描 classpath 找原版 jar，缺失会报 “couldn't locate the game”。
+- Launchwrapper 系（老 Forge ≤1.12、LiteLoader）：`mainClass = net.minecraft.launchwrapper.Launch`，需原版 jar。
+- OptiFine：主类仍是原版主类，配合 `--tweakClass` 工作。
+
+```mermaid
+flowchart TD
+    Start(["json_provides_client"]) --> HasInherits{"has inherits_from ?"}
+    HasInherits -->|否| HasClientLib{"libraries 包含 net.minecraft:client ?"}
+    HasClientLib -->|是| False["false — 已由 library 提供"]
+    HasClientLib -->|否| TrueVanilla["true — 原版需要 client jar"]
+    HasInherits -->|是| LowerMain{"mainClass 转小写"}
+    LowerMain --> CheckMarker{"命中 forge/neoforged/modlauncher/bootstraplauncher/cleanroom ?"}
+    CheckMarker -->|是| False
+    CheckMarker -->|否| TrueInherited["true — Fabric/Knot/Launchwrapper/OptiFine 需要 client jar"]
+```
+
+**图表来源**
+
+- [launch.rs:1121-1145](../../src-tauri/src/launch.rs#L1121-L1145)
+
+**Section sources**
+
+- [launch.rs:201-290](../../src-tauri/src/launch.rs#L201-L290)
+- [launch.rs:1121-1145](../../src-tauri/src/launch.rs#L1121-L1145)
 
 ## 加载器安装与注入流程
 
@@ -197,120 +449,6 @@ sequenceDiagram
 - [loaders.rs:570-1050](../../src-tauri/src/loaders.rs#L570-L1050)
 - [loaders.rs:1300-1460](../../src-tauri/src/loaders.rs#L1300-L1460)
 
-## 版本清单合并与 `json_provides_client` 判断
-
-### `merge_child` 的关键语义
-
-`merge_child(parent, child)` 负责把继承链末端 JSON 合并进祖先：扩展 `libraries`、合并 `arguments.game/jvm`、保留或覆盖 `minecraftArguments`、`mainClass`、`asset_index`、`assets`、`downloads`、`java_version`、`logging`、`version_type`，并**始终把 `inherits_from` 记录下来**。这里有一句重要注释：`merge_child` 的结果代表「继承型」版本，加载器启动时据此不放原版 client jar，这一判定发生在 `json_provides_client`。
-
-### `json_provides_client(version)` 的判断逻辑
-
-该函数回答的核心问题是：**这条版本的 classpath 里是否需要放上原版 `<id>.jar`？**
-
-1. **非继承型（原版 JSON）**：默认需要放原版 jar；但若其 `libraries` 已经显式引用 `net.minecraft:client`，就不重复放入。
-2. **继承型**：看 `mainClass`（转小写）是否命中自装配标记集合：
-   - `net.minecraftforge`
-   - `net.neoforged`
-   - `cpw.mods.modlauncher`
-   - `bootstraplauncher`
-   - `cleanroom`
-
-如果命中，则 `false`——即 Forge/NeoForge/Cleanroom/modlauncher/BootstrapLauncher 系加载器自己组装客户端（SRG 化的 `client` 由 installer patch 体系产出），原版 jar 在 classpath 上会被提升为自动模块，与生成的 `minecraft` 模块导出同样包，导致 `ResolutionException`。
-
-反之返回 `true`，表示需要原版 jar，用于：
-
-- Fabric/LegacyFabric（Knot）：Knot 没有自装配逻辑，靠扫描 classpath 找原版 jar，缺失会报 “couldn't locate the game”。
-- Launchwrapper 系（老 Forge ≤1.12、LiteLoader）：`mainClass = net.minecraft.launchwrapper.Launch`，需原版 jar。
-- OptiFine：主类仍是原版主类，配合 `--tweakClass` 工作。
-
-测试用例覆盖了上述情形以及 `merge_child` 后必须仍保留 `inherits_from` 的场景，避免误判把原版 jar 放进 Forge 的 classpath。
-
-```mermaid
-flowchart TD
-    Start(["json_provides_client"]) --> HasInherits{"has inherits_from ?"}
-    HasInherits -->|否| HasClientLib{"libraries 包含 net.minecraft:client ?"}
-    HasClientLib -->|是| False["false — 已由 library 提供"]
-    HasClientLib -->|否| TrueVanilla["true — 原版需要 client jar"]
-    HasInherits -->|是| LowerMain{"mainClass 转小写"}
-    LowerMain --> CheckMarker{"命中 forge/neoforged/modlauncher/bootstraplauncher/cleanroom ?"}
-    CheckMarker -->|是| False
-    CheckMarker -->|否| TrueInherited["true — Fabric/Knot/Launchwrapper/OptiFine 需要 client jar"]
-```
-
-**图表来源**
-
-- [launch.rs:1121-1145](../../src-tauri/src/launch.rs#L1121-L1145)
-- [launch.rs:201-256](../../src-tauri/src/launch.rs#L201-L256)
-
-### `load_version`：递归继承与深度保护
-
-`load_version(ctx, id, depth)` 先查 `<game>/versions/{id}/{id}.json`，不存在再查共享 root 对应路径，否则报错；解析后若 `id` 为空则回填入参；初始化 `client_jar_id`；若存在 `inheritsFrom` 则以 `depth + 1` 递归加载父版本，再交给 `merge_child(parent, version)`。深度超过 8 直接抛错，防止坏清单造成无限递归。
-
-**Section sources**
-
-- [launch.rs:201-290](../../src-tauri/src/launch.rs#L201-L290)
-- [launch.rs:1121-1145](../../src-tauri/src/launch.rs#L1121-L1145)
-
-## JVM 参数、游戏参数与 `Prepared` 构造
-
-`prepare` 的输入是 `&LaunchContext` 和一个 `report: &Fn(&str)` 回调；输出是 `Prepared { java: PathBuf, args: Vec<String>, cwd: PathBuf }`。
-
-### 关键步骤时序
-
-1. 根据是否配代理创建 bootstrap HTTP Client，解析 effective download source（`resolve_download_source` 对 `auto` 有 10 分钟进程内缓存）。
-2. 通过 `pipeline_of` 选择管线；compat 模式下报告“兼容模式”。
-3. `load_version` 拿到完整清单，从中读 `javaVersion.majorVersion`（缺省 17）。
-4. `find_java(preferred, required)` 选出满足最小版本的 Java：优先同名/同路径的 preferred，其次精确等于 required，其次更高的首个 JDK，最后汇总所有候选路径和版本号报错。Java 探测结果通过 `probe_java_map` 缓存 5 分钟，并发 spawn 减少多 JDK 机器上的启动耗时。
-5. 扫描 `version.libraries`：按 `rules.allow/disallow` 过滤，解析 `library_artifact`（classifier 优先），补齐 maven 相对路径，已有则跳过，否则加入下载清单；同时解析 `natives-windows` 模板里的 `${arch} → 64` 模板，收集 natives 解压任务。
-6. 解析 assetIndex；按管线决定是“index 先行 + 剩余批量并行”，还是“全部打包一次并行 + 后续 resources 再并行”。
-7. 若 index 标记 `virtual`/`map_to_resources`，把虚拟资源映射为 `resources` 或 `virtual/legacy` 下的副本。
-8. `natives` 目录按 `.aurora-natives` marker 中的 client jar SHA-1 做失效判断；不同 jar 自动删掉旧 natives 重解压。
-9. 按 `json_provides_client` 决定 classpath 是否包含 client jar。
-10. 填充 placeholders：`auth_player_name`、`version_name`、`game_directory`、`assets_root`、`assets_index_name`、`auth_uuid`、`auth_access_token`、`clientid`、`auth_xuid`、`user_type`、`version_type`、`natives_directory`、`launcher_name`/`launcher_version`、`classpath`、`classpath_separator`、`library_directory`、`user_properties`、`resolution_width`、`resolution_height`。
-11. 组装 JVM 参数：先收集 `arguments.jvm`，如未出现 `-cp/-classpath` 则注入；补充 authlib agent 参数、AI 参数；确保 `-Djava.library.path=<natives>`、`-Dminecraft.launcher.brand=Aurora`、`-Dminecraft.launcher.version=<crate_version>`。
-12. **JVM 优化注入（仅 native + jvm_optimize）**：
-    - 调用 `gc_preset_args(jvm_gc, required_java)`；
-    - 若返回非空，先 `retain(|arg| !COLLECTORS.contains(...))` 移除版本清单自带的 GC 标志，再注入预设，随后追加 `ctx.extra_jvm_args` 拆分后的每项；
-    - 随后注入 `heap_args(memory_mb)`，即 `-Xmx<memory>M` 和 `-Xms<Xmx/2 夹在 512..2048>M`；
-    - 关闭管线或非优化模式只追加 `-Xmx`，不注入 `-Xms`。
-13. 强制追加 `mainClass`，作为最后一个 JVM 选项之前的必要参数；接着追加 `arguments.game`（或使用旧的 `minecraftArguments` 按空白切分）。
-14. **Native pipeline 特化**：追加 `ctx.extra_game_args` 拆开的每一项，若 `fullscreen` 为真则追加 `--fullscreen`。
-15. 返回 `Prepared { java: java_path, args, cwd: ctx.instance_dir }`。
-
-### 重要细节
-
-- `--tweakClass` 不是由 launcher 硬编码，而是由 LiteLoader 安装器在生成的 `minecraft-LiteLoader` 版本 JSON 的 `minecraftArguments` 中注入，启动时被 `collect_args` 原样带入。
-- `--username`、`--uuid`、`--accessToken`、`--authserver`、`--sessionserver` 属于 Minecraft 客户端协议参数，实际注入来源是版本清单 `arguments.game` 或历史 `minecraftArguments` 中的占位符替换结果；launcher 负责准备 `auth_player_name`、`auth_uuid`、`auth_access_token` 等占位符，具体 key 名取决于对应加载器清单写法。
-- 窗口尺寸来自 `resolution_width` / `resolution_height` 占位符，全屏由 `-fullscreen` 控制。
-- 最终 `cwd` 指向实例目录而非 game 目录，因此 Minecraft 会正常读写 `<instance>/saves` 等用户数据。
-
-```mermaid
-flowchart LR
-    Context["LaunchContext"] --> Pipeline["pipeline_of"]
-    Pipeline --> Prepare["prepare"]
-    Prepare --> Version["load_version"]
-    Version --> Java["find_java + probe_java_map"]
-    Java --> Libraries["扫描 libraries/rules/natives"]
-    Libraries --> Assets["下载 assetIndex/resources"]
-    Assets --> Classpath["json_provides_client → build_classpath"]
-    Classpath --> Placeholders["填充 ${...} 占位符"]
-    Placeholders --> JVM["collect args.jvm + gc_preset + heap"]
-    JVM --> GameArgs["collect game arguments"]
-    GameArgs --> NativeFix["native: extra_game_args / --fullscreen"]
-    NativeFix --> Prepared["Prepared{java,args,cwd}"]
-```
-
-**图表来源**
-
-- [launch.rs:1266-1645](../../src-tauri/src/launch.rs#L1266-L1645)
-- [launch.rs:970-1120](../../src-tauri/src/launch.rs#L970-L1120)
-
-**Section sources**
-
-- [launch.rs:1266-1645](../../src-tauri/src/launch.rs#L1266-L1645)
-- [launch.rs:970-1145](../../src-tauri/src/launch.rs#L970-L1145)
-- [loaders.rs:1051-1140](../../src-tauri/src/loaders.rs#L1051-L1140)
-
 ## Java 进程拉起、日志回传与退出码返回
 
 ### `spawn` 的行为
@@ -364,44 +502,41 @@ sequenceDiagram
 
 ## 端到端调用顺序示例
 
-下面给出一个“命令 → `LaunchContext` → `load_version` → `mirror_url_at` / `mirror_url` → download → loaders → Command”的完整序列。图中每一步都能在仓库对应文件中找到调用点。
+下面给出两条端到端序列：桌面端“命令 → `LaunchContext` → `load_version` → `mirror_url_at` → download → loaders → `Command`”，以及安卓端“命令 → `plan_android` → 平台身份 → `boot_body` 反射 `main`”。图中每一步都能在仓库对应文件中找到调用点。
 
 ```mermaid
 sequenceDiagram
-    participant FE as "前端命令"
+    participant FE as "前端"
     participant API as "lib.rs Tauri 命令"
     participant CTX as "launch::LaunchContext"
-    participant V as "launch::load_version"
-    participant M as "mirror_url/candidates"
-    participant DL as "download/download_all"
+    participant LA as "launch::prepare（桌面）"
+    participant PLAN as "plan_android（安卓）"
+    participant BOOT as "boot_body（安卓）"
+    participant CMD as "std::process::Command"
     participant LD as "loaders::install"
-    participant LA as "launch::prepare"
-    participant C as "std::process::Command"
 
     FE->>API: install_loader / launch_instance
     API->>CTX: 从实例+设置拼装 LaunchContext
-    API->>LA: prepare(&ctx, report)
-    LA->>V: load_version(ctx, version_id, 0)
-    V-->>LA: merged VersionJson
-    LA->>M: mirror_url(url, id) / candidates(source, id)
-    M-->>LA: [镜像URL..., 官方URL...]
-    LA->>DL: download / download_all(items)
-    DL-->>LA: 文件已就位
-    API->>LD: loaders::install(app, id, loader, ver)
-    LD->>LD: ensure_vanilla + installer_url + download_to_progressing
-    LD->>C: tokio::process::Command (安装器)
-    C-->>LD: 输出 + 退出码
-    LD-->>API: LoaderInstallResult
-    API->>LA: prepare 再次被 launch_instance 调用
-    LA->>C: std::process::Command.java(args, cwd)
-    C-->>FE: game-log / game-exit(code)
+    alt 桌面端
+        API->>LA: prepare(&ctx, report)
+        LA->>LA: load_version + mirror_url + download_all
+        API->>LD: loaders::install 安装加载器
+        LA->>CMD: new(java).args(args).current_dir(cwd)
+        CMD-->>FE: game-log / game-exit(code)
+    else 安卓端
+        API->>PLAN: plan_android(ctx)
+        PLAN-->>BOOT: AndroidPlan.classpath + game_args + mainClass
+        BOOT->>BOOT: build_jvm + identity_opts + 反射调用 main
+        BOOT-->>FE: 阶段串与异常链
+    end
 ```
 
 **图表来源**
 
 - [lib.rs:3654-3810](../../src-tauri/src/lib.rs#L3654-L3810)
-- [launch.rs:360-440](../../src-tauri/src/launch.rs#L360-L440)
 - [launch.rs:1266-1645](../../src-tauri/src/launch.rs#L1266-L1645)
+- [launch.rs:1410-1589](../../src-tauri/src/launch.rs#L1410-L1589)
+- [android_boot.rs:70-200](../../src-tauri/src/android_boot.rs#L70-L200)
 - [loaders.rs:420-1050](../../src-tauri/src/loaders.rs#L420-L1050)
 
 **Section sources**
@@ -411,17 +546,23 @@ sequenceDiagram
 
 ## 依赖关系分析
 
-`launch.rs` 和 `loaders.rs` 之间是单向依赖：加载器安装结束后把 `launch_version_id` 写入实例，`launch_instance` 再据此构造 `LaunchContext` 进入 `prepare`。`loaders.rs` 反向调用 `launch::find_java`、`launch::candidates`、`launch::resolve_download_source`，而 `launch.rs` 不直接知道任何加载器名字。
+`launch.rs` 与 `loaders.rs` 之间是单向依赖：加载器安装结束后把 `launch_version_id` 写入实例，`launch_instance` 再据此构造 `LaunchContext` 进入 `prepare` 或 `plan_android`。`loaders.rs` 反向调用 `launch::find_java`、`launch::candidates`、`launch::resolve_download_source`，而 `launch.rs` 不直接知道任何加载器名字。
+
+安卓侧新增了一条独立的启动依赖：`android_boot.rs::attempt` 依赖 `launch::plan_android`，`build_jvm` / `default_opts` / `identity_opts` 依赖 `device.rs` 的 api_level/soc_name，`boot_body` 又通过 JNI 倒序访问 `System.setProperty` 与 `URLClassLoader.newInstance`。`compat.rs` 与这两个启动路径都解耦，只提供纯字节的 `downgrade_configs`。
 
 ```mermaid
 graph LR
     Lib["lib.rs<br/>Tauri 命令"] --> Launch["launch.rs<br/>prepare/spawn/find_java"]
     Lib --> Loaders["loaders.rs<br/>install/install_*"]
-    Loaders --> Launch
     Launch --> Files["文件系统: versions/*.json<br/>libraries/* / assets/*"]
     Loaders --> Files
     Launch --> Cmd["std::process::Command"]
     Loaders --> TokioCmd["tokio::process::Command"]
+    Launch --> Plan["plan_android"]
+    Plan --> Boot["android_boot.rs<br/>attempt/boot_body"]
+    Boot --> Runtime["android_runtime.rs<br/>build_jvm/identity_opts"]
+    Boot --> Device["device.rs<br/>api_level/soc_name"]
+    Launch --> Compat["compat.rs<br/>downgrade_configs"]
 ```
 
 **图表来源**
@@ -429,6 +570,9 @@ graph LR
 - [lib.rs:1-80](../../src-tauri/src/lib.rs#L1-L80)
 - [launch.rs:1-110](../../src-tauri/src/launch.rs#L1-L110)
 - [loaders.rs:1-70](../../src-tauri/src/loaders.rs#L1-L70)
+- [android_runtime.rs:712-770](../../src-tauri/src/android_runtime.rs#L712-L770)
+- [android_boot.rs:70-140](../../src-tauri/src/android_boot.rs#L70-L140)
+- [compat.rs:1113-1130](../../src-tauri/src/compat.rs#L1113-L1130)
 
 **Section sources**
 
@@ -445,6 +589,9 @@ graph LR
 5. **安装器下载预置**：Forge/Neo/Cleanroom 在安装前先预置 `install_profile.json` 的库，让官方安装器跳过自身下载器，避开其无超时/无重试缺陷。
 6. **安装器 900 秒超时 + `kill_on_drop`**：避免网络僵死时挂住安装进程。
 7. **Java 进程流式回传**：stdout/stderr 各自 BufReader 在线程内逐行读取，不做全量缓存，内存增长受 `get_instance_log` 侧管理。
+8. **安卓端 JVM 单例**：`ensure_jvm` 在全局 `Mutex<Option<JniHandle>>` 中只建一份 JVM；进程内第二次 `attach_current_thread` 直接复用，不需要重复 `dlopen libjvm.so`。
+9. **平台属性按需下发**：`identity_opts` 的空值省略避免把桌面默认值泄漏到安卓 JVM，同时也减少不必要的系统属性读写。
+10. **`downgrade_configs` 幂等**：只写确实变化的键，测试覆盖重复调用仍保持备份目录一致。
 
 [无来源标注，因为本节为基于已引用实现的概括]
 
@@ -458,14 +605,15 @@ graph LR
 
 - `load_version` 解析出的 `javaVersion.majorVersion` 小于所选 JDK；若版本清单未声明则回退 17。
 - `find_java` 的决策顺序是：preferred 且 ≥ required → exact required → higher first → 列举所有候选并报错。
-- 多 JDK 场景下，建议通过实例 `java.exe` 明确指向期望 JDK，并确认其在候选列表中能被正确探测。
+- 安卓端会在 `attempt` 中比较 `running_java` 与 `required_java`，低版时报错并建议从最近任务划掉重启以避免“一个进程一个 JVM”的固有限制。
 
-**排查建议**：检查实例设置的 Java 路径、版本清单 `javaVersion`、`find_java` 错误信息中的候选列表。
+**排查建议**：检查实例设置的 Java 路径、版本清单 `javaVersion`、`find_java` 错误信息中的候选列表；安卓端查看 last_result 中的“运行时 Java X 低于版本要求的 Y”。
 
 **Section sources**
 
 - [launch.rs:970-1120](../../src-tauri/src/launch.rs#L970-L1120)
 - [launch.rs:1280-1305](../../src-tauri/src/launch.rs#L1280-L1305)
+- [android_boot.rs:120-170](../../src-tauri/src/android_boot.rs#L120-L170)
 
 ### 2. 主类不存在或 classpath 异常
 
@@ -475,13 +623,17 @@ graph LR
 
 - `mainClass` 来自 `VersionJson.mainClass`，若缺失则 `prepare` 直接报错。
 - 原版 jar 位置由 `json_provides_client` 决定：Forge/NeoForge/Cleanroom 等自装配加载器不应带上原版 jar，否则会生成自动模块并与生成的 `minecraft` 模块冲突；Fabric/Knot、Launchwrapper、LiteLoader、OptiFine 需要原版 jar。
+- 安卓端若 classpath 为空，`attempt` 会在 stage 停留在 `classpath`，并提示先去安装包页面装游戏或加载器。
+- 反射调用第 ④ 步会用 `getClassLoader` 判断类是否真的来自我们自己的 `URLClassLoader`；若是“另有其人”，通常是父加载器残留同名类。
 - 若安装了 LiteLoader，需确认对应的 `*-LiteLoader` 版本 JSON 确实包含 `--tweakClass com.mumfrey.liteloader.launch.LiteLoaderTweaker`。
 
-**排查建议**：核对 `launch_version_id` 指向的 JSON 中的 `mainClass` 与 `arguments.game`；对比 `json_provides_client` 的判定分支。
+**排查建议**：核对 `launch_version_id` 指向的 JSON 中的 `mainClass` 与 `arguments.game`；对比 `json_provides_client` 的判定分支；安卓端看第 ④ 步的“命中 / 另有其人”。
 
 **Section sources**
 
 - [launch.rs:1121-1145](../../src-tauri/src/launch.rs#L1121-L1145)
+- [launch.rs:1410-1589](../../src-tauri/src/launch.rs#L1410-L1589)
+- [android_boot.rs:240-300](../../src-tauri/src/android_boot.rs#L240-L300)
 - [loaders.rs:1051-1140](../../src-tauri/src/loaders.rs#L1051-L1140)
 
 ### 3. 端口占用或服务启动失败
@@ -510,13 +662,14 @@ graph LR
 - 仅在 native 管线 + `jvm_optimize == true` 时才会注入固定初始堆：`heap_args` 生成 `-Xmx<memory>M` 与 `-Xms<Xmx/2 夹在 512..2048>M`；compat 管线只加 `-Xmx`。
 - 默认内存为 4096 MB，可通过实例设置调整；min 512 被钳制。
 - GC 预设（g1/zgc）在 `gc_preset_args` 中按 JDK 版本选择；ZGC 低于 15 回退 G1，21+ 追加 ZGenerational。
+- 安卓端 JVM 由 `default_opts` 以 `-Xmx` + `-Xss1m` + `-Dsun.java.command=aurora.runtime.boot` 拉起，内存不足时 `describe_jint(-4)` 会输出 `JNI_ENOMEM（内存不够，堆给大了）`。
 
-**排查建议**：把实例内存调高到 6144/8192，开启 native + JVM 优化；观察启动日志中是否有 Full GC 或 metaspace 扩容。
+**排查建议**：把实例内存调高到 6144/8192，开启 native + JVM 优化；观察启动日志中是否有 Full GC 或 metaspace 扩容；安卓端关注 JNI 返回码含义。
 
 **Section sources**
 
 - [launch.rs:1645-1706](../../src-tauri/src/launch.rs#L1645-L1706)
-- [lib.rs:60-160](../../src-tauri/src/lib.rs#L60-L160)
+- [android_runtime.rs:810-845](../../src-tauri/src/android_runtime.rs#L810-L845)
 
 ### 5. 下载或镜像问题
 
@@ -536,8 +689,45 @@ graph LR
 - [loaders.rs:200-420](../../src-tauri/src/loaders.rs#L200-L420)
 - [loaders.rs:1300-1460](../../src-tauri/src/loaders.rs#L1300-L1460)
 
+### 6. 安卓 `dlopen` 失败或符号抢占
+
+**现象**：安卓端 JVM 拉起失败，错误中出现“dlopen libjvm.so 失败”或预加载某 so 失败。
+
+**根因与定位**：
+
+- `build_jvm` 严格按 `libc++_shared.so → libandroid-spawn.so → libjli.so` 的顺序尝试 `open_lib`，任一失败都会记录 to 具体文件名与详情，再继续加载 libjvm；
+- libjvm 加载成功后，`create` 查找的是 `JNI_CreateJavaVM`，不存在时明确报“libjvm.so 里没有 JNI_CreateJavaVM”；
+- 若应用私有目录被 linker 禁止 `dlopen`，`device.rs::dlopen_probe` 会把探针结果（“linker 没堵”或“dlopen 被拒：…”）放在设备就绪报告中。
+
+**排查建议**：优先看报错里“预加载 … 失败：…”，确认对应 so 是否存在、ROM 是否从 `/apex` 释放；若链路全部通过但仍报错，再看 `describe_jint` 给出的 JNI 返回码。
+
+**Section sources**
+
+- [android_runtime.rs:712-770](../../src-tauri/src/android_runtime.rs#L712-L770)
+- [android_runtime.rs:863-900](../../src-tauri/src/android_runtime.rs#L863-L900)
+- [device.rs:260-320](../../src-tauri/src/device.rs#L260-L320)
+
+### 7. 模组 `config/` 导致在 GL 翻译层崩溃
+
+**现象**：加载器安装成功、类能加载，但进入渲染阶段后立刻崩溃。
+
+**根因与定位**：
+
+- 这类模组通常留有关闭入口，动配置比改字节码安全；`downgrade_configs` 会扫描 `config/` 下可调文件，命中则改前备份到 `.aurora-compat-backup/config`。
+- 只改**真实存在**的文件，幂等执行不会叠加改动。
+- 该行为是 `compat.rs` 的第五层机制，不参与字节码变换与 AWT/Swing 引用识别。
+
+**排查建议**：切换渲染档位后重新执行一次 downgrade，对比 backup 目录确认改了哪些键；必要时恢复后单独逐项放开。
+
+**Section sources**
+
+- [compat.rs:1-20](../../src-tauri/src/compat.rs#L1-L20)
+- [compat.rs:1113-1130](../../src-tauri/src/compat.rs#L1113-L1130)
+
 ## 结论
 
-这套设计把“实例元数据”和“运行时启动”解耦：`loaders.rs` 负责把各加载器需要的资源、依赖和 launchable version JSON 准备好，`launch.rs` 则承担稳定的启动编排。`pipeline_of` 在 `prepare` 入口处分叉 native 与 compat 两条实现，`json_provides_client` 依据主类特征和 `inheritsFrom` 决定原版 jar 是否上 classpath，两者共同保证了 Fabric/Knot 与 Forge/NeoForge/Cleanroom 的不同加载模型都能正确启动。最终通过 `Prepared { java, args, cwd }` + `std::process::Command` 拉起 JVM，并以行级别日志和无输出时的失败提示把可观测性传递给前端。
+这套设计把“实例元数据”和“运行时启动”解耦：`loaders.rs` 负责把各加载器需要的资源、依赖和 launchable version JSON 准备好，`launch.rs` 承担稳定的启动编排。`pipeline_of` 在 `prepare` 入口处分叉 native 与 compat 两条实现，`json_provides_client` 依据主类特征和 `inheritsFrom` 决定原版 jar 是否上 classpath，两者共同保证了 Fabric/Knot 与 Forge/NeoForge/Cleanroom 的不同加载模型都能正确启动。
+
+桌面端通过 `Prepared { java, args, cwd }` + `std::process::Command` 拉起 JVM，并以行级别日志和无输出时的失败提示把可观测性传递给前端；安卓端则由 `plan_android` 回答“缺什么”、`build_jvm` 预加载共享库并以 RTLD_GLOBAL 避免符号抢占、`identity_opts` 按需下发 `os.name/os.version/cpu.name/ActiveProcessorCount`、`compat::downgrade_configs` 按渲染档位把已存在的 `config/` 钉回安全值，最终在 Surface 已 current 的线程上用反射调用 `main`。两条路径共享同一份 `LaunchContext` 与 `VersionJson` 解析结果，但在是否执行外部 JVM、如何拼装 classpath、以及如何报告错误这几个关键点上清晰分开，避免了“手机上也想 spawn 子进程”或“桌面端拿到安卓独有属性”两类混淆。
 
 [无来源标注，因为本节为全文总结]

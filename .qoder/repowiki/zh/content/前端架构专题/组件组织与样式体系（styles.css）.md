@@ -17,15 +17,16 @@
 4. [双主题切换机制](#双主题切换机制)
 5. [极光品牌渐变](#极光品牌渐变)
 6. [全局布局与滚动条](#全局布局与滚动条)
-7. [通用交互约定](#通用交互约定)
-8. [内嵌通用组件的组织形式与 Props 契约](#内嵌通用组件的组织形式与-props-契约)
-9. [依赖关系分析](#依赖关系分析)
-10. [扩展新主题的实操步骤](#扩展新主题的实操步骤)
-11. [常见问题排查](#常见问题排查)
-12. [结论](#结论)
+7. [安卓横屏与安全区适配](#安卓横屏与安全区适配)
+8. [通用交互约定](#通用交互约定)
+9. [内嵌通用组件的组织形式与 Props 契约](#内嵌通用组件的组织形式与-props-契约)
+10. [依赖关系分析](#依赖关系分析)
+11. [扩展新主题的实操步骤](#扩展新主题的实操步骤)
+12. [常见问题排查](#常见问题排查)
+13. [结论](#结论)
 
 ## 文档目的
-本文说明 Aurora Launcher 前端界面如何通过 `src/styles.css` 建立可主题化的设计语言，以及 `src/App.tsx` 中「内嵌通用组件」的组织方式。它面向希望理解主题 Token、品牌色、布局约束和通用组件 Props 的开发者与维护者，也适合不熟悉源码的阅读者按层级理解。
+本文说明 Aurora Launcher 前端界面如何通过 `src/styles.css` 建立可主题化的设计语言，以及 `src/App.tsx` 中「内嵌通用组件」的组织方式。它面向希望理解主题 Token、品牌色、布局约束和通用组件 Props 的开发者与维护者，也适合不熟悉源码的阅读者按层级理解。同时覆盖在 Android WebView / 横屏 / 有刘海安全区的手机上如何保持实例管理面板与整页壳层的正确显示。
 
 核心要点包括：
 - CSS 自定义属性作为主题 Token 的来源。
@@ -33,6 +34,7 @@
 - 极光渐变 `--aurora` 在两种主题下保持品牌三段色。
 - 应用 Shell、侧边栏、主内容区的最小宽度、窗口尺寸与 `tauri.conf.json` 的双重约束。
 - 按钮禁用态、滚动条、Flex 布局断言等通用交互约定。
+- 触屏与手机布局：dvh/svh/lvh 双声明、`env(safe-area-inset-*)` 安全区、`.modal.wide` 变宽弹窗与窄屏纵向流式排布。
 - `App.tsx` 内部函数式组件的分类、命名约定与典型 Props。
 - 新增主题时需要修改的文件顺序与注意事项。
 
@@ -48,7 +50,7 @@ Aurora Launcher 的前端由三个基础文件构成启动链路：
 ```mermaid
 flowchart LR
     Index["index.html<br/>挂载 #root"] --> Main["main.tsx<br/>React 根节点"]
-    Main --> Styles["styles.css<br/>Token、布局、主题"]
+    Main --> Styles["styles.css<br/>Token、布局、主题、移动适配"]
     Main --> App["App.tsx<br/>路由与内嵌组件"]
     App --> Api["api.ts<br/>数据类型"]
 ```
@@ -112,18 +114,18 @@ flowchart TD
 
 **图示来源**
 - [styles_css_theme_switch:1-65](file://src/styles.css#L1-L65)
-- [app_theme_logic:304-331](file://src/App.tsx#L304-L331)
+- [app_theme_logic:354-381](file://src/App.tsx#L354-L381)
 
 在 `App.tsx` 中：
 - 初始化时根据 `settings.ui_theme` 或默认 `dark` 调用 `resolveTheme`，并把结果应用到 `html` 的 `data-theme`。
 - `toggleTheme` 会计算下一个主题，把新的 `ui_theme` 保存回设置，从而让浏览器后续重新渲染时保持一致。
 - 主题切换按钮通过当前 `ui_theme` 显示 Sun 或 Moon 图标，并调整提示信息。
 
-需要注意的是，`css "color-scheme"` 也被随主题更新，这样浏览器原生输入控件可以配合系统明暗。
+需要注意的是，除 `:root` 的 `color-scheme` 之外，`App.tsx` 还会同步更新 `<meta name="theme-color">`，这样 Android 状态栏可以配合系统的明暗。此外，当 `ui_theme = "system"` 时会额外注册 `prefers-color-scheme` 的 change 监听，让系统在深浅色之间切换时立即重刷 Token。
 
 **小节来源**
 - [styles_css_light_token:66-120](file://src/styles.css#L66-L120)
-- [app_theme_logic:304-331](file://src/App.tsx#L304-L331)
+- [app_theme_logic:354-381](file://src/App.tsx#L354-L381)
 
 ## 极光品牌渐变
 `--aurora` 是 Aurora 的品牌装饰色，定义为三段线性渐变：
@@ -142,8 +144,9 @@ flowchart TD
 - 主按钮背景。
 - 导航活跃项左侧渐变指示条。
 - 页眉装饰圆点等品牌装饰标记。
+- `.progress-fill` 下载进度条使用同款 `linear-gradient(90deg, #7ea7ff, #8ff0c8 55%, #8f7cff)` 保持视觉家族一致。
 
-在亮色主题中，注释明确说明“文字/描边用深薄荷保证对比度；装饰渐变保持极光色不变”。因此新增 UI 元素应尽量复用 `var(--aurora)` 或 `var(--accent)`，而不是再次写死 `#8ff0c8` 这类具体色值。
+在亮色主题中，注释明确说明"文字/描边用深薄荷保证对比度；装饰渐变保持极光色不变"。因此新增 UI 元素应尽量复用 `var(--aurora)` 或 `var(--accent)`，而不是再次写死 `#8ff0c8` 这类具体色值。
 
 ```mermaid
 graph LR
@@ -155,13 +158,13 @@ graph LR
     AuroralGradient --> BrandLogo["品牌 Logo"]
     AuroralGradient --> PrimaryButton["主按钮"]
     AuroralGradient --> ActiveIndicator["活跃导航指示条"]
+    AuroralGradient --> ProgressFill["下载进度条"]
     AuroralGradient --> EyebrowDot["页眉装饰圆点"]
 ```
 
 **图示来源**
 - [styles_css_aurora_var:20-20](file://src/styles.css#L20-L20)
-- [app_active_indicator:220-250](file://src/styles.css#L220-L250)
-- [app_hero_dot:300-320](file://src/styles.css#L300-L320)
+- [styles_css_progress_fill:1764-1774](file://src/styles.css#L1764-L1774)
 
 **小节来源**
 - [styles_css_aurora_var:20-20](file://src/styles.css#L20-L20)
@@ -171,17 +174,19 @@ graph LR
 `html`、`body`、`#root` 都被设置为 `height: 100%`，这使整个根容器能够撑满 WebView 高度。
 
 #### body 布局约束
-`body` 具有三项重要约束：
+桌面端 `body` 具有三项重要约束：
 1. `min-width: 1080px`：这是最小可用宽度。
 2. `overflow: hidden`：防止 body 自身出现滚动条，滚动交由 `.app-shell` 或其内部子容器处理。
 3. 背景使用径向渐变叠加 `--bg`，在暗色下提供更丰富的氛围底色。
+
+在窄屏（Android WebView / 手机竖屏）下，这两条会被下一节中的媒体查询覆写为 `min-width: 0` + `overflow: auto`，允许整页纵向滚动。
 
 #### 窗口尺寸双重约束
 桌面窗口的尺寸同时受 Web 层和 Tauri 层约束：
 - Web 层：`body` 的 `min-width: 1080px`。
 - Tauri 层：`src-tauri/tauri.conf.json` 中配置 `width: 1280`、`minWidth: 1080`、`minHeight: 680`。
 
-这意味着界面最小宽度在两个层面都为 1080px；初始窗口宽度为 1280px，允许用户放大；最小高度为 680px。二者必须保持一致，否则可能出现“Tauri 允许缩小但 body 横向溢出”或反之的情况。
+这意味着界面最小宽度在两个层面都为 1080px；初始窗口宽度为 1280px，允许用户放大；最小高度为 680px。二者必须保持一致，否则可能出现"Tauri 允许缩小但 body 横向溢出"或反之的情况。
 
 #### Shell 结构
 `.app-shell` 是应用主外壳：
@@ -211,6 +216,74 @@ flowchart TB
 - [styles_css_app_shell:140-180](file://src/styles.css#L140-L180)
 - [tauri_conf_json_window:12-22](file://src-tauri/tauri.conf.json#L12-L22)
 
+## 安卓横屏与安全区适配
+在 Android APK 打包场景下，WebView 会以 360–430 CSS px 的窗口宽度运行；若不做适配，`body min-width: 1080px` 会强制产生横向滚动，而 `height: 100vh` 在地址栏收起/展开时也不稳定。为此 `styles.css` 末尾追加了两段专门的媒体查询，覆盖桌面端的固定尺寸假设。
+
+#### dvh / svh / lvh 双声明
+所有涉及"撑满一屏"的高度都写作两条：先 `vh` 再 `dvh`。例如 `.manager-modal`：
+
+```css
+.manager-modal {
+  height: 100vh;
+  height: 100dvh;
+  max-height: 100vh;
+  max-height: 100dvh;
+}
+```
+
+原因是老 WebView（真机为 Chromium 97）不认识 `dvh` 单位——遇到无法解析的声明会直接丢弃整条规则，如果只保留 `dvh` 就等于没写。同样地，横屏布局里 `.app-shell` 与 `.main-content` 均使用 `100vh` / `100dvh` 配对声明。
+
+#### 竖屏流式布局（`@media (max-width: 1079px)`）
+该段将桌面 Shell 折叠成上下两栏：
+- 解除 `body` 的 `min-width: 1080px`，改为 `min-width: 0` + `overflow: auto`。
+- `.app-shell` 从横向 flex 切换为 `flex-direction: column`、`height: auto`、`min-height: 100vh`、`overflow: visible`。
+- `.sidebar` 变成整宽顶栏（无右描边，改底部描边），仅保留七个顶级入口，通过 `.nav-mobile` 网格显示；桌面侧的资源类目与加载器细分子菜单（`.nav-sub`）隐藏。
+- 所有栅格容器（`.stats-grid`、`.quick-grid`、`.instance-grid`、`.filter-grid`、`.two-columns`、`.music-grid`）退化为单列。
+- `.kind-tabs` 在移动端以 chip 行形式承接桌面侧栏里的资源类目筛选。
+- 触控热区最小高度提升到 40px：`.manager-tab`、`.ghost-button`、`.primary-button`、`.danger-button`、`.side-button`。
+- 显式设定 `body { overflow-x: hidden }`，因为遮罩层是居中网格，只要页面存在一点横向溢出，居中弹窗就会整体右移被屏幕边缘切掉。
+
+#### 横屏（`@media (max-width: 1079px) and (orientation: landscape)`）
+Minecraft 本身是横屏玩的，因此手机横屏恢复左右分栏：
+- 恢复 `flex-direction: row`，`.sidebar` 变为固定 196px 的左栏，`.main-content` 走右侧独立滚动。
+- 侧栏 padding 使用 `calc(Xpx + env(safe-area-inset-*, 0px))` 四角展开，把系统状态栏、三键导航条、刘海避让出来；由于部分 ROM 上 `env()` 读不到值，顶部另给 12px 兜底，避免品牌字被时钟盖住。
+- 主内容区 padding 同样带 `env(safe-area-inset-top/right)`，右下角留出 24px 底部余量。
+- 页眉 `.topbar h1` 字号缩到 21px，`.eyebrow` 缩到 9px——横屏只有 ~360 CSS px 高，两行标题就占了四分之一。
+- 侧栏按钮 `.side-button` 的 `min-height` 收回到 34px（竖屏为 40px），侧栏间距压缩到 2px。
+- 栅格恢复为 `repeat(2, minmax(0, 1fr))` 双列。
+- 全屏抽屉改成居中对话框：`.modal` / `.modal.wide` 使用 `width: min(92vw, 720px)`、`max-height: 92vh`（同时给出 `92dvh` 兜底）、圆角 14px；`.modal.wide.manager-modal` 放宽至 `min(94vw, 860px)` / 92vh。
+- `body` 在横屏下重新设回 `overflow: hidden`，滚动完全交给 `.main-content` 自己处理。
+
+#### `.modal.wide` 的三个类名
+`.modal.wide` 是一个复合修饰符，负责把标准模态框宽度从默认 560px 提到 680px（桌面）。在移动端有两处专门覆写：
+- 竖屏下为了让实例管理面板铺满整屏，必须写成 `.modal.wide.manager-modal` 才能生效——`.modal.wide` 的特异性高于单独的 `.manager-modal`，光写后者永远打不过前者，结果就是"遮罩层居中把面板往右推半截、右边按钮全被切"。
+- 横屏下把 `.modal.wide` 与 `.modal` 一起改成 `min(92vw, 720px)` 的居中对话框，把"全屏高度的抽屉"降级为"有边距的浮层"，避免内容被压成一条窄带。
+
+```mermaid
+flowchart TB
+    Viewport["视口宽度 ≤ 1079px"] --> Portrait["@media (max-width: 1079px)<br/>竖屏流式布局"]
+    Viewport --> Landscape["@media (max-width: 1079px) and (orientation: landscape)<br/>横屏左右分栏"]
+    Portrait --> BodyPortrait["body: min-width 0 / overflow auto / overflow-x hidden"]
+    Portrait --> ShellPortrait[".app-shell: column, min-height 100vh"]
+    Portrait --> ModalWidePortrait[".modal.wide{width:100%}<br/>.modal.wide.manager-modal{width:100vw}"]
+    Portrait --> ManagerModal[".manager-modal{height:100vh; height:100dvh}"]
+    Landscape --> BodyLand["body: overflow hidden"]
+    Landscape --> ShellLand[".app-shell: row, 100vh / 100dvh"]
+    Landscape --> SidebarLand[".sidebar: 196px + env(safe-area-inset-*)"]
+    Landscape --> MainLand[".main-content: 100vh / 100dvh + 安全区 padding"]
+    Landscape --> ModalLand[".modal.wide{min(92vw,720px), 92vh/92dvh}"]
+```
+
+**图示来源**
+- [styles_css_mobile_portrait:3247-3337](file://src/styles.css#L3247-L3337)
+- [styles_css_mobile_landscape:3339-3469](file://src/styles.css#L3339-L3469)
+- [styles_css_modal_wide_desktop:1718-1720](file://src/styles.css#L1718-L1720)
+
+**小节来源**
+- [styles_css_mobile_portrait:3247-3337](file://src/styles.css#L3247-L3337)
+- [styles_css_mobile_landscape:3339-3469](file://src/styles.css#L3339-L3469)
+- [styles_css_modal_wide_desktop:1718-1720](file://src/styles.css#L1718-L1720)
+
 ## 通用交互约定
 #### 按钮禁用态
 全局 `button` 规则设置了通用行为：
@@ -222,7 +295,7 @@ flowchart TB
 - `cursor: not-allowed`
 - `opacity: 0.45`
 
-因此不需要在每个按钮类上重复实现禁用外观。
+因此不需要在每个按钮类上重复实现禁用外观。移动端还会通过 `.side-button`、`.primary-button` 等类名把触控热区拉到至少 34–40px。
 
 #### 滚动条定制
 WebKit 滚动条被全局定制：
@@ -232,7 +305,7 @@ WebKit 滚动条被全局定制：
 - 圆角和 `background-clip: padding-box` 使滑块边缘更柔和。
 
 #### Flex 布局断言
-多处组件采用固定 Flex 行为作为“断言”：
+多处组件采用固定 Flex 行为作为"断言"：
 - `.account-card` 使用 `display: flex; align-items: center; gap: 10px`。
 - `.side-button` 使用 `align-items: center; gap: 11px`。
 - `.pill` 使用 `inline-flex; align-items: center; gap: 5px`。
@@ -253,7 +326,7 @@ WebKit 滚动条被全局定制：
 - [styles_css_hero_notice:450-520](file://src/styles.css#L450-L520)
 
 ## 内嵌通用组件的组织形式与 Props 契约
-`App.tsx` 并未按单文件组件目录组织，而是把多个函数式组件定义在该文件中，并以“类型 + 纯函数组件 + 小工具函数”的方式管理。这属于“内嵌通用组件”模式：组件与视图数据定义共存于单一大型文件，便于快速维护，但也要求明确的命名与 Props 约定。
+`App.tsx` 并未按单文件组件目录组织，而是把多个函数式组件定义在该文件中，并以"类型 + 纯函数组件 + 小工具函数"的方式管理。这属于"内嵌通用组件"模式：组件与视图数据定义共存于单一大型文件，便于快速维护，但也要求明确的命名与 Props 约定。
 
 #### 类型先行的组织方式
 文件顶部集中导出 TypeScript 类型，例如：
@@ -276,6 +349,7 @@ WebKit 滚动条被全局定制：
 - **表单类**：`instance-select`、账号与设置相关的输入框、密码显隐按钮、搜索输入、地区 banner。
 - **导航类**：侧边栏 `.sidebar`、导航按钮 `.side-button`、账户卡片、底部工具区。
 - **数据展示类**：资源列表、实例列表、加载器目录、下载进度、版本信息。
+- **弹层类**：`.modal`、`.modal.wide`、`.manager-modal`（实例管理面板，跨桌面/竖屏/横屏三种形态）。
 
 #### 典型 Props 契约建议
 由于组件大多以 JSX 片段形式出现在 `App.tsx` 内部，推荐按以下思路定义 Props：
@@ -289,9 +363,10 @@ WebKit 滚动条被全局定制：
 | 面板 | `title`、`children`、`visible`、`close` | 控制面板显示与关闭。 |
 | 资源行 | `name`、`version`、`downloadCount`、`url` | 描述一个可下载资源。 |
 | 仪表盘/概览 | `stats`、`charts` | 只负责展示，图表数据来自外部 state。 |
+| 模态框 | `open`、`wide`、`managerMode`、`onClose`、`footer` | 组合出 `.modal .wide[.manager-modal]` 三种尺寸变体。 |
 
 #### 图标与品牌资源
-`App.tsx` 引入大量 lucide-react 图标，并用 `type Icon = typeof Boxes` 做统一类型。按钮与标签通常按 `{ icon: Icon }[]` 形式传递图标元数据，而不是直接写 `<Svg />`。这与 `styles.css` 中的品牌 Token 共同构成“图标 + 品牌色”的组件契约。
+`App.tsx` 引入大量 lucide-react 图标，并用 `type Icon = typeof Boxes` 做统一类型。按钮与标签通常按 `{ icon: Icon }[]` 形式传递图标元数据，而不是直接写 `<Svg />`。这与 `styles.css` 中的品牌 Token 共同构成"图标 + 品牌色"的组件契约。
 
 #### 视图与常量
 文件还集中定义了 View 类型枚举、`resourceKinds`、`loaderEntries`、`loaderOptions`、`sortOptions`、`kindLabels` 等映射表。这些数据被下拉选项、筛选器和标签组件共用，避免重复硬编码。
@@ -351,6 +426,7 @@ classDiagram
         +buttonRenderer(props)
         +inputRenderer(value)
         +panelRenderer(visible)
+        +modalRenderer(open, wide, managerMode)
     }
 
     AppComponents --> Instance : "使用"
@@ -375,7 +451,7 @@ classDiagram
 - `main.tsx` 引入 `App` 和 `styles.css`。
 - `App.tsx` 引入 Tauri 事件 API、Webview API 和 `./api`。
 - `App.tsx` 通过 `saveSettings({ ...settings, ui_theme })` 持久化主题选择，从而让 `data-theme` 跨会话生效。
-- `styles.css` 被全局注入，作用于所有组件。
+- `styles.css` 被全局注入，作用于所有组件；其末端的移动媒体查询依赖 `App.tsx` 生成的 `.manager-modal`、`.modal.wide` 等类名来接管实例管理面板的显示。
 
 ```mermaid
 flowchart LR
@@ -387,17 +463,19 @@ flowchart LR
     AppTs --> TauriWebview["@tauri-apps/webview"]
     AppTs --> SettingsApi["保存 settings.ui_theme"]
     SettingsApi --> ThemeToken[":root / [data-theme]"]
+    StylesCss --> MobileMedia["@media ≤1079px 与横屏规则"]
+    MobileMedia -.覆盖.-> AppModal[".modal.wide.manager-modal"]
 ```
 
 **图示来源**
 - [main_tsx:1-10](file://src/main.tsx#L1-L10)
-- [app_tsx_theme_flow:304-331](file://src/App.tsx#L304-L331)
+- [app_tsx_theme_flow:354-381](file://src/App.tsx#L354-L381)
 - [styles_css_tokens:1-65](file://src/styles.css#L1-L65)
 
 **小节来源**
 - [index_html:1-13](file://index.html#L1-L13)
 - [main_tsx:1-10](file://src/main.tsx#L1-L10)
-- [app_tsx_theme_flow:304-331](file://src/App.tsx#L304-L331)
+- [app_tsx_theme_flow:354-381](file://src/App.tsx#L354-L381)
 
 ## 扩展新主题的实操步骤
 若要增加新的主题，或者调整现有明暗主题，请按以下顺序操作：
@@ -420,11 +498,11 @@ flowchart LR
    主题切换按钮的 `onClick` 与提示文案都基于 `ui_theme` 判定，新增主题后需确认切换逻辑不会抛错，并保留 `data-theme` 写法。
 
 5. **验证布局与对比度**  
-   由于 `body min-width: 1080px` 和 `tauri.conf.json` 的 `minWidth`、`minHeight` 存在双重约束，新增主题后应在 1080px、1280px、全屏等尺寸下检查：
-   - 是否有横向滚动。
-   - 文字与背景是否满足可读性。
-   - `--aurora` 和品牌装饰是否仍然符合预期。
+   由于 `body min-width: 1080px` 和 `tauri.conf.json` 的 `minWidth`、`minHeight` 存在双重约束，且在 Android WebView 上还会命中 `@media (max-width: 1079px)` 与横屏两段规则，新增主题后应在 360px 竖屏、360px 横屏、1080px、1280px、全屏等尺寸下检查：
+   - 是否有横向滚动；横屏下 `.main-content` 是否正确接管滚动。
+   - 文字与背景是否满足可读性；`--aurora` 和品牌装饰是否仍然符合预期。
    - `::-webkit-scrollbar` 与新背景色是否对比足够。
+   - `.modal.wide` / `.modal.wide.manager-modal` 三种形态（桌面 680px、竖屏 100vw、横屏 `min(94vw, 860px)`）在新主题下都可见且不越界。
 
 ```mermaid
 sequenceDiagram
@@ -445,11 +523,11 @@ sequenceDiagram
 ```
 
 **图示来源**
-- [app_tsx_toggle:329-331](file://src/App.tsx#L329-L331)
+- [app_tsx_toggle:379-381](file://src/App.tsx#L379-L381)
 - [styles_css_theme_selectors:1-65](file://src/styles.css#L1-L65)
 
 **小节来源**
-- [app_tsx_theme_logic:304-331](file://src/App.tsx#L304-L331)
+- [app_tsx_theme_logic:354-381](file://src/App.tsx#L354-L381)
 - [styles_css_theme_selectors:1-120](file://src/styles.css#L1-L120)
 - [tauri_conf_json_window:12-22](file://src-tauri/tauri.conf.json#L12-L22)
 
@@ -463,14 +541,14 @@ sequenceDiagram
 处理方式：
 优先在 Token 层面修复；再检查组件中是否存在例外颜色。
 
-#### 问题二：窗口宽度小于 1080px 出现横向滚动
+#### 问题二：桌面窗口宽度小于 1080px 出现横向滚动
 原因通常是：
 - `styles.css` 中 `body` 有 `min-width: 1080px`。
 - `tauri.conf.json` 中 `minWidth` 与 `width` 不一致。
 - 某个卡片或列表使用了固定像素宽度而未参与 flex 自适应。
 
 处理方式：
-把 `minWidth` 与 `min-height` 与前端最小宽高约定对齐，并检查局部容器的绝对宽度。
+把 `minWidth` 与 `min-height` 与前端最小宽高约定对齐，并检查局部容器的绝对宽度。若目标是手机竖屏而非桌面小窗，则应命中 `@media (max-width: 1079px)`，此时 `min-width` 会被重置为 0。
 
 #### 问题三：滚动条在新背景下不可见
 滚动条 Thumb 颜色是固定浅色/深色，如果面板背景与其对比不足，会导致滚动条难以察觉。
@@ -490,10 +568,30 @@ sequenceDiagram
 处理方式：
 对非 `button` 的可交互元素复用 `opacity: 0.45` 并添加 `pointer-events: none` 的禁用态语义。
 
+#### 问题六：Android 上实例管理面板右侧被切
+原因通常是 `.manager-modal` 缺少 `.modal.wide` 复合选择器。桌面端 `.modal.wide` 的特异性高于 `.manager-modal`，单独写的 `.manager-modal { width: 100vw }` 永远不会生效，最终面板宽度取 `.modal.wide` 的 680px，被居中的遮罩层推出屏幕右边。
+
+处理方式：
+必须使用 `.modal.wide.manager-modal` 才能在竖屏下铺满 `100vw`；横屏下则改用 `.modal.wide { width: min(92vw, 720px) }` 与 `.modal.wide.manager-modal { width: min(94vw, 860px) }` 的组合，同时保留 `max-height: 92vh; max-height: 92dvh` 双声明。
+
+#### 问题七：老设备 WebView 上高度失效
+Chromium 97 之类的旧内核不认识 `dvh`，会把无法解析的整条声明丢掉；如果只用 `dvh` 就等于没写。
+
+处理方式：
+凡是依赖视口高度的地方，一律成对书写：先 `100vh`，后 `100dvh`；需要最大高度时同理。此约定同样适用于横屏下的 `.app-shell`、`.sidebar`、`.main-content`、`.manager-modal` 与 `.modal.wide`。
+
+#### 问题八：横屏下内容被状态栏遮挡
+横屏时系统状态栏压在左上角、三键导航条占用右侧、刘海屏可能占据一侧。
+
+处理方式：
+在侧栏与主内容的 padding 上使用 `calc(Npx + env(safe-area-inset-{top,right,bottom,left}, 0px))`，并在顶部额外给出 12px 兜底，避免部分 ROM 上 `env()` 解析失败导致元素重叠。
+
 **小节来源**
 - [styles_css_button_disabled:88-95](file://src/styles.css#L88-L95)
 - [styles_css_scrollbar:97-119](file://src/styles.css#L97-L119)
 - [styles_css_body_min_width:66-95](file://src/styles.css#L66-L95)
+- [styles_css_mobile_manager_modal:3300-3337](file://src/styles.css#L3300-L3337)
+- [styles_css_mobile_landscape_safe_area:3355-3410](file://src/styles.css#L3355-L3410)
 
 ## 结论
 Aurora Launcher 的前端样式体系以 `styles.css` 中的 CSS 自定义属性为核心：  
@@ -501,7 +599,8 @@ Aurora Launcher 的前端样式体系以 `styles.css` 中的 CSS 自定义属性
 - `:root[data-theme="light"]` 仅覆写 Token，不改变 Token 名称；  
 - `--aurora` 三段极光渐变贯穿品牌标识；  
 - `body min-width: 1080px` 与 `tauri.conf.json` 的 `minWidth`、`minHeight` 共同约束最小窗口；  
+- 在 Android WebView 与横屏场景下，`@media (max-width: 1079px)` 及其横屏子集解除 `min-width` 锁定、切换到流式排版，并使用 dvh/vh 双声明与 `env(safe-area-inset-*)` 适配现代手机的安全区；`.modal.wide` 的三种尺寸形态（桌面 680px、竖屏 100vw、横屏居中对话框）覆盖实例管理面板在不同视口下的表现；  
 - 按钮禁用态、滚动条、Flex 对齐与 Token 使用构成统一的交互约定；  
-- `App.tsx` 的“内嵌通用组件”通过类型先行、Props 契约和统一 Button/Card/List/Panel 类名，在大文件中维持可扩展的结构。
+- `App.tsx` 的"内嵌通用组件"通过类型先行、Props 契约和统一 Button/Card/List/Panel/Modal 类名，在大文件中维持可扩展的结构。
 
-遵循本文件的 Token 分类、主题覆盖流程、布局约束和内嵌组件 Props 约定，可以在不破坏既有视觉语义的前提下，扩展新功能、优化兼容性，并为将来拆分为更细粒度组件文件预留接口。
+遵循本文件的 Token 分类、主题覆盖流程、布局约束、移动安全区约定和内嵌组件 Props 约定，可以在不破坏既有视觉语义的前提下，扩展新功能、优化兼容性，并为将来拆分为更细粒度组件文件预留接口。

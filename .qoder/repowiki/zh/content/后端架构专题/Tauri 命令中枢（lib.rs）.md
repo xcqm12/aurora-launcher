@@ -4,14 +4,13 @@
 **本文档引用的文件**
 - [lib.rs](file://src-tauri/src/lib.rs)
 - [main.rs](file://src-tauri/src/main.rs)
-- [Cargo.toml](file://src-tauri/Cargo.toml)
 - [loaders.rs](file://src-tauri/src/loaders.rs)
 - [ai.rs](file://src-tauri/src/ai.rs)
 - [auth.rs](file://src-tauri/src/auth.rs)
 - [changelog.rs](file://src-tauri/src/changelog.rs)
 - [content.rs](file://src-tauri/src/content.rs)
 - [launch.rs](file://src-tauri/src/launch.rs)
-- [lyrics.rs](file://src/tauri/src/lyrics.rs)
+- [lyrics.rs](file://src-tauri/src/lyrics.rs)
 - [moddb.rs](file://src-tauri/src/moddb.rs)
 - [music.rs](file://src-tauri/src/music.rs)
 - [multiplayer.rs](file://src-tauri/src/multiplayer.rs)
@@ -20,6 +19,7 @@
 - [update.rs](file://src-tauri/src/update.rs)
 - [yggdrasil.rs](file://src-tauri/src/yggdrasil.rs)
 - [api.ts](file://src/api.ts)
+- [App.tsx](file://src/App.tsx)
 </cite>
 
 ## 目录
@@ -181,6 +181,15 @@ graph TB
 - `LoaderInfo`：**加载器枚举项**，标记 `Serialize`，字段为 `id`、`name`、`kind`、`support`。`id` 取值包括 `vanilla`、`fabric`、`legacyfabric`、`forge`、`neoforge`、`optifine`、`cleanroom`、`labymod`、`liteloader`；`kind` 区分为 `official`、`loader`、`special`、`client`、`legacy`；`support` 用简短英文标注该加载器的支持方式（如 `"installer adapter"`、`"manual import"`）。
 - `LoaderCatalog`：**加载器版本清单**，仅在 `loader_versions` 命令内部使用，字段为 `id`、`name`、`game_version`、`versions: Vec<String>`、`installer_url`（Fabric/LegacyFabric 的稳定安装器 Jar 地址）、`installer_template`（Forge/NeoForge 的安装器 URL 模板）、`page`（加载器官网页）、`note`（前端提示文案）。
 
+#### LoaderInstallResult
+
+`LoaderInstallResult` 定义于 `loaders.rs`，是所有安装类命令（`install_loader`、`download_loader_installer`）的统一返回值契约，字段为：
+- `version_id: String` —— 安装完成后实例上体现的版本编号。对 Fabric/Forge/NeoForge/LegacyFabric 形如 `fabric-loader-0.16.14-1.21.1`，对 OptiFine 为自定义 id；对 **Vanilla** 则直接是原版的 Minecraft 主版本号（如 `1.20.4`），因为原版不存在「加载器版本」的概念。
+- `installer: String` —— 可打开的版本清单路径（如 `<instance>/game/versions/<id>/<id>.json`）。Vanilla 分支填写的是 `{game}/versions/{minecraft}/{minecraft}.json` 而非安装器 jar 路径。
+- `log: String` —— 本次安装的文本日志尾部（经 `tail_log` 截断）。
+
+由于 `version_id` 对 Vanilla 语义不同，前端比较升级/降级时使用 `compareLoaderVersions` 做逐数字段对比：当实例原本没有 `loader_version`（Vanilla 实例通常为 `""`）时，Diff 恒为 0，UI 显示 `加载器安装完成：<version_id>`；当目标版本与已有 `loader_version` 不同才显示 `已更新` / `已降级`。这一差异直接影响用户在「加载器」页看到的提示文案。
+
 #### ChangelogEntry
 
 `ChangelogEntry` 在 `changelog.rs` 中定义，用于把 Markdown 分段解析成结构化条目后返回给前端。它不在 `lib.rs` 内，但其 JSON 形态通过 `#[derive(Serialize)]` 暴露给上层命令。
@@ -235,7 +244,7 @@ graph TB
 
 上述所有结构体均在 `tauri::generate_handler!` 之外、靠近 `instance_mod_backups` / `instance_mod_rollback` 的位置集中定义，随命令一起通过 `#[tauri::command]` 属性暴露给前端 `invoke('instance-mod-backups', {...})` 与 `invoke('instance-mod-rollback', {...})` 调用。
 
-### 加载器相关命令契约
+### 加载器相关命令契约与 vanilla 路由
 
 下表列出 `lib.rs` 中注册的四个加载器命令的输入输出契约。它们都位于 `loaders` 模块之上，`install_loader` 进一步委托给 `loaders::install(app, instance_id, loader, version).await` 完成真正的下载与安装。
 
@@ -244,11 +253,37 @@ graph TB
 | `list_loaders` | 无 | `Vec<LoaderInfo>` | 返回支持的加载器枚举（Fabric/LegacyFabric/Forge/NeoForge/OptiFine/Cleanroom/LabyMod/LiteLoader/Vanilla），`kind` 区分 `official`/`loader`/`special`/`client`/`legacy` |
 | `loader_versions` | `id`, `game_version` | `Result<LoaderCatalog, String>` | 按加载器与 Minecraft 版本拉取可用版本；Fabric/LegacyFabric 走 meta.fabricmc.net，Forge 走 maven.minecraftforge.net 并补全 promotions_slim.json，NeoForge 走 maven.neoforged.net，OptiFine 抓取 optifine.net/downloads，LabyMod/LiteLoader 给出安装说明 |
 | `download_loader_installer` | `instance_id`, `url` | `Result<String, String>` | 校验 HTTPS 白名单（`allowed_installer_host`），下载到 `<instance>/downloads/`，上限 512 MiB，返回安装器绝对路径 |
-| `install_loader` | `instance_id`, `loader`, `version` | `Result<LoaderInstallResult, String>` | 调度 `loaders::install`；`LoaderInstallResult` 含 `version_id`、`installer`、`log`，并通过 `emit("loader-progress")` 推送阶段、文件名与下载量 |
+| `install_loader` | `instance_id`, `loader`, `version` | `Result<LoaderInstallResult, String>` | 转发到 `loaders::install`，由其执行运行态检查与 `install_inner` 分发 |
 
 `loader_versions` 还会通过 `loader_label(id)` 取得显示名称与官网链接（Fabric/Forg e/NeoForge/OptiFine/Cleanroom/LabyMod/LiteLoader 均有映射），并为不同加载器填写不同的 `note` 文案。`loader_label` 对于未覆盖的 `id` 会返回默认值 `"未知加载器"` 与 `https://minecraft.net/`。
 
-安装器地址白名单集中在 `allowed_installer_host(host)`，仅放行以下域名及其通配后缀：
+#### install_loader 到 install_inner 的 dispatch 变化点
+
+`lib.rs` 中的 `install_loader` 函数当前是一行纯转发：
+
+- 签名：`async fn install_loader(app: tauri::AppHandle, instance_id: String, loader: String, version: String) -> Result<loaders::LoaderInstallResult, String>`
+- 实现：`loaders::install(app, instance_id, loader, version).await`
+
+真正的分派逻辑位于 `loaders::install_inner`，其最前端即处理 vanilla 分支：
+
+```rust
+async fn install_inner(app, instance_id, loader, version) -> Result<LoaderInstallResult, String> {
+    if loader == "vanilla" {
+        return install_vanilla(app, instance_id, version).await;
+    }
+    // …… optifine 分支、其余分支 ……
+}
+```
+
+也就是说，`install_loader` 这个命令本身**并不包含 vanilla 的特殊判断**，而是由下游的 `install_inner` 负责分流。这一归属变化意味着：
+
+1. **运行态保护现在发生在 `loaders::install` 中**，位于 `install_inner` 之前。它会通过 `LaunchState.status` 查看该实例的状态是否为 `running` / `preparing`，若是则返回错误 `"实例正在运行，请先退出游戏再更新或降级加载器"`；随后再用 `INSTALL_IN_FLIGHT` 做一次按 `instance_id` 的互斥锁，防止同一实例被两个安装任务同时写盘。
+2. **vanilla 分支不走任何现有加载器子流程**。它调用的 `install_vanilla` 完全独立：只校验目标版本与 `instance.minecraft_version` 相等（否则返回 `"实例「X」是原版 X.y.z，不能往里下 A.B.C；请先切到匹配的实例"`），随后 `ensure_vanilla(...)` 确保本体 jar 与版本清单已就绪，再把原版库清单交给 `launch::vanilla_library_items`，逐个以 `emit_loader_progress("下载原版库", ...)` 推到前端进度条，最后返回 `LoaderInstallResult { version_id: minecraft, installer: <版本清单路径>, log }`。
+3. **返回结果对 App.tsx 的提示文案影响**：由于 `version_id` 是原版的 Minecraft 主版本号，而 Vanilla 实例通常没有 `loader_version`（为空串），所以 `diff` 恒为 0，前端显示 `加载器安装完成：<版本 id>`；若用户给非空且非法的目标版本传入，则直接在前端被拦截或由 `install_vanilla` 返回错误字符串。
+
+关于「运行时拒绝修改加载器」的保护逻辑：当前 `loaders::install` **已经**在调用 `install_inner` 之前检查实例是否在运行，因此在命令中枢层无需再做二次检查。这是过去文档中所述「需要后续在命令层补充」的点在当前实现中已补齐，但要注意**只有 `running` / `preparing` 会被拦截**，其他中间状态不会触发此保护。
+
+关于安装器地址白名单集中在 `allowed_installer_host(host)`，仅放行以下域名及其通配后缀：
 
 | 允许的主机 | 说明 |
 | --- | --- |
@@ -264,8 +299,6 @@ graph TB
 | `*.minecraftforge.net` | 通配后缀 |
 
 `download_loader_installer` 在安装前会先调用 `ensure_download_allowed()?` 做下载策略与区域锁校验，随后对传入 URL 做 scheme、host、文件名三段校验，最后以 `download_bytes_retry(..., DOWNLOAD_ATTEMPTS, ...)` 断点重试落盘。
-
-关于「运行时拒绝修改加载器」的保护逻辑：当前 `install_loader` 会直接调用 `loaders::install`，**并未在进入命令时检查实例是否正在运行**。`loaders.rs` 内部通过全局互斥 `INSTALL_IN_FLIGHT: OnceLock<Mutex<HashSet<String>>>` 保证同一 `instance_id` 不会被两个安装器并发写盘，这是防止「同一实例重复安装」的防护；但「运行中的实例禁止切换/安装」这一保护在当前实现中**不存在**，需要后续在命令层补充对运行态的检查。
 
 ### 模组升级检查与回退命令契约
 
@@ -341,7 +374,7 @@ graph TB
 - **IOError**：`fs::read_to_string` 或 `fs::write` 失败时，使用 `map_err(|e| e.to_string())` 转换为字符串。
 - **网络错误**：`reqwest` 请求失败时，使用 `friendly_download_error` 等函数生成可读提示，或在请求后立即把 status 拼成 `{name} 返回 HTTP {code}` 形式的错误串。
 - **JSON 反序列化失败**：`serde_json::from_str` 失败时用 `map_err(|e| e.to_string())` 透传，或在关键路径上降级为默认值（如 `read_settings` 的 `unwrap_or_default()`）。
-- **业务校验失败**：如 `normalized_proxy` 中非法代理地址返回 `"代理地址必须是完整 URL"`；加载器命令中的错误则更具体，例如 `download_loader_installer` 返回 `"安装器地址无效"`、`"安装器只允许 HTTPS"`、`"安装器来源不在官方白名单内"`、`"无法确定安装器文件名"`、`"安装器超过 512 MiB 安全上限"`；`loader_versions` 返回 `{name} 版本请求失败`、`{name} 返回 HTTP {}`。
+- **业务校验失败**：如 `normalized_proxy` 中非法代理地址返回 `"代理地址必须是完整 URL"`；加载器命令中的错误则更具体，例如 `download_loader_installer` 返回 `"安装器地址无效"`、`"安装器只允许 HTTPS"`、`"安装器来源不在官方白名单内"`、`"无法确定安装器文件名"`、`"安装器超过 512 MiB 安全上限"`；`loader_versions` 返回 `{name} 版本请求失败`、`{name} 返回 HTTP {}`；`install_loader` 在实例运行中返回 `"实例正在运行，请先退出游戏再更新或降级加载器"`，在并发安装时返回 `"该实例已有安装任务正在进行，请等待完成后再试"`；`install_vanilla` 针对版本不匹配返回 `"实例「X」是原版 X.y.z，不能往里下 A.B.C；请先切到匹配的实例"`。
 - **超时**：安装器子进程 900 秒未完成时返回 `"安装器超时（{} 秒未完成，已终止)，日志：..."`。
 - **模组升级相关错误**：`instance_mod_rollback` 在实例运行中返回 `"实例正在运行，请先关闭游戏再回退模组"`；空备份列表返回 `"未选择要回退的备份"`；黑名单形参（`/`、`\`、`.`、`..`）返回 `"备份名称无效：<id>"`；`backup_upgrade_files` 若无任何可备份文件返回 `"没有可备份的旧文件"`；`remove_old_mod_files` 把删除失败项累积进 `warnings` 而非抛错。
 
@@ -355,7 +388,7 @@ graph TB
 | `log::info!` / `debug!` | Tauri 日志框架 | 需在前端侧订阅 Tauri 日志通道才能看到，且依赖打包配置开启日志级别 |
 | `error!` | Tauri 日志框架 | 同上，且默认仅记录到系统日志 |
 
-本项目主要使用 `println!` 做临时调试，以及通过 `emit("game-log")` 事件把启动日志实时推送到前端调试面板；`emit("loader-progress", LoaderProgress)` 用于把加载器安装阶段（`"预置安装库"`、`"下载安装器"` 等）和字节数推送到前端进度条。生产环境下建议改用 `log` 宏并统一在 `main.rs` 中安装日志适配器。
+本项目主要使用 `println!` 做临时调试，以及通过 `emit("game-log")` 事件把启动日志实时推送到前端调试面板；`emit("loader-progress", LoaderProgress)` 用于把加载器安装阶段（`"预置安装库"`、`"下载安装器"` 等）和字节数推送到前端进度条。**vanilla 分支也会通过 `emit_loader_progress("下载原版库", ...)` 推送同名事件**，因此无论走哪个分支，前端都能收到一致的 `stage` 字段。生产环境下建议改用 `log` 宏并统一在 `main.rs` 中安装日志适配器。
 
 ### 前后端映射表
 
@@ -374,7 +407,7 @@ graph TB
 | `list_loaders` | 本地 | `listLoaders()` |
 | `loader_versions` | 本地（`loader_label` / `xml_versions` / `neoforge_prefix` 辅助） | `loaderVersions(...)` |
 | `download_loader_installer` | 本地（白名单校验 + `download_bytes_retry`） | `downloadLoaderInstaller(...)` |
-| `install_loader` | `loaders` | `installLoader(...)` |
+| `install_loader` | `loaders::install` → `install_inner` → `install_vanilla` / `install_optifine` / `install_*` | `installLoader(...)` |
 | `detect_java` | 本地 | `detectJava()` |
 | `minecraft_manifest` | 本地 | `minecraftManifest(...)` |
 | `discover_resources` | 本地 | `discoverResources(...)` |
@@ -415,22 +448,26 @@ graph TB
 ```mermaid
 sequenceDiagram
     participant FE as "前端 (api.ts)"
-    participant CMD as "lib.rs tauri::command"
-    participant MOD as "业务模块 (*.rs)"
+    participant CMD as "lib.rs install_loader"
+    participant MOD as "loaders::install / install_inner"
+    participant VAN as "loaders::install_vanilla"
     participant FS as "本地文件系统"
     participant NET as "HTTP(Reqwest)"
-    participant PROC as "安装器子进程"
 
     FE->>CMD: invoke("install_loader", {instance_id, loader, version})
     CMD->>MOD: loaders::install(app, instance_id, loader, version)
-    MOD->>NET: 拉取元数据/安装包（经镜像候选 + 白名单）
-    NET-->>MOD: 字节流
-    MOD->>FS: 写入 <instance>/downloads/*.jar
-    MOD->>PROC: spawn(tokio::process::Command, timeout 900s)
-    PROC-->>MOD: stdout/stderr
-    MOD-->>CMD: LoaderInstallResult {version_id, installer, log}
-    CMD-->>FE: Ok(result)
-    MOD->>FE: emit("loader-progress", LoaderProgress)
+    MOD->>MOD: 检查 running/preparing 与 INSTALL_IN_FLIGHT 互斥
+    alt loader == "vanilla"
+        MOD->>VAN: install_vanilla(...)
+        VAN->>NET: ensure_vanilla + 下载原版库
+        VAN->>FS: 写入 <game>/versions/{mc}/{mc}.json 与 libraries
+        VAN-->>MOD: LoaderInstallResult {version_id=mc, installer=json_path}
+    else loader == "optifine" / 其他
+        MOD->>FS: 下载/运行官方安装器
+        MOD-->>MOD: LoaderInstallResult {version_id=loader-id, installer=log}
+    end
+    MOD-->>FE: Ok(result)
+    MOD->>FE: emit("loader-progress", {stage:"下载原版库"|其它, filename, downloaded, total})
 ```
 
 下图是模组升级检查（只读）与回退（写盘）两条链路的交互：
@@ -497,6 +534,7 @@ Tauri 的前端运行在浏览器等价环境（WebView/CEF）中，受 Web 安�
 - **`mut` 与借用冲突**：`Arc<Mutex<T>>` 与 `&mut` 混用时可能出现 `'borrow may live too long` 这类借用检查错误，常见于异步闭包捕获可变引用。
 - **`default()` 与 `serde(default)` 行为不一致**：`AppSettings` 等结构的默认值若同时依赖两处实现，维护时容易产生语义漂移，新增字段时必须同步补齐两处（`Default` 实现与 `#[serde(default = ...)]`）。
 - **`pub(crate)` 可见性遗漏**：若新命令需要把某个中间结构抛给上层模块（如 `LoaderInstallResult` 那样放在模块根部 `pub`），忘记标注 `pub` 会造成 `unresolved import`。
+- **跨分支语义一致性**：新增像 `install_vanilla` 这样的新分支时，必须确认返回的 `LoaderInstallResult.version_id` 语义与前端 `compareLoaderVersions` 的期望兼容，否则升级/降级提示会出现异常文案。
 
 ## 依赖关系分析
 
@@ -537,7 +575,7 @@ graph LR
 
 **章节来源**
 - [Cargo.toml:1-37](file://src-tauri/Cargo.toml#L1-L37)
-- [lib.rs:4460-4597](file://src-tauri/src/lib.rs#L4460-L4597)
+- [lib.rs:6956-6968](file://src-tauri/src/lib.rs#L6956-L6968)
 
 ## 性能考量
 
@@ -554,6 +592,7 @@ graph LR
 - **安装库预置**：`predownload_instainer_libraries` 会把 `install_profile.json` 声明的全部库经镜像候选预先下好，让官方安装器跳过已知文件，从而规避其内置下载器无重试的缺陷。
 - **模组更新检查的批量查询**：`mod_update_check_core` 先把全部 jar 的 SHA-512 汇总为一次 `lookup_by_hashes` 调用，并把所有前置 `project_id` 去重后一次 `fetch_modrinth_projects` 补齐标题，显著减少往返次数；同时通过 `hashes_by_name` 字典把哈希反查从 O(n²) 降到 O(1)。
 - **备份扫描开销可控**：`list_mod_backups` 在 `backup/` 下做一次 `read_dir`，对每个备份目录做一次 `read_dir`，且跳过 `mod-upgrade-manifest.json` 与非模组文件；空备份（无任何旧/新文件）直接被丢弃，避免无意义的 RPC 开销。
+- **Vanilla 分支库下载**：`install_vanilla` 通过 `launch::vanilla_library_items` 从版本清单中提取库项后逐个流式下载，`emit_loader_progress` 每下载一项就推送一次进度，既不会长时间阻塞协程，也能让前端展示细粒度进度。
 
 ## 故障排查指南
 
@@ -578,6 +617,9 @@ graph LR
 | 回退报「备份名称无效」 | 传入的 `backup_ids` 含 `/`、`\`、`.`、`..` 或不以 `mod-upgrade-` 开头 | 检查前端是否自行拼接了路径片段 |
 | 回退报「未选择要回退的备份」 | 前端传了空 `backup_ids` | 勾选至少一条备份再发起 |
 | 回退成功后部分旧文件仍残留 | `remove_old_mod_files` 遇到权限问题被记录进 `warnings` | 检查 `warnings` 字段中的失败文件名 |
+| Vanilla 安装报「不能往里下」 | 传入的 `version` 与 `instance.minecraft_version` 不一致 | 对原版实例应传空字符串以使用实例自身的版本 |
+| Vanilla 安装提示文案异常 | `version_id` 是 MC 主版本号，但前端预期为 loader id | 确认 `currentLoaderVersion` 为空时走「安装完成」分支 |
+| 安装被拒「实例正在运行」 | `LaunchState.status` 中该实例处于 `running` / `preparing` | 先结束游戏进程或等待准备完成 |
 
 值得注意的是，`read_settings` 与 `write_settings` 采用「先写 tmp 文件再原子 rename」的策略，这样即使写入中途崩溃也不会损坏配置文件。`write_instance_meta` 也采用了相同模式。模组升级清单同样通过 `write_upgrade_manifest` 写入 `mod-upgrade-manifest.json`，失败时返回带有 `写入升级清单失败：...` 前缀的字符串。
 
@@ -585,7 +627,8 @@ graph LR
 
 `src-tauri/src/lib.rs` 承担了 Aurora Launcher 后端的两项核心职责：
 
-1. **数据契约层**：集中定义了 `AppInfo`、`Instance`、`AppSettings`、`JavaRuntime`、`SearchResult`、`LoaderInfo`、`LoaderCatalog`、`ContentSummary`、`ContentItem` 以及 `Account`/`AccountView`/`LaunchAccount`/`DeviceCode` 等跨 IPC 传输的结构体，并通过 `#[serde(default = ...)]` 与 `Default` trait 的双保险保证向后兼容。**自 v0.7.29 起又新增了模组升级与回退的一组契约**——`ModUpgradeManifest`（升级清单，含 `version`、`created_at`、`source`、`project_id`、`old_files`、`new_files`、`added_dependencies`、`rolled_back`）、`ModBackupInfo`（可回退备份，含 `legacy` 标志与 `total_bytes` 体积）、`ModRollbackResult`（回退结果 `restored` / `removed` / `warnings`），以及 `ModUpdateEntry`、`ModUpdateReport`、`ModUpgradeResult`、`ModUpgradeDep` 等检查与升级过程数据，全部以 `#[derive(Serialize, Clone)]` 暴露给前端，`ModUpgradeManifest` 额外实现 `Deserialize` 以便从 `mod-upgrade-manifest.json` 回填。
-2. **命令分发中心**：以 `tauri::generate_handler![...]` 为唯一注册点，把所有命令统一收敛，再把参数下沉到各 `.rs` 业务模块执行。`list_loaders`、`loader_versions`、`download_loader_installer`、`install_loader` 这四个加载器命令构成了「枚举加载器 → 拉取版本清单 → 校验并下载安装器 → 调度安装器子进程」的完整链路，其中安装环节由 `loaders.rs` 负责，并借助 `emit("loader-progress")` 向前端推送细粒度进度。**模组升级相关命令**（`instance_mod_update_check`、`instance_mod_upgrade`、`instance_mod_backups`、`instance_mod_rollback`）则构成另一条「只读检查 → 备份后替换 → 回退恢复」的独立链路，核心逻辑被抽到不依赖 `AppHandle` 的 `mod_update_check_core` / `mod_rollback_core` 中，从而可以被命令行与单元测试复用。这种「薄外壳 + 厚内核」的划分让 `lib.rs` 保持稳定，新功能只需扩展独立模块。
+1. **数据契约层**：集中定义了 `AppInfo`、`Instance`、`AppSettings`、`JavaRuntime`、`SearchResult`、`LoaderInfo`、`LoaderCatalog`、`ContentSummary`、`ContentItem` 以及 `Account`/`AccountView`/`LaunchAccount`/`DeviceCode` 等跨 IPC 传输的结构体，并通过 `#[serde(default = ...)]` 与 `Default` trait 的双保险保证向后兼容。**自 v0.7.29 起又新增了模组升级与回退的一组契约**——`ModUpgradeManifest`（升级清单，含 `version`、`created_at`、`source`、`project_id`、`old_files`、`new_files`、`added_dependencies`、`rolled_back`）、`ModBackupInfo`（可回退备份，含 `legacy` 标志与 `total_bytes` 体积）、`ModRollbackResult`（回退结果 `restored` / `removed` / `warnings`），以及 `ModUpdateEntry`、`ModUpdateReport`、`ModUpgradeResult`、`ModUpgradeDep` 等检查与升级过程数据，全部以 `#[derive(Serialize, Clone)]` 暴露给前端，`ModUpgradeManifest` 额外实现 `Deserialize` 以便从 `mod-upgrade-manifest.json` 回填。此外 `LoaderInstallResult` 作为安装结果的统一契约，其 `version_id` 字段对不同加载器语义有别：普通加载器为加载器 id，**Vanilla 则为 Minecraft 主版本号**，这一差异直接作用于前端升级/降级提示的分支判断。
 
-对于初学者而言，理解「浏览器沙箱 → Tauri Command → Rust 特权 → 返回结构化数据」这一单向通道是正确使用启动器的前提；对于高级开发者而言，牢记 `cargo` 编译期校验（`Serialize` 必须、命令必须注册）与 `Default`/`serde(default)` 双默认值的一致性、加载器命令的 `id`/`kind` 契约一致性、以及 `mod-upgrade-*` 备份命名与 `ModUpgradeManifest` 字段含义的稳定性，可以避免大量隐蔽的运行时错误。
+2. **命令分发中心**：以 `tauri::generate_handler![...]` 为唯一注册点，把所有命令统一收敛，再把参数下沉到各 `.rs` 业务模块执行。`list_loaders`、`loader_versions`、`download_loader_installer`、`install_loader` 这四个加载器命令构成了「枚举加载器 → 拉取版本清单 → 校验并下载安装器 → 调度安装器子进程」的完整链路，其中安装环节由 `loaders.rs` 负责，并借助 `emit("loader-progress")` 向前端推送细粒度进度。`install_loader` 在当前实现中是一个薄转发层，真正的所有业务路径（含 vanilla 分支的 `install_vanilla`）都集中在 `loaders::install_inner` 的最前端 `if loader == "vanilla"` 分支中分流，运行态检查与并发互斥则位于 `loaders::install` 内，位于分支之前。**模组升级相关命令**（`instance_mod_update_check`、`instance_mod_upgrade`、`instance_mod_backups`、`instance_mod_rollback`）则构成另一条「只读检查 → 备份后替换 → 回退恢复」的独立链路，核心逻辑被抽到不依赖 `AppHandle` 的 `mod_update_check_core` / `mod_rollback_core` 中，从而可以被命令行与单元测试复用。这种「薄外壳 + 厚内核」的划分让 `lib.rs` 保持稳定，新功能只需扩展独立模块。
+
+对于初学者而言，理解「浏览器沙箱 → Tauri Command → Rust 特权 → 返回结构化数据」这一单向通道是正确使用启动器的前提；对于高级开发者而言，牢记 `cargo` 编译期校验（`Serialize` 必须、命令必须注册）与 `Default`/`serde(default)` 双默认值的一致性、加载器命令的 `id`/`kind` 契约一致性、`LoaderInstallResult.version_id` 跨分支语义差异、`mod-upgrade-*` 备份命名与 `ModUpgradeManifest` 字段含义的稳定性，可以避免大量隐蔽的运行时错误。

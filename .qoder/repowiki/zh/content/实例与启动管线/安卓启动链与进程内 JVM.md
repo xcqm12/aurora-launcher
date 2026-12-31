@@ -1,15 +1,17 @@
 # 安卓启动链与进程内 JVM
 
-<cite>
+
 **本文档引用的文件**
-- [android_boot.rs](file://src-tauri/src/android_boot.rs)
-- [android_gl.rs](file://src-tauri/src/android_gl.rs)
-- [android_renderer.rs](file://src-tauri/src/android_renderer.rs)
-- [handoff.rs](file://src-tauri/src/handoff.rs)
-- [picker.rs](file://src-tauri/src/picker.rs)
-- [device.rs](file://src-tauri/src/device.rs)
-- [lib.rs](file://src-tauri/src/lib.rs)
-</cite>
+
+- [android_boot.rs](../../src-tauri/src/android_boot.rs)
+- [android_gl.rs](../../src-tauri/src/android_gl.rs)
+- [android_renderer.rs](../../src-tauri/src/android_renderer.rs)
+- [handoff.rs](../../src-tauri/src/handoff.rs)
+- [picker.rs](../../src-tauri/src/picker.rs)
+- [device.rs](../../src-tauri/src/device.rs)
+- [lib.rs](../../src-tauri/src/lib.rs)
+
+
 
 ## 目录
 
@@ -22,7 +24,11 @@
 7. [依赖关系分析](#依赖关系分析)
 8. [性能与风险](#性能与风险)
 9. [故障排查指南](#故障排查指南)
-10. [结论](#结论)
+10. [真机证据与路线定调](#真机证据与路线定调)
+11. [64 位真机跑到的位置（2026-12-31）](#64-位真机跑到的位置2026-12-31)
+12. [窗口层自研设计（SDL 路线的量与不量）](#窗口层自研设计sdl-路线的量与不量)
+13. [纯自研线与衍生产品不混用](#纯自研线与衍生产品不混用)
+14. [结论](#结论)
 
 ## 引言
 
@@ -41,13 +47,13 @@
 
 | 文件 | 职责 | 运行平台条件 |
 | --- | --- | --- |
-| [android_boot.rs](file://src-tauri/src/android_boot.rs) | 构建 `AndroidPlan`、准备 classpath、匹配目标 Java 对应的内置运行层、选择渲染档位、进入 Surface 线程执行六阶段 Java 自检 | Android 侧实际排队；非 Android 只返回计划 |
-| [android_renderer.rs](file://src-tauri/src/android_renderer.rs) | 按窗口后端与 ABI 求解 Mesa / ANGLE / GL4ES 等渲染后端档位，产出 env、props、found、missing 与可供 `java.library.path` 追加的目录 | Android |
-| [android_gl.rs](file://src-tauri/src/android_gl.rs) | 从 Kotlin `Surface` 取出 `ANativeWindow`，自己创建 EGL Display / Config / Context / Surface，执行探测帧；当前 thread 已 current 后调用 `boot_on_surface` 中的工作函数 | Android |
-| [handoff.rs](file://src-tauri/src/handoff.rs) | 把实例导出为 `.mrpack`，构造 FileProvider URI 和 `ACTION_VIEW` Intent，探测可用目标，写 MediaStore 下载目录，组装结果 | Android |
-| [picker.rs](file://src-tauri/src/picker.rs) | rfd 对话框封装；Android 上整个模块退化为空结果，由其他路径接管 | 全部平台 |
-| [device.rs](file://src-tauri/src/device.rs) | 采集 ABI、API 级别、GPU 线索、内存与线程数，并在应用私有目录里执行可执行探针与 dlopen 探针 | Android 提供完整探针；非 Android 返回最小数据 |
-| [lib.rs](file://src-tauri/src/lib.rs) | 声明上述 `mod` 入口，并注册 `android_runtime_status` / `android_runtime_install` / `android_runtime_selftest` / `android_gl_probe` 等 Tauri 命令 | 全部平台 |
+| [android_boot.rs](../../src-tauri/src/android_boot.rs) | 构建 `AndroidPlan`、准备 classpath、匹配目标 Java 对应的内置运行层、选择渲染档位、进入 Surface 线程执行六阶段 Java 自检 | Android 侧实际排队；非 Android 只返回计划 |
+| [android_renderer.rs](../../src-tauri/src/android_renderer.rs) | 按窗口后端与 ABI 求解 Mesa / ANGLE / GL4ES 等渲染后端档位，产出 env、props、found、missing 与可供 `java.library.path` 追加的目录 | Android |
+| [android_gl.rs](../../src-tauri/src/android_gl.rs) | 从 Kotlin `Surface` 取出 `ANativeWindow`，自己创建 EGL Display / Config / Context / Surface，执行探测帧；当前 thread 已 current 后调用 `boot_on_surface` 中的工作函数 | Android |
+| [handoff.rs](../../src-tauri/src/handoff.rs) | 把实例导出为 `.mrpack`，构造 FileProvider URI 和 `ACTION_VIEW` Intent，探测可用目标，写 MediaStore 下载目录，组装结果 | Android |
+| [picker.rs](../../src-tauri/src/picker.rs) | rfd 对话框封装；Android 上整个模块退化为空结果，由其他路径接管 | 全部平台 |
+| [device.rs](../../src-tauri/src/device.rs) | 采集 ABI、API 级别、GPU 线索、内存与线程数，并在应用私有目录里执行可执行探针与 dlopen 探针 | Android 提供完整探针；非 Android 返回最小数据 |
+| [lib.rs](../../src-tauri/src/lib.rs) | 声明上述 `mod` 入口，并注册 `android_runtime_status` / `android_runtime_install` / `android_runtime_selftest` / `android_gl_probe` 等 Tauri 命令 | 全部平台 |
 
 ```mermaid
 graph TB
@@ -103,26 +109,28 @@ graph TB
 ```
 
 **图表来源**
-- [android_gl.rs:300-440](file://src-tauri/src/android_gl.rs#L300-L440)
-- [android_boot.rs:1-220](file://src-tauri/src/android_boot.rs#L1-L220)
-- [android_renderer.rs:200-430](file://src-tauri/src/android_renderer.rs#L200-L430)
-- [handoff.rs:20-190](file://src-tauri/src/handoff.rs#L20-L190)
-- [device.rs:1-180](file://src-tauri/src/device.rs#L1-L180)
+
+- [android_gl.rs:300-440](../../src-tauri/src/android_gl.rs#L300-L440)
+- [android_boot.rs:1-220](../../src-tauri/src/android_boot.rs#L1-L220)
+- [android_renderer.rs:200-430](../../src-tauri/src/android_renderer.rs#L200-L430)
+- [handoff.rs:20-190](../../src-tauri/src/handoff.rs#L20-L190)
+- [device.rs:1-180](../../src-tauri/src/device.rs#L1-L180)
 
 **章节来源**
-- [android_boot.rs:1-60](file://src-tauri/src/android_boot.rs#L1-L60)
-- [android_gl.rs:1-30](file://src-tauri/src/android_gl.rs#L1-L30)
-- [android_renderer.rs:1-30](file://src-tauri/src/android_renderer.rs#L1-L30)
-- [lib.rs:1-25](file://src-tauri/src/lib.rs#L1-L25)
-- [handoff.rs:1-40](file://src-tauri/src/handoff.rs#L1-L40)
-- [picker.rs:1-15](file://src-tauri/src/picker.rs#L1-L15)
-- [device.rs:1-20](file://src-tauri/src/device.rs#L1-L20)
+
+- [android_boot.rs:1-60](../../src-tauri/src/android_boot.rs#L1-L60)
+- [android_gl.rs:1-30](../../src-tauri/src/android_gl.rs#L1-L30)
+- [android_renderer.rs:1-30](../../src-tauri/src/android_renderer.rs#L1-L30)
+- [lib.rs:1-25](../../src-tauri/src/lib.rs#L1-L25)
+- [handoff.rs:1-40](../../src-tauri/src/handoff.rs#L1-L40)
+- [picker.rs:1-15](../../src-tauri/src/picker.rs#L1-L15)
+- [device.rs:1-20](../../src-tauri/src/device.rs#L1-L20)
 
 ## 核心组件
 
 ### AndroidPlan 与进程内启动前提
 
-进程内启动的第一步不是直接起 JVM，而是算出本次启动需要的完整计划。计划包含客户端 jar、classpath、缺失库列表、原生包目录、主类名、所需最低 Java 版本和真实游戏参数。它同时充当“还没装完”和“能继续走”的分水岭：
+进程内启动的第一步不是直接起 JVM，而是算出本次启动需要的完整计划。计划包含客户端 jar、classpath、缺失库列表、原生包目录、JVM 临时目录（`tmp_dir`，见「64 位真机跑到的位置」）、主类名、所需最低 Java 版本和真实游戏参数。它同时充当“还没装完”和“能继续走”的分水岭：
 
 1. 计算 plan 失败时，`BootAttempt` 停在“计划”阶段。
 2. 把客户端 jar 放在 classpath 最前面，其余 jar 跟随其后。
@@ -133,7 +141,8 @@ graph TB
 JVM 实例只能有一个。进程内先 `ensure_jvm`，得到之后才能查询 `java.version`，也才能在后续附加线程时用同一个虚拟机。Java 主版本不满足要求时不能自动换 JVM，因为一个进程中只能存在一个 JVM，只能通过重启启动器来重置。
 
 **章节来源**
-- [android_boot.rs:61-160](file://src-tauri/src/android_boot.rs#L61-L160)
+
+- [android_boot.rs:61-160](../../src-tauri/src/android_boot.rs#L61-L160)
 
 ### Surface 线程与 EGL current 约束
 
@@ -150,8 +159,9 @@ Minecraft 使用的 LWJGL EGL 后端需要 OpenGL 上下文与调用线程绑定
 这种模型的成本是：一旦游戏 `main` 同步跑起来，Surface 线程会一直被占用，直到进程退出。这是当前实现的硬约束，而不是可以忽略的性能问题。
 
 **章节来源**
-- [android_gl.rs:300-360](file://src-tauri/src/android_gl.rs#L300-L360)
-- [android_gl.rs:380-480](file://src-tauri/src/android_gl.rs#L380-L480)
+
+- [android_gl.rs:300-360](../../src-tauri/src/android_gl.rs#L300-L360)
+- [android_gl.rs:380-480](../../src-tauri/src/android_gl.rs#L380-L480)
 
 ### 六阶段 Java 自检
 
@@ -193,7 +203,8 @@ flowchart TD
 ```
 
 **图表来源**
-- [android_boot.rs:225-440](file://src-tauri/src/android_boot.rs#L225-L440)
+
+- [android_boot.rs:225-440](../../src-tauri/src/android_boot.rs#L225-L440)
 
 ### URLClassLoader 与路径编码
 
@@ -209,7 +220,8 @@ flowchart TD
 注释明确指出：如果直接拼接 `file://` 字符串，路径中的百分号会被当作 URL 转义处理，带中文或空格的实例目录可能导致加载到错误文件，而报错又只会说找不到类。此外，工厂方法返回类型声明为 `URLClassLoader`，写成更基类的 `ClassLoader` 在 ART 上会触发 `NoSuchMethodError`，这也是 API 契约的一部分。
 
 **章节来源**
-- [android_boot.rs:460-535](file://src-tauri/src/android_boot.rs#L460-L535)
+
+- [android_boot.rs:460-535](../../src-tauri/src/android_boot.rs#L460-L535)
 
 ### 共享目录交接
 
@@ -234,9 +246,10 @@ MediaStore 写入需要注意若干平台陷阱：
 - 大文件采用 512 KiB 分块写入，减少单次 JNI 数据复制压力。
 
 **章节来源**
-- [handoff.rs:20-190](file://src-tauri/src/handoff.rs#L20-L190)
-- [handoff.rs:200-430](file://src-tauri/src/handoff.rs#L200-L430)
-- [handoff.rs:430-775](file://src-tauri/src/handoff.rs#L430-L775)
+
+- [handoff.rs:20-190](../../src-tauri/src/handoff.rs#L20-L190)
+- [handoff.rs:200-430](../../src-tauri/src/handoff.rs#L200-L430)
+- [handoff.rs:430-775](../../src-tauri/src/handoff.rs#L430-L775)
 
 ### 系统选择器降级
 
@@ -248,7 +261,8 @@ picker 模块是一个典型的两态适配：
 这意味着安卓上凡是调用 picker 的入口都必须走“系统文件选择器 + 字节上传”的替代路径，而不是假设能从回调取到本地磁盘路径。Picker 在这里扮演的是“不会静默回退到假路径”的安全护栏。
 
 **章节来源**
-- [picker.rs:1-72](file://src-tauri/src/picker.rs#L1-L72)
+
+- [picker.rs:1-72](../../src-tauri/src/picker.rs#L1-L72)
 
 ### 设备探测
 
@@ -273,9 +287,10 @@ Linux 32 位 bionic 中 LP32 的全局 dlopen 标志与 LP64 不同，源码中�
 GPU 线索优先读 `/sys/class/kgsl/kgsl-3d0/gpu_model` 或 mali 路径；都没有时退回 `ro.soc.model`、`ro.hardware`，都拿不到时报告 `unknown`。这些信息会影响 Android 渲染驱动与 GL4ES/ANGLE 的选择。
 
 **章节来源**
-- [device.rs:1-140](file://src-tauri/src/device.rs#L1-L140)
-- [device.rs:140-260](file://src-tauri/src/device.rs#L140-L260)
-- [device.rs:260-456](file://src-tauri/src/device.rs#L260-L456)
+
+- [device.rs:1-140](../../src-tauri/src/device.rs#L1-L140)
+- [device.rs:140-260](../../src-tauri/src/device.rs#L140-L260)
+- [device.rs:260-456](../../src-tauri/src/device.rs#L260-L456)
 
 ## 渲染档位预设
 
@@ -391,16 +406,18 @@ flowchart TD
 ```
 
 **图表来源**
-- [android_boot.rs:120-220](file://src-tauri/src/android_boot.rs#L120-L220)
-- [android_renderer.rs:260-430](file://src-tauri/src/android_renderer.rs#L260-L430)
-- [android_renderer.rs:396-424](file://src-tauri/src/android_renderer.rs#L396-L424)
+
+- [android_boot.rs:120-220](../../src-tauri/src/android_boot.rs#L120-L220)
+- [android_renderer.rs:260-430](../../src-tauri/src/android_renderer.rs#L260-L430)
+- [android_renderer.rs:396-424](../../src-tauri/src/android_renderer.rs#L396-L424)
 
 **章节来源**
-- [android_renderer.rs:1-30](file://src-tauri/src/android_renderer.rs#L1-L30)
-- [android_renderer.rs:30-190](file://src-tauri/src/android_renderer.rs#L30-L190)
-- [android_renderer.rs:190-430](file://src-tauri/src/android_renderer.rs#L190-L430)
-- [android_renderer.rs:396-424](file://src-tauri/src/android_renderer.rs#L396-L424)
-- [android_renderer.rs:600-664](file://src-tauri/src/android_renderer.rs#L600-L664)
+
+- [android_renderer.rs:1-30](../../src-tauri/src/android_renderer.rs#L1-L30)
+- [android_renderer.rs:30-190](../../src-tauri/src/android_renderer.rs#L30-L190)
+- [android_renderer.rs:190-430](../../src-tauri/src/android_renderer.rs#L190-L430)
+- [android_renderer.rs:396-424](../../src-tauri/src/android_renderer.rs#L396-L424)
+- [android_renderer.rs:600-664](../../src-tauri/src/android_renderer.rs#L600-L664)
 
 ## 架构总览
 
@@ -448,14 +465,16 @@ sequenceDiagram
 ```
 
 **图表来源**
-- [android_boot.rs:80-220](file://src-tauri/src/android_boot.rs#L80-L220)
-- [android_gl.rs:300-370](file://src-tauri/src/android_gl.rs#L300-L370)
-- [android_renderer.rs:260-395](file://src-tauri/src/android_renderer.rs#L260-L395)
+
+- [android_boot.rs:80-220](../../src-tauri/src/android_boot.rs#L80-L220)
+- [android_gl.rs:300-370](../../src-tauri/src/android_gl.rs#L300-L370)
+- [android_renderer.rs:260-395](../../src-tauri/src/android_renderer.rs#L260-L395)
 
 **章节来源**
-- [android_boot.rs:80-220](file://src-tauri/src/android_boot.rs#L80-L220)
-- [android_gl.rs:300-370](file://src-tauri/src/android_gl.rs#L300-L370)
-- [lib.rs:7009-7040](file://src-tauri/src/lib.rs#L7009-L7040)
+
+- [android_boot.rs:80-220](../../src-tauri/src/android_boot.rs#L80-L220)
+- [android_gl.rs:300-370](../../src-tauri/src/android_gl.rs#L300-L370)
+- [lib.rs:7009-7040](../../src-tauri/src/lib.rs#L7009-L7040)
 
 ## 详细组件分析
 
@@ -481,8 +500,9 @@ sequenceDiagram
 值得注意的是，`plan.notes` 会被合并进 `out.detail`；natives 解压失败不会中断整条流程，只会作为补充说明出现。这说明“natives 不全”和“反射链失败”在本实现中被视为可以共存的缺陷。而“命中这一档的来路和缺项”也是同样的做法——不进进度卡片，只留在实例日志里方便回看。
 
 **章节来源**
-- [android_boot.rs:80-220](file://src-tauri/src/android_boot.rs#L80-L220)
-- [android_boot.rs:225-245](file://src-tauri/src/android_boot.rs#L225-L245)
+
+- [android_boot.rs:80-220](../../src-tauri/src/android_boot.rs#L80-L220)
+- [android_boot.rs:225-245](../../src-tauri/src/android_boot.rs#L225-L245)
 
 ### AndroidGL：EGL 探测与工作队列
 
@@ -526,14 +546,16 @@ flowchart TD
 ```
 
 **图表来源**
-- [android_gl.rs:400-620](file://src-tauri/src/android_gl.rs#L400-L620)
+
+- [android_gl.rs:400-620](../../src-tauri/src/android_gl.rs#L400-L620)
 
 **章节来源**
-- [android_gl.rs:1-30](file://src-tauri/src/android_gl.rs#L1-L30)
-- [android_gl.rs:230-300](file://src-tauri/src/android_gl.rs#L230-L300)
-- [android_gl.rs:300-420](file://src-tauri/src/android_gl.rs#L300-L420)
-- [android_gl.rs:420-624](file://src-tauri/src/android_gl.rs#L420-L624)
-- [android_gl.rs:624-683](file://src-tauri/src/android_gl.rs#L624-L683)
+
+- [android_gl.rs:1-30](../../src-tauri/src/android_gl.rs#L1-L30)
+- [android_gl.rs:230-300](../../src-tauri/src/android_gl.rs#L230-L300)
+- [android_gl.rs:300-420](../../src-tauri/src/android_gl.rs#L300-L420)
+- [android_gl.rs:420-624](../../src-tauri/src/android_gl.rs#L420-L624)
+- [android_gl.rs:624-683](../../src-tauri/src/android_gl.rs#L624-L683)
 
 ### Handoff：MRPack 交付三条路
 
@@ -552,8 +574,9 @@ resolver_count 的零值具有特殊含义：Android 11+ 包可见性机制会�
  chooser 和直接 startActivity 的区别也要讲清楚：chooser 来自应用自己构造的系统选择面板，而直接 startActivity 失败时的诊断更强，因为它走的是框架自己的验证。
 
 **章节来源**
-- [handoff.rs:180-360](file://src-tauri/src/handoff.rs#L180-L360)
-- [handoff.rs:360-620](file://src-tauri/src/handoff.rs#L360-L620)
+
+- [handoff.rs:180-360](../../src-tauri/src/handoff.rs#L180-L360)
+- [handoff.rs:360-620](../../src-tauri/src/handoff.rs#L360-L620)
 
 ### DeviceProbe：执行能力与链接能力分离
 
@@ -570,9 +593,10 @@ resolver_count 的零值具有特殊含义：Android 11+ 包可见性机制会�
 `dlopen_now_global` 与 `dlopen_now_local` 暴露的是按指针宽度推导出的 flag，测试明确要求 32 位全局标志不应携带 LP64 的 `0x100`，否则 bionic 会报 “invalid flags to dlopen”。
 
 **章节来源**
-- [device.rs:1-160](file://src-tauri/src/device.rs#L1-L160)
-- [device.rs:160-260](file://src-tauri/src/device.rs#L160-L260)
-- [device.rs:320-456](file://src-tauri/src/device.rs#L320-L456)
+
+- [device.rs:1-160](../../src-tauri/src/device.rs#L1-L160)
+- [device.rs:160-260](../../src-tauri/src/device.rs#L160-L260)
+- [device.rs:320-456](../../src-tauri/src/device.rs#L320-L456)
 
 ### Picker：Android 上的隐式降级
 
@@ -590,10 +614,12 @@ flowchart LR
 ```
 
 **图表来源**
-- [picker.rs:1-72](file://src-tauri/src/picker.rs#L1-L72)
+
+- [picker.rs:1-72](../../src-tauri/src/picker.rs#L1-L72)
 
 **章节来源**
-- [picker.rs:1-72](file://src-tauri/src/picker.rs#L1-L72)
+
+- [picker.rs:1-72](../../src-tauri/src/picker.rs#L1-L72)
 
 ## 依赖关系分析
 
@@ -618,13 +644,14 @@ graph LR
 ```
 
 **图表来源**
-- [android_boot.rs:1-220](file://src-tauri/src/android_boot.rs#L1-L220)
-- [android_gl.rs:1-35](file://src-tauri/src/android_gl.rs#L1-L35)
-- [android_renderer.rs:1-30](file://src-tauri/src/android_renderer.rs#L1-L30)
-- [handoff.rs:1-100](file://src-tauri/src/handoff.rs#L1-L100)
-- [picker.rs:1-20](file://src-tauri/src/picker.rs#L1-L20)
-- [device.rs:1-40](file://src-tauri/src/device.rs#L1-L40)
-- [lib.rs:1-25](file://src-tauri/src/lib.rs#L1-L25)
+
+- [android_boot.rs:1-220](../../src-tauri/src/android_boot.rs#L1-L220)
+- [android_gl.rs:1-35](../../src-tauri/src/android_gl.rs#L1-L35)
+- [android_renderer.rs:1-30](../../src-tauri/src/android_renderer.rs#L1-L30)
+- [handoff.rs:1-100](../../src-tauri/src/handoff.rs#L1-L100)
+- [picker.rs:1-20](../../src-tauri/src/picker.rs#L1-L20)
+- [device.rs:1-40](../../src-tauri/src/device.rs#L1-L40)
+- [lib.rs:1-25](../../src-tauri/src/lib.rs#L1-L25)
 
 依赖要点：
 
@@ -637,12 +664,13 @@ graph LR
 - `lib.rs` 在第 3~5 行把 `android_renderer` 与 `android_runtime` 同时 mod 进来，并向上暴露 `android_runtime_status` / `android_runtime_install` / `android_runtime_selftest`、`android_gl_probe` / `android_gl_status` 等命令。
 
 **章节来源**
-- [android_boot.rs:1-60](file://src-tauri/src/android_boot.rs#L1-L60)
-- [lib.rs:1-25](file://src-tauri/src/lib.rs#L1-L25)
-- [lib.rs:7009-7040](file://src-tauri/src/lib.rs#L7009-L7040)
-- [handoff.rs:180-210](file://src-tauri/src/handoff.rs#L180-L210)
-- [device.rs:200-260](file://src-tauri/src/device.rs#L200-L260)
-- [android_renderer.rs:600-664](file://src-tauri/src/android_renderer.rs#L600-L664)
+
+- [android_boot.rs:1-60](../../src-tauri/src/android_boot.rs#L1-L60)
+- [lib.rs:1-25](../../src-tauri/src/lib.rs#L1-L25)
+- [lib.rs:7009-7040](../../src-tauri/src/lib.rs#L7009-L7040)
+- [handoff.rs:180-210](../../src-tauri/src/handoff.rs#L180-L210)
+- [device.rs:200-260](../../src-tauri/src/device.rs#L200-L260)
+- [android_renderer.rs:600-664](../../src-tauri/src/android_renderer.rs#L600-L664)
 
 ## 性能与风险
 
@@ -689,8 +717,9 @@ graph LR
 若问题是“一个字节都起不来”，通常指向 `android_gl` 中直接链接的库或 JNI 符号。
 
 **章节来源**
-- [android_gl.rs:1-40](file://src-tauri/src/android_gl.rs#L1-L40)
-- [android_gl.rs:520-620](file://src-tauri/src/android_gl.rs#L520-L620)
+
+- [android_gl.rs:1-40](../../src-tauri/src/android_gl.rs#L1-L40)
+- [android_gl.rs:520-620](../../src-tauri/src/android_gl.rs#L520-L620)
 
 ### 找不到能顶住窗口层的渲染档位
 
@@ -729,7 +758,8 @@ graph LR
 这个错误不能只当成普通启动失败。文档中明确区分了两条路：JVM 主版本低于要求的失败，与普通 classpath 不完整带来的失败。由于一个进程只能有一个 JVM，第二次点击自检不会自动替换已运行的虚拟机，所以提示会要求从最近任务中划掉启动器重开。
 
 **章节来源**
-- [android_boot.rs:140-220](file://src-tauri/src/android_boot.rs#L140-L220)
+
+- [android_boot.rs:140-220](../../src-tauri/src/android_boot.rs#L140-L220)
 
 ### 分享按钮点了没反应
 
@@ -741,22 +771,25 @@ graph LR
 4. 如果仍然看不到目标，可以让系统自己决定是否报 `ActivityNotFoundException`，这条退路由 `Broken` 分支触发。
 
 **章节来源**
-- [handoff.rs:180-360](file://src-tauri/src/handoff.rs#L180-L360)
-- [handoff.rs:560-775](file://src-tauri/src/handoff.rs#L560-L775)
+
+- [handoff.rs:180-360](../../src-tauri/src/handoff.rs#L180-L360)
+- [handoff.rs:560-775](../../src-tauri/src/handoff.rs#L560-L775)
 
 ### 安卓上文件选择弹窗不出现
 
 这是 picker 的预期行为，不是 bug。`rfd` 在 `aarch64-linux-android` 上无实现，函数统一返回空结果。正确做法是让 UI 层走系统文件选择器并读取上传字节，不要消费该返回值继续拼路径。
 
 **章节来源**
-- [picker.rs:1-72](file://src-tauri/src/picker.rs#L1-L72)
+
+- [picker.rs:1-72](../../src-tauri/src/picker.rs#L1-L72)
 
 ### dlopen 探针失败但 exec 成功
 
 二者不是同一种限制。exec 失败代表 Shell 式执行被拦；dlopen 失败代表 linker 不允许从数据目录加载共享库，进而影响 `libjli` + `JLI_Launch` 的进程内 JVM 路径。此时仍可尝试 shell 式方案，或改用运行层自带 Java。
 
 **章节来源**
-- [device.rs:200-260](file://src-tauri/src/device.rs#L200-L260)
+
+- [device.rs:200-260](../../src-tauri/src/device.rs#L200-L260)
 
 ### Mesa 变量或 ld.so 搜不到兄弟依赖
 
@@ -771,15 +804,303 @@ graph LR
 `LD_LIBRARY_PATH` 和 `org.lwjgl.*.libname` 的区别也要分清：前者是 link-time / preload 侧的搜索路径，linker 在进程启动时就缓存过了，运行期改不了；后者才是给 `System.setProperty` 下发的。所以 Mesa 的库位置最终靠 `-Dorg.lwjgl.opengl.libname` 等属性下发，而兄弟依赖靠 `java.library.path` 与 `LD_LIBRARY_PATH` 一起补。
 
 **章节来源**
-- [android_boot.rs:120-200](file://src-tauri/src/android_boot.rs#L120-L200)
-- [android_renderer.rs:396-424](file://src-tauri/src/android_renderer.rs#L396-L424)
+
+- [android_boot.rs:120-200](../../src-tauri/src/android_boot.rs#L120-L200)
+- [android_renderer.rs:396-424](../../src-tauri/src/android_renderer.rs#L396-L424)
 
 ### 只有一帧上屏或全部上屏失败
 
 三帧颜色分别是 `(0.10, 0.72, 0.55)`、`(0.94, 0.55, 0.13)`、`(0.20, 0.42, 0.92)`，间隔 700 ms。报告中会写明 `已上屏 N/3 帧 · M 次上屏失败`，失败次数不等于 0 时尾部追加这一串。三帧之后还有一段 2000 ms 的延迟，原因是“一画完就 `eglDestroySurface`，屏幕上只剩黑，截图永远证不了上过屏”。如果报告是“退到 {label}”，说明五档候选逐档失败，`rejected` 里保留了每一档的原因。
 
 **章节来源**
-- [android_gl.rs:480-620](file://src-tauri/src/android_gl.rs#L480-L620)
+
+- [android_gl.rs:480-620](../../src-tauri/src/android_gl.rs#L480-L620)
+
+## 真机证据与路线定调
+
+图形层与反射层各自在两台机器上量过，结论只到"这一步通了"，不外推：
+
+| 设备 | ABI | GPU | 「渲染自测」报告（原样） |
+| --- | --- | --- | --- |
+| Redmi 9A | armeabi-v7a | PowerVR Rogue GE8320 | 三帧全部上屏，OpenGL ES 3.2 |
+| 25102RKBEC（Android 17，`abilist32` 为空） | arm64-v8a | Adreno (TM) 840 | `EGL 1.5 · OpenGL ES 3.2 V@0842.44.1 (GIT@c68cddd35e, I5623c5269d, 1785403797) (Date:07/30/26) · Adreno (TM) 840 · 输出 2608x1200 · 扩展 128 个 · 已上屏 3/3 帧` |
+
+64 位那次装机先按 `md5sum` 核对设备上的 `base.apk` 与本地出货包逐字节相同（`a07e2bf11bcdd2c10b21d9e06444edeb`），
+不是只比 `versionCode`——APK 一直是 `versionCode=7005` / `versionName=0.7.5`，四段小版本进不了 Tauri 的 semver，
+所以认包只能认哈希。HyperOS 还有一道闸门：`adb install -r -t` 会回
+`INSTALL_FAILED_USER_RESTRICTED: Install canceled by user`，光开「USB 安装」不够，
+`com.miui.permcenter.install.AdbInstallActivity` 那个带倒计时的「USB安装提示」必须当场点掉「继续安装」。
+
+路线在这一轮改成**两条线并行**，而不是把自研停下：窗口层的自研继续按下一节量出来的账推进，
+衍生形态（别人的运行层成品）只进 `aurora-launcher-android-gpl3` 与可替换的运行时组件包，
+两边不混用。「壳 + 运行时组件包」这条结构本身仍然成立，因为它量的不是口味而是硬约束：
+
+```
+Android Activity
+├─ 启动器界面：Tauri / React（WebView），现有 UI 直接复用
+├─ 进入游戏：全屏 SurfaceView + 进程内 JVM（JNI 挂 libjvm）——画面绝不走 WebView
+└─ 通信：Rust 只做编排（下载 / 安装 / 认证 / 属性下发）→ JNI 与事件桥 → WebView ↔ 原生
+```
+
+进程内起 JVM 是硬约束而不是偏好：GLFW / SDL 垫片要通过 JNI 拿**本进程**的 `Surface`，
+`Command::spawn` 出来的子进程拿不到 SurfaceFlinger 句柄，所以 Rust 侧只能是编排层。
+上面那两台机器的 3/3 帧与 `[aurora-boot]` 分阶段日志，正是这条约束已经成立的证据。
+
+运行层基线取维护中的 `AngelAuraMC/Amethyst-Android@b0c24f8b7646aeda6dba23bdbb1c71d778ef904f`
+（LGPL-3.0，默认分支 `v3_openjdk`，未归档）；原始 `PojavLauncherTeam/PojavLauncher` 已 `archived=true`、
+最后推送停在 2025-09-23，**不作基线**。Amethyst 的形态已经把这条路走通：`jre_lwjgl3glfw/` 是独立 Gradle 模块，
+打过补丁的 `lwjgl-glfw.jar` 与 `angle-release.aar` / `kopper-zink-release.aar` 都以可替换组件分发。
+LGPL 边界按「独立组件、动态取用、可替换」执行，不链进 `libaurora_launcher_lib.so`。
+
+许可分层要读整棵树才分得清，不能只看仓库级 license：
+
+- FCL 的 `FCL/src/main/jni/androidnsbypass/` 自带 **MIT（alexytomi, 2026）+ BSD-2-Clause（Billy Laws, 2021）**，
+  linker-namespace 绕过与 ELF soname 改写这块在 MIT 自研线按署名吸收即可。
+- 窗口层那批是 GPL：`FCL/src/main/java/org/lwjgl/glfw/CallbackBridge.java`（22,652 B）、
+  `FCL/libs/SDL-release.aar` / `NG-GL4ES-release.aar` / `kopper-zink-release.aar`、
+  `FCL/src/main/jni/native_hooks/sdl_hook.c`。它们只进衍生分支 `aurora-launcher-android-gpl3`
+  （整仓改按 GPL-3.0-only 发布，锚点 `SevenZeroMeowTeam/FoldCraftLauncher@abc34f20bee747b02a29a301f642217a74418698`）。
+- Zalith 的正确地址是 `ZalithLauncher/ZalithLauncher2`（GPL-3.0，未归档）；`zalith-dev/Zalith` 已 404。
+
+原版安装入口的缺失也是这台 64 位机测出来的：「安装包 → Minecraft」档只有「创建原版实例」，没有任何下载入口，
+所以进程内启动一定停在版本 JSON 预检。补法见
+[安装管线总览与公共能力](../加载器自动安装/安装管线总览与公共能力.md) 的 `loader == "vanilla"` 一节。
+
+## 64 位真机跑到的位置（2026-12-31）
+
+「进不了游戏」在这一轮从一句感觉变成了两条能分别修掉的栈。同一台 arm64 机（25102RKBEC / Android 17）、
+同一个实例 `------1798691796`，点「进程内启动」之后 logcat 原样读回来的排队结论：
+
+```
+[aurora-boot] 【进程内启动·已排队】已排队：classpath 68 条（缺 0 个库）、游戏参数 20 个、
+mainClass net.minecraft.client.main.Main；运行时满足版本要求的 Java 25；没有能顶住 SDL 窗口层的渲染档位；
+探了 6 档：system-gles缺0项、zink缺9项、turnip缺10项、llvmpipe缺10项、angle缺3项、gl4es缺4项。
+[aurora-boot] 计划：mainClass net.minecraft.client.main.Main · 要求 Java 25 · jar 68 条（缺 0）·
+natives 可解压 0 个（缺原生包 0）· 游戏参数 20 个 · 资源 未下载 ·
+natives 目录 /data/user/0/com.aurora.launcher/instances/------1798691796/game/natives/26.4.1
+	JVM: OpenJDK 64-Bit Server VM v25.0.5.1 by Termux
+```
+
+也就是说反射调用那条链是通的：JVM 真在我们的进程里起来了，`net.minecraft.client.main.Main` 真被调到了，
+连 Minecraft 自己的 logger 都在跑（`[06:11:15] [Thread-0/WARN]`）。挡在前面的两处，栈都是原样抄回来的。
+
+**其一：LWJGL 核心的 `liblwjgl.so` 没有。** 注意这跟「没有 bionic 的 GLFW/SDL」是两件事——
+核心那颗 .so 是所有 LWJGL 绑定的地基，它一缺，MC 连"自己是跑在什么平台上"都报不出来：
+
+```
+[LWJGL] Loading JNI library: lwjgl
+	liblwjgl.so not found in org.lwjgl.librarypath=/data/user/0/com.aurora.launcher/instances/
+	------1798691796/game/natives/26.4.1
+	linux/arm64/org/lwjgl/liblwjgl.so not found in java.library.path=/data/user/0/com.aurora.launcher/
+	instances/------1798691796/game/natives/26.4.1:/system/lib64:/vendor/lib64:/system/lib64/egl
+[LWJGL] Failed to load a library. Possible solutions:
+	a) Add the directory that contains the shared library to -Djava.library.path or -Dorg.lwjgl.librarypath.
+	b) Add the JAR that contains the shared library to the classpath.
+[06:11:15] [Thread-0/WARN]: Failed to get system info for SDL Platform
+java.lang.UnsatisfiedLinkError: Failed to locate library: liblwjgl.so
+	at org.lwjgl.system.Library.loadSystem(Library.java:177)
+	at org.lwjgl.system.Library.<clinit>(Library.java:55)
+	at org.lwjgl.sdl.SDL.<clinit>(SDL.java:12)
+	at org.lwjgl.sdl.SDLPlatform$Functions.<clinit>(SDLPlatform.java:25)
+	at com.mojang.blaze3d.platform.Window.getPlatform(Window.java:145)
+	at net.minecraft.SystemReport.setDetail(SystemReport.java:107)
+	at net.minecraft.client.main.Main.main(Main.java:146)
+```
+
+`org.lwjgl.sdl.SDLPlatform` 这个包名顺带把上一节的判断钉死了：MC 26.4.1 的窗口层绑定是 **lwjgl-sdl**，
+不是 glfw——所以自研要顶上去的是 SDL3，`libglfw.so` 那条退路对这个版本已经没有意义。
+`Platform available on classpath: linux/x64` 是 LWJGL 自己按 `SharedLibraryLoader` 的 os 表回来的，
+它说明 jar 里带的只有 glibc 那份，跟"版本 JSON 没给任何库留 android 原生包"那条提示是同一个事实的两种说法。
+
+**其二：JNA 的临时目录在机上不存在。** 这条与 LWJGL 无关，是纯工程问题，也是本轮唯一当场修掉的：
+
+```
+---- Minecraft Crash Report ----
+Description: Loading JNA
+java.lang.UnsatisfiedLinkError: Failed to create temporary file for /com/sun/jna/linux-aarch64/libjnidispatch.so
+library: JNA temporary directory '/data/data/com.termux/files/usr/tmp' does not exist
+	at com.sun.jna.Native.loadNativeDispatchLibraryFromClasspath(Native.java:1126)
+	at com.sun.jna.Native.<clinit>(Native.java:231)
+	at com.mojang.blaze3d.platform.NativeLibrariesBootstrap.loadJNA(NativeLibrariesBootstrap.java:127)
+	at com.mojang.blaze3d.platform.NativeLibrariesBootstrap.loadLibraries(NativeLibrariesBootstrap.java:65)
+	at net.minecraft.client.main.Main.main(Main.java:141)
+```
+
+原因不在权限，在那颗 JVM 的**默认值**：我们打包的运行层出自 Termux 的 OpenJDK 25，它把
+`java.io.tmpdir` 建在 `/data/data/com.termux/files/usr/tmp`，而启动器的私有数据目录是
+`/data/user/0/com.aurora.launcher`，那个路径压根没被创建过，`does not exist` 是字面意思。
+修法是把它指回实例自己的目录并当场建出来——`AndroidPlan` 多带一个 `tmp_dir` 字段
+（`<game>/tmp`），`android_boot` 在算属性清单时 `create_dir_all` 之后同时下发
+`java.io.tmpdir` 与 `jna.tmpdir`，后者钉住是防 JNA 按自己的探测再挑回那个不存在的路径。
+
+改动落在 [android_boot.rs](../../../src-tauri/src/android_boot.rs) 的属性清单那一段（`sys_props`），
+**不是**桌面用的 `prepare()`。这个区分是当场踩出来的：先前误把 `-D` 加进 `prepare()`，
+桌面启动会一并跟着改临时目录，而进程内那条链根本不读 `prepare()` 的参数——
+安卓侧的 `-D` 只能走 `sys_props`，因为进程内没有命令行，只有 `JavaVMInitArgs` 和 `setProperty`。
+现有用例也补了断言：`plan.tmp_dir` 必须以 `tmp` 结尾且落在 `ctx.game_dir` 之下。
+
+修完之后剩下的就是第一处，也就是纯自研线接下来要还的账：**编一颗 bionic 的 `liblwjgl.so`**。
+LWJGL 核心是 BSD-3-Clause，与 MIT 自研线兼容，性质和 SDL 的 zlib 一样——不是别家启动器改过的成品，
+而是我们自己从上游源码为 bionic 重编的一块地基。可核验的落点是让
+`<natives>/linux/arm64/org/lwjgl/liblwjgl.so` 这条 `java.library.path` 搜索路径命中，
+或者把同名条目塞进 classpath 里的一颗 jar（LWJGL 报错文案给的两条出路就是这两条）。
+
+### 要编几颗 .so：把 Mojang 的 natives jar 逐个拆开数
+
+这一步不用猜，`libraries.minecraft.net` 上那两个 jar 的文件清单就是答案：
+
+| jar | 里面的唯一 .so |
+| --- | --- |
+| `lwjgl-3.4.3-mojang-natives-linux.jar` (139,879 B) | `linux/x64/org/lwjgl/liblwjgl.so` |
+| `lwjgl-sdl-3.4.3-mojang-natives-linux.jar` (1,670,981 B) | `linux/x64/org/lwjgl/sdl/libSDL3.so` |
+
+关键的一点是**没有** `liblwjgl_sdl.so`：`org/lwjgl/sdl/SDL.class` 里的常量是
+`SDL_LIBRARY_NAME = "SDL3"`，绑定类自己不带原生实现，所有对 SDL 的调用都走 core 那颗
+`liblwjgl.so` 里的 `Java_org_lwjgl_system_JNI_invokeXX/callXX` 跳板。所以要编的只有两颗：
+**LWJGL core（BSD-3-Clause）+ SDL3（zlib-LICENSE）**，都与 MIT 自研线兼容，
+都是从上游源码自己为 bionic 重编，不是别家启动器改过的成品。
+
+core 的量也当场数过：`javap -p` 扫 core jar 的 392 个基线类（`META-INF/versions/11` 的多版本副本不算），
+共 **2,276 个 native 方法**，
+其中 `org.lwjgl.system.JNI` 一个类就占 **1,775**，其余分布在
+`liburing.LibURing` 217、`libffi.LibFFI` 52、`jni.JNINativeInterface` 50、`libc.LibCString` 25，
+以及一批 windows/macosx 家族。这些 C 在 3.4.3 的 tag 里已经是生成好的：`modules/lwjgl/core/src/` 下共 26 个 .c
+（`main/c` 5 个手写 + `generated/c` 11 个跨平台 + `generated/c/linux` 10 个），单文件最大的
+`generated/c/org_lwjgl_system_JNI.c` 有 876,245 B / 8,773 行，不需要跑它们的生成器。
+上游 `config/linux/build.xml` 的 core 目标给的编译行是
+`-O3 -flto=auto -fPIC -pthread -DNDEBUG -DLWJGL_LINUX -DLWJGL_<arch>` 再链 `-ldl` 与 `libffi.a`；
+我们的取舍记在 `scripts/lwjgl-core-pack.sh` 里：**去掉 libffi、liburing、UIO 三块**，只编 20 个 .c——
+前两者要额外的第三方静态库与内核头而 MC 的调用链碰不到，
+`UIO.c` 要的 `process_vm_readv`/`process_vm_writev` 在 bionic 里根本没有。
+
+编出来的结果（NDK 30.0.14904198 clang，`--target=*-android24`，脚本连跑两次哈希一致）：
+
+| 产物 | 大小 | `Java_org_lwjgl_*` | 其中 `system.JNI` | DT_NEEDED |
+| --- | --- | --- | --- | --- |
+| `liblwjgl-arm64-v8a.so` | 410,920 B | 1,926 | **1,775**（与 jar 逐类对齐） | libdl / liblog / libc |
+| `liblwjgl-armeabi-v7a.so` | 325,664 B | 1,926 | 1,775 | libdl / liblog / libc |
+
+`1775 == 1775` 是必看的等式：少一个都会在真机上变成一条懒加载的 `UnsatisfiedLinkError`。
+SHA-256：arm64 `e4c322eace8094eb51eec765bfd0d47879e58ac001b22fbe6844ce0d8c7a2683`、
+armv7 `7abc6ed99a68754e340e1ecd81d152d6255d83c958885a87757ebfddbc2d97a2`。
+SDL3（上游 3.4.x，zlib-LICENSE，同一份 CMake 配置分别出两档）strip 后：
+
+| 产物 | 大小 | `SDL_*@@SDL3` 导出 | DT_NEEDED |
+| --- | --- | --- | --- |
+| `libSDL3-arm64-v8a.so` | 2,259,712 B | 1,269 | libm / libOpenSLES / libdl / liblog / libandroid / libGLESv1_CM / libGLESv2 / libc |
+| `libSDL3-armeabi-v7a.so` | 1,680,176 B | 1,269 | 同上 |
+
+两档的 soname 都是 `libSDL3.so`，导出数一致；符号带 `@@SDL3_0.0.0` 默认版本，
+`dlsym("SDL_CreateWindow")` 这种不带版本名的查找能命中。SHA-256：arm64
+`ac4b3f2cd98429c95bb5e6b353ed825d44619b7e00b17bf83f18ef010e69e268`、armv7
+`36fdc2adb6c6d33b77f5fe8ccc6948aa03ef5dc5122b2b28f7ac9eef8ce95fe1`。
+
+落盘方式随 APK：两颗 .so 进 `jniLibs/<abi>/`，启动时在 natives 解压之后按
+`/proc/self/maps` 里 `libaurora_launcher_lib.so` 所在目录（APK 解出的 native 目录每次安装都变，
+从包名拼不出来）把它们复制进 `plan.natives_dir`——那正是 `org.lwjgl.librarypath` 与
+`java.library.path` 的头一项，不需要额外的 `-D`。
+
+## 窗口层自研设计（SDL 路线的量与不量）
+
+「赌 SDL」这个判断要成立，得先承认它的前提是错的。这一轮把前提逐条量了一遍：
+
+**「Mojang 自带 bionic SDL」不成立。** MC 26.4.1 的版本 JSON 里 `lwjgl-glfw` 出现 0 次、
+`org.lwjgl:lwjgl-sdl:3.4.3-mojang` 出现 6 次——窗口后端确实换家了。但它的 natives 只有
+`linux` / `macos` / `macos-arm64` / `windows` / `windows-arm64` 五个 classifier；
+`libraries.minecraft.net` 上 `lwjgl-sdl-3.4.3-mojang-natives-android-arm64-v8a.jar` 回 **404**，
+Maven Central 的 `org.lwjgl:lwjgl-sdl` 最早只到 **3.4.0**（没有 3.3.0），同样没有 android 分类器；
+26.4.1 客户端 jar 的 35,199 个条目里 `android` 命名的有 0 个，内嵌 `version.json`（427 B）也不提 android。
+所以窗口层不是 Mojang 已经替我们填好的坑，**它仍然是我们的活**。
+
+**「Termux 有现成 bionic SDL」也不成立。** termux-main 索引（3,087 条）里既没有 sdl 也没有 glfw；
+termux-x11 仓库（1,208 条）有 `sdl2 2.32.10` / `sdl3 3.4.22` / `glfw 3.5.1-4`，但那是给 X11/Wayland 用的：
+索引里这三个包的 `Depends` 直接挂着 libx11、libxcursor、libwayland、libdecor、libxkbcommon、libxss、pulseaudio；
+它的 `libSDL2.so` 里 `Java_org_libsdl_app*` 导出 0 个，DT_NEEDED 同样满是 libX11、libwayland-*、libdecor、
+libxkbcommon、libiconv——**Android video backend 根本没编进去**。
+
+**自建是通的，而且已经通了。** SDL 3.4.22 用本机 NDK + cmake 3.22.1 + Ninja 一次编过
+（`-DCMAKE_ANDROID_ARCH_ABI=arm64-v8a -DANDROID_PLATFORM=android-24`），它自报
+`Video drivers: android dummy offscreen`——android 后端在里面。产物 soname `libSDL3.so`，
+DT_NEEDED 全是 bionic/系统库。对着 MC 实际带的那份 `lwjgl-sdl-3.4.3-mojang.jar` 里
+48 个 `*$Functions.class` 提取出的 **1,047 个 dlsym 名**（去重，`_REAL` 结尾 0 个）比一遍：
+命中 99.81%，缺的只有 `SDL_RegisterApp` / `SDL_UnregisterApp`——那是 SDL2 的 Windows 专有函数，
+**任何 SDL3 都没有**。也就是说符号闭包实际是满的，`CreateWindow` / `GL_CreateContext` /
+`GL_SwapWindow` / `PollEvent` 这些逐个确认在闭包内。
+
+**JNI 绑定不是名字解析，是 `RegisterNatives`。** 这一点最容易搞错：SDL3 的
+`src/dynapi/SDL_dynapi.sym:1275` 是 `local: *;`，全文没有 `Java_`，所以编出来的 `.so` 里
+`Java_org_libsdl_app_*` 导出是 0——**但这不妨碍绑定**。真正的入口是
+`src/core/android/SDL_android.c:578 JNI_OnLoad`，它对五个类调 `register_methods()` →
+`RegisterNatives`：`SDLActivity`、`SDLInputConnection`、`SDLAudioManager`、`SDLControllerManager`、
+`HIDDeviceManager`。两个直接后果：
+
+1. `JNI_OnLoad` 必须由 ART 调起来。Rust 侧裸 `dlopen` **不会**触发它，所以 libSDL3 要么从 Java
+   侧 `System.loadLibrary` 加载，要么 dlopen 之后自己 `dlsym("JNI_OnLoad")` 调一次（它是导出的）。
+2. `register_methods` 的类名是写死的字符串 `"org/libsdl/app/SDLActivity"`，而 `SDL_JAVA_PREFIX`
+   （`SDL_android.c:49`）是个不可从构建系统覆盖的普通 `#define`。所以我们的 Java 胶水要么就留在
+   `org.libsdl.app` 包名，要么改这两处——改自己构建的 SDL 是 zlib 允许的，但必须记进
+   `THIRD-PARTY-NOTICES.md`。
+
+**Surface 是「拉」模型，不是「塞」。** `SDL_android.c:1705 Android_JNI_GetNativeWindow()` →
+`:1711 CallStaticObjectMethod(mActivityClass, midGetNativeSurface)` → `:1713 ANativeWindow_fromSurface`；
+`mActivityClass` 在 `nativeSetupJNI`（`:619`）里 `:660 NewGlobalRef(cls)` 赋值、`:669` 绑上
+`getNativeSurface`。全库只有这一个 getter，调用点在 `SDL_androidwindow.c:72` 与 `SDL_android.c:1269`，
+而 `Android_VideoInit`（`SDL_androidvideo.c:163`）不碰 surface。注意 `nativeInit` / `nativeSetSurface`
+这两个名字在 SDL3 源码里各 0 命中——那是 SDL2 的接口，别照 SDL2 的教程做。
+所以要给 SDL 的是**一个带静态 `getNativeSurface()` 的 Activity 类**，不是往它里面塞 window 指针。
+
+**输入桥为什么跟着一起解决。** `MinecraftActivity.kt` 现在只交了 Surface，`onTouchEvent` 一个字都没有。
+走 SDL 之后这块不用自己写：`org.libsdl.app` 的胶水负责把 touch / key / IME 灌进 SDL 事件队列，
+LWJGL 的 `org.lwjgl.sdl` 再翻成 MC 认的鼠标键盘事件。这是选 SDL 而不是自制 bionic `libglfw.so`
+的真正理由——不是为了少编一个库，是为了把输入桥一起拿掉。
+
+**但胶水不是三行，量出来的数是 67 + 41 + 6,152。** 这一节要给的是决策依据，所以把 SDL 3.4.22 源码里
+的契约数清楚：`register_methods` 要注册的原生方法共 **67 个**（`SDLActivity` 44、`SDLControllerManager` 10、
+`HIDDeviceManager` 8 —— 那张表在 `src/hidapi/android/hid.h:33` 声明为 `HIDDeviceManager_tab[8]` ——
+`SDLInputConnection` 2、`SDLAudioManager` 3），这正好等于我们之前给 `SDL_dynapi.sym` 补导出时数到的
+67 个 `Java_org_libsdl_app_*`，两头对得上。另一半更容易被低估：`nativeSetupJNI` 拿到
+`mActivityClass` 之后要 `GetStaticMethodID` **41 个静态方法**——`clipboardGetText`、`getContext`、
+`getNativeSurface`、`initTouch`、`setOrientation`、`showTextInput`、`openFileDescriptor` 等等，
+缺一个就是拿到 `null` mid，等到运行时才炸。承载这些东西的是上游那 12 个 `.java`，**6,152 行**
+（`SDLActivity.java` 一个文件 2,240 行，`SDLControllerManager.java` 1,045 行）。
+`register_methods`（`:568`）在 `FindClass` 失败时只打日志然后 `return`，`JNI_OnLoad` 照样回
+`JNI_VERSION_1_4`，所以**少类不会当场报错**——它把坑推到后面，这也是别指望「先塞个空 Activity 试试」的原因。
+结论：走 SDL 的净账是「我们编的一个 `.so` + 上游 zlib 的整个 `org.libsdl.app` 包」，
+而 `MinecraftActivity` 得变成 SDL 那个 Activity（`mSurface` 由它建），不是继续在我们自己的 SurfaceView 旁边加垫片。
+
+**音频是独立的小活，已经量完。** Termux `openal-soft 1.25.2-3`（aarch64，728,624 B）实测 soname
+`libopenal.so`，DT_NEEDED 里挂着 `libc++_shared.so`——**不给它 libc++_shared 就 dlopen 失败**，
+这是最容易漏的一项。`resolve()` 现在会在找得到 `lib/libopenal.so` 时下发
+`-Dorg.lwjgl.openal.libname=<绝对路径>`，找不到就不写这个属性，也不把它算进档位的「缺项」：
+没声音是可用的降级，不该把整档判成不可用（用例 `openal_is_wired_when_present_and_never_blocks_a_tier`）。
+
+**生命周期：结论必须活过进程。** 真机读数：`[aurora-boot]` 报「已排队…运行时满足版本要求的 Java 25」之后
+1.5 秒，`ActivityManager: Process com.aurora.launcher (pid 5680) has died: fg TOP`，
+`isCrashing=false`、无 `Fatal signal`——是 `main` 跑完（或游戏自己 exit）把整个进程带走，不是崩溃。
+`RESULT` 是进程内静态量，进程一没，下次打开启动器只能显示「没有结论」。所以 `set_result` 现在
+除了写内存，还打一行 stdout（release 包不可调试，logcat 是唯一现场）并把结论落进
+`<运行层目录>/boot-result.txt`，`last_result(app)` 内存为空时回读文件。
+
+## 纯自研线与衍生产品不混用
+
+界线按**产物来源**判，不按「许可证名字」判，一句话：**上游项目自己改过或重打包的东西一律不进自研线**。
+
+- 自研线（`aurora-launcher-android`，MIT）只用三类东西：① 我们自己从 SDL 官方源码构建的
+  `libSDL3.so`（zlib，改动逐条记档）；② SDL 官方 `android-project` 里那份原始
+  `org.libsdl.app` Java 胶水（文件头就是 `Licensed under the zlib license`，署名即可）；
+  ③ 作为**运行时组件包**按需下载的 bionic 上游包（mesa / libglvnd / openal-soft / Vulkan ICD），
+  它们不链进 `libaurora_launcher_lib.so`，用户可随时替换或删除。
+- 衍生线（`aurora-launcher-android-gpl3`）承接别人做好的成品：Amethyst 的 `SDL-release.aar`
+  （实测含 arm64 `libSDL3.so` 2,040,128 B、armv7 1,310,804 B，只导出 `JNI_OnLoad`、
+  `Java_org_libsdl_app*` 为 0）、`lwjgl-3.4.1-natives-release.aar`、`openal-soft-release.aar`、
+  `angle-release.aar`、`kopper-zink-release.aar`，以及 FCL 的窗口层
+  （`org/lwjgl/glfw/CallbackBridge.java` 22,652 B、`native_hooks/sdl_hook.c`）。
+- 一个必须看清的坑：Amethyst 树里 `org/libsdl/app/SDLSurface.java` 的文件头写着 zlib，
+  内容却 `import static org.lwjgl.glfw.CallbackBridge.windowWidth`——**它已经被改成耦合自己的
+  GPL 窗口层了**。看文件头判断许可会误判，得看内容。自研线要这份胶水就只能取 SDL 上游原始版本。
+
+顺带一句：`gl4es` 是 GPL，所以档位表里那一格在自研线上永远只能显示「需要外部提供」，
+不能因为我们能下载它就说它是自研能力。
 
 ## 结论
 

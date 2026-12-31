@@ -36,16 +36,12 @@
 
 Aurora Launcher 的前端采用 Tauri 2 + React 19 架构，[main.tsx](../../src/main.tsx) 直接挂载一个单根组件 `App`；[App.tsx](../../src/App.tsx) 同时承担应用外壳、侧边栏导航、视图路由、全局设置、账户管理、实例管理、资源下载进度、联机状态、更新检查等多个业务域的职责。
 
-当前该组件已膨胀到约 7713 行，远超“单一页面”合理规模，因此本文不仅记录现有结构，还给出可操作的拆分建议。更新后的内容重点说明以下变化：
-
-- 移动端导航由原侧栏全部条目精简为七个顶级入口（总览 / 资源 / 安装包），资源细分类改在页面内的 chip 行承接。
-- 桌面端 `body` 的 `min-width: 1080px` 仅构成整体宽度约束，而 `@media (max-width: 1079px)` 内的“手机布局”才真正解除这一约束并进入纵向流式；横屏则由单独的 `@media (max-width: 1079px) and (orientation: landscape)` 把侧栏收回到左栏 196px。
-- 这些是 Android WebView 与窗口尺寸共同作用的结果，不是单纯的 CSS hack。
+当前该组件已膨胀到约 7764 行，远超“单一页面”合理规模，因此本文不仅记录现有结构，还给出可操作的拆分建议。
 
 **章节来源**
 
 - [src/main.tsx:1-10](../../src/main.tsx#L1-L10)
-- [src/App.tsx:1-200](../../src/App.tsx#L1-L200)
+- [src/App.tsx:1-40](../../src/App.tsx#L1-L40)
 - [src/styles.css:62-76](../../src/styles.css#L62-L76)
 - [src/styles.css:3240-3469](../../src/styles.css#L3240-L3469)
 
@@ -159,12 +155,12 @@ flowchart TD
 
 **图表来源**
 
-- [src/App.tsx:201-701](../../src/App.tsx#L201-L701)
-- [src/App.tsx:700-1400](../../src/App.tsx#L700-L1400)
+- [src/App.tsx:580-700](../../src/App.tsx#L580-L700)
+- [src/App.tsx:4679-5100](../../src/App.tsx#L4679-L5100)
 
 **章节来源**
 
-- [src/App.tsx:201-701](../../src/App.tsx#L201-L701)
+- [src/App.tsx:580-700](../../src/App.tsx#L580-L700)
 
 ---
 
@@ -253,8 +249,8 @@ flowchart LR
 
 **图表来源**
 
-- [src/App.tsx:400-580](../../src/App.tsx#L400-L580)
-- [src/App.tsx:700-760](../../src/App.tsx#L700-L760)
+- [src/App.tsx:580-700](../../src/App.tsx#L580-L700)
+- [src/App.tsx:4679-5100](../../src/App.tsx#L4679-L5100)
 
 ### 本段对旧文档的影响
 
@@ -262,7 +258,7 @@ flowchart LR
 
 **章节来源**
 
-- [src/App.tsx:400-580](../../src/App.tsx#L400-L580)
+- [src/App.tsx:480-580](../../src/App.tsx#L480-L580)
 - [src/styles.css:62-76](../../src/styles.css#L62-L76)
 - [src/styles.css:3240-3469](../../src/styles.css#L3240-L3469)
 
@@ -310,13 +306,13 @@ flowchart LR
 
 **图表来源**
 
-- [src/App.tsx:320-400](../../src/App.tsx#L320-L400)
 - [src/App.tsx:530-620](../../src/App.tsx#L530-L620)
+- [src/App.tsx:580-700](../../src/App.tsx#L580-L700)
 
 **章节来源**
 
-- [src/App.tsx:320-400](../../src/App.tsx#L320-L400)
 - [src/App.tsx:530-620](../../src/App.tsx#L530-L620)
+- [src/App.tsx:580-700](../../src/App.tsx#L580-L700)
 
 ---
 
@@ -415,6 +411,7 @@ stateDiagram-v2
 | `loader-progress` | `LoaderProgressPayload` | 加载器安装或自动安装进行中 |
 | `mp-log` | `{ line: string }` | EasyTier 联机日志输出 |
 | `update-progress` | `UpdateProgress` | 启动器自身更新下载进度 |
+| `resource-progress` | `ResourceProgressPayload` | 模组/资源包批量更新进度 |
 
 每个 `listen` 都返回异步解引用函数，在清理函数中被调用。
 
@@ -700,6 +697,23 @@ graph LR
 
 - [src/App.tsx:4100-4250](../../src/App.tsx#L4100-4250)
 
+### 模式十：原版“下载到实例”流程
+
+原版（vanilla）路径不参与 `api.loaderVersions(focus, effectiveVersion)` 的版本号列表拉取，因为 `useEffect` 里存在 `if (focus === "vanilla") return;` 短路分支。它走的是另一套交互：
+
+1. “Minecraft 版本”下拉取自 `effectiveVersion`（优先级 `gameVersion > active?.minecraft_version > manifest.latest_release > "1.21.1"`）；
+2. “下载到实例”下拉显示所有实例，并通过 `targetId` 指向目标 `Instance`；
+3. 点击“下载原版到实例”调用 `installVersion(effectiveVersion)`，其内部再调用 `api.installLoader(target.id, focus, version)`；
+4. 成功时通过 `onRefresh()` 刷新实例列表，并提示 `原版 {version_id} 已装到实例（版本 JSON + 本体 + 库）`；
+5. 若此时 `installing !== null`，通过 `useLoaderProgress(installing !== null)` 取得 `LoaderProgressPayload` 并交给 `LoaderProgressLine` 渲染进度条。
+
+这与非原版分支的差异在于：非原版有“官方页面”按钮、“下载安装器”与“安装到实例”两条独立操作，而原版只有一个“下载原版到实例”主操作；两者共用 `loader-version-row` + `loader-version-actions` 这一行结构。
+
+**章节来源**
+
+- [src/App.tsx:4679-5100](../../src/App.tsx#L4679-L5100)
+- [src/App.tsx:1500-1600](../../src/App.tsx#L1500-L1600)
+
 ---
 
 ## 按功能划分的子组件边界建议
@@ -728,6 +742,7 @@ graph LR
 | `MultiplayerCard` | `MultiplayerCard` | 当前已经是独立函数 | `status`、`code`、`log` |
 | `LoaderProgressLine` | `LoaderProgressLine` | 当前已经是独立函数 | `progress` |
 | `useLoaderProgress` | `useLoaderProgress` | 当前是独立 Hook | 应保留为自定义 Hook |
+| `RuntimeGuide` | `RuntimeGuide` | 当前在 `App.tsx` 内定义 | GL 探测、进程内 JVM 自检 |
 
 ### 分层拆分顺序建议
 
@@ -745,6 +760,7 @@ graph LR
 - [src/App.tsx:1821-2050](../../src/App.tsx#L1821-L2050)
 - [src/App.tsx:2050-2600](../../src/App.tsx#L2050-L2600)
 - [src/App.tsx:3601-4441](../../src/App.tsx#L3601-L4441)
+- [src/App.tsx:4679-5100](../../src/App.tsx#L4679-L5100)
 
 ---
 
@@ -779,6 +795,7 @@ graph LR
 | 更新检查 | `runUpdateCheck`、`downloadUpdateAsset` | `App` | 事件与下载状态耦合 |
 | 实用工具 | `formatBytes`、`formatDate`、`sortOptions`、`formatNumber` | `App` | 建议移到 `src/utils` |
 | 布局断点 | `min-width: 1080px`、`@media (max-width: 1079px)`、`landscape` | `src/styles.css` | 不要在此组件内新增窗口尺寸判断 |
+| 原版加载器入口 | `loaders` 分支中的 `effectiveVersion` / `targetId` / `installVersion` | `Loaders` 函数 | 与 Forge/Fabric 等分支共用 `loader-panel` 结构 |
 
 **章节来源**
 
@@ -786,6 +803,7 @@ graph LR
 - [src/App.tsx:201-701](../../src/App.tsx#L201-L701)
 - [src/App.tsx:1500-1780](../../src/App.tsx#L1500-L1780)
 - [src/App.tsx:3601-4441](../../src/App.tsx#L3601-L4441)
+- [src/App.tsx:4679-5100](../../src/App.tsx#L4679-L5100)
 - [src/styles.css:62-76](../../src/styles.css#L62-L76)
 
 ---
@@ -815,7 +833,7 @@ graph LR
 
 ### 为什么下载进度偶发不更新
 
-`loader-progress`、`update-progress`、`mp-log` 都由 `listen` 分发。如果监听是在组件内创建而未在卸载时解引用，可能出现卸载后仍然 setState 的风险。当前实现多数已在清理函数中调用返回的监听器，调试时应确认该 `unlisten()` 路径被执行。
+`loader-progress`、`update-progress`、`mp-log`、`resource-progress` 都由 `listen` 分发。如果监听是在组件内创建而未在卸载时解引用，可能出现卸载后仍然 setState 的风险。当前实现多数已在清理函数中调用返回的监听器，调试时应确认该 `unlisten()` 路径被执行。
 
 ### 为什么设置更改没有立即反映
 
@@ -833,11 +851,20 @@ graph LR
 
 `@media (max-width: 1079px)` 中针对 `.modal.wide.manager-modal` 专门写了 `width: 100vw`。旧版文档曾误以为 selector 特异性导致 100vw 不生效；当前代码已通过 `.modal.wide.manager-modal` 三重 class 选择器修正，并把 `body.overflow-x` 设为 hidden，使遮罩不再横向推动面板。
 
+### 为什么原版“下载”按钮没有下载版本号列表
+
+原版分支不会调用 `api.loaderVersions(focus, effectiveVersion)`，因为 `Loaders` 中对应的 `useEffect` 在 `focus === "vanilla"` 时提前返回。原版用的是从 `manifest.versions` 筛选出的 release 列表（最新 120 个）来填充“Minecraft 版本”下拉框；真正执行的是 `api.installLoader(target.id, "vanilla", effectiveVersion)`。
+
+### 安装原版时的提示文案是否与目标一致
+
+`installVersion` 中的提示通过三元判断 `focus === "vanilla"` 分流：原版返回 `原版 {version_id} 已装到实例（版本 JSON + 本体 + 库）`，其他加载器返回 `加载器安装完成：{version_id}`。这两条文案都经过 `onNotice` 上报，因此排查时应同时检查 `loaders` 分支与 `notice` 显示。
+
 **章节来源**
 
 - [src/App.tsx:220-320](../../src/App.tsx#L220-L320)
 - [src/App.tsx:1500-1600](../../src/App.tsx#L1500-L1600)
 - [src/App.tsx:3601-3700](../../src/App.tsx#L3601-L3700)
+- [src/App.tsx:4679-5100](../../src/App.tsx#L4679-L5100)
 - [src/styles.css:3240-3469](../../src/styles.css#L3240-L3469)
 
 ---
@@ -860,7 +887,7 @@ graph LR
 
 推荐的后续演进顺序是：
 
-- 先把图标常量、工具函数、`useLoaderProgress`、`MultiplayerCard` 等相对独立的单元移出。
+- 先把图标常量、工具函数、`useLoaderProgress`、`MultiplayerCard`、`LoaderProgressLine` 等相对独立的单元移出。
 - 再把设置页、实例管理、文件内容面板、浏览页、音乐舱依次拆成文件或目录。
 - 最后考虑把根级 `view`、`instances`、`settings` 抽离为 Context、Zustand store 或轻量状态模块，使 `App` 回归为“应用装配器”，而不是“应用大脑”。
 
@@ -868,13 +895,17 @@ graph LR
 
 - 修改导航时，同时检查 `View` 类型、`title` 映射、条件渲染分支与 `.nav-mobile` / `.nav-sub` 两组 class 是否都需要调整；
 - 修改布局时，不要在组件内新增窗口尺寸判断，统一放到 `src/styles.css` 的媒体查询里；
-- 所有持久化变更后，确认有对应的 `refreshInstances` / `loadAccounts` 等刷新调用。
+- 所有持久化变更后，确认有对应的 `refreshInstances` / `loadAccounts` 等刷新调用；
+- 新增加载器分支时，确认 `loaderEntries`、`titles`、`view ===` 分支与 `Loaders` 内原版/非原版两处 JSX 均已被覆盖；
+- 涉及 Android 原生能力的分支（`isAndroid && <RuntimeGuide>`、`handoff`、`androidGlProbe`、`androidRuntimeInstall`）要在真机上复测，不能只看桌面日志。
 
 **章节来源**
 
 - [src/main.tsx:1-10](../../src/main.tsx#L1-L10)
 - [src/App.tsx:201-701](../../src/App.tsx#L201-L701)
+- [src/App.tsx:1776-1969](../../src/App.tsx#L1776-L1969)
 - [src/App.tsx:3601-4441](../../src/App.tsx#L3601-L4441)
+- [src/App.tsx:4679-5100](../../src/App.tsx#L4679-L5100)
 - [src/styles.css:62-76](../../src/styles.css#L62-L76)
 - [src/styles.css:3240-3469](../../src/styles.css#L3240-L3469)
 - [package.json:1-30](../../package.json#L1-L30)

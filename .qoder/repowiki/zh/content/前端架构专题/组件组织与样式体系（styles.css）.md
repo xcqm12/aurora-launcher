@@ -17,13 +17,14 @@
 4. [双主题切换机制](#双主题切换机制)
 5. [极光品牌渐变](#极光品牌渐变)
 6. [全局布局与滚动条](#全局布局与滚动条)
-7. [安卓横屏与安全区适配](#安卓横屏与安全区适配)
-8. [通用交互约定](#通用交互约定)
-9. [内嵌通用组件的组织形式与 Props 契约](#内嵌通用组件的组织形式与-props-契约)
-10. [依赖关系分析](#依赖关系分析)
-11. [扩展新主题的实操步骤](#扩展新主题的实操步骤)
-12. [常见问题排查](#常见问题排查)
-13. [结论](#结论)
+7. [模态框与横屏矮视口适配](#模态框与横屏矮视口适配)
+8. [安卓横屏与安全区适配](#安卓横屏与安全区适配)
+9. [通用交互约定](#通用交互约定)
+10. [内嵌通用组件的组织形式与 Props 契约](#内嵌通用组件的组织形式与-props-契约)
+11. [依赖关系分析](#依赖关系分析)
+12. [扩展新主题的实操步骤](#扩展新主题的实操步骤)
+13. [常见问题排查](#常见问题排查)
+14. [结论](#结论)
 
 ## 文档目的
 本文说明 Aurora Launcher 前端界面如何通过 `src/styles.css` 建立可主题化的设计语言，以及 `src/App.tsx` 中「内嵌通用组件」的组织方式。它面向希望理解主题 Token、品牌色、布局约束和通用组件 Props 的开发者与维护者，也适合不熟悉源码的阅读者按层级理解。同时覆盖在 Android WebView / 横屏 / 有刘海安全区的手机上如何保持实例管理面板与整页壳层的正确显示。
@@ -75,7 +76,7 @@ flowchart LR
 | 文字层级 | `--text`、`--text-2`、`--muted`、`--muted-2` | 区分正文、次要文字、弱化文字和第二弱层次。 |
 | 品牌强调 | `--accent`、`--accent-2`、`--accent-3` | 主强调、次强调、第三强调；暗色中分别为薄荷、天蓝、紫系。 |
 | 危险色 | `--danger` | 删除、报错、警告操作统一使用，保证危险语义一致。 |
-| 数据可视化 | `--viz-grid`、`--viz-bar-top`、`--viz-bar-mid`、`--viz-bar-low`、`--viz-cap`、`--viz-base` | 供音乐频谱画笔逐帧读取，使图表在不同主题下仍保持可读性。 |
+| 数据可视化 | `--viz-grid`、`--viz-bar-top`、`--viz-bar-mid`、`--viz-bar-low`、`--viz-cap`、`--viz-base` | 供音乐频谱画笔每帧读取，使图表在不同主题下仍保持可读性。 |
 | 字体 | `--sans`、`--mono` | 正文与等宽字体栈，便于标签、哈希、配置值统一呈现。 |
 
 Token 的语义分组清晰：颜色不再散落在各组件中，而是集中在 `:root`。因此修改一个 Token 可以同时影响按钮、面板、文字、分割线、图表等多个位置。
@@ -184,9 +185,9 @@ graph LR
 #### 窗口尺寸双重约束
 桌面窗口的尺寸同时受 Web 层和 Tauri 层约束：
 - Web 层：`body` 的 `min-width: 1080px`。
-- Tauri 层：`src-tauri/tauri.conf.json` 中配置 `width: 1280`、`minWidth: 1080`、`minHeight: 680`。
+- Tauri 层：`src-tauri/tauri.conf.json` 中配置 `width: 1280`、`height: 820`、`minWidth: 1080`、`minHeight: 680`。
 
-这意味着界面最小宽度在两个层面都为 1080px；初始窗口宽度为 1280px，允许用户放大；最小高度为 680px。二者必须保持一致，否则可能出现"Tauri 允许缩小但 body 横向溢出"或反之的情况。
+这意味着界面最小宽度在两个层面都为 1080px；初始窗口宽度为 1280px，高度为 820px，允许用户放大；最小高度为 680px。二者必须保持一致，否则可能出现"Tauri 允许缩小但 body 横向溢出"或反之的情况。
 
 #### Shell 结构
 `.app-shell` 是应用主外壳：
@@ -215,6 +216,89 @@ flowchart TB
 - [styles_css_body:66-95](file://src/styles.css#L66-L95)
 - [styles_css_app_shell:140-180](file://src/styles.css#L140-L180)
 - [tauri_conf_json_window:12-22](file://src-tauri/tauri.conf.json#L12-L22)
+
+## 模态框与横屏矮视口适配
+模态框在横屏矮视口中容易出现底部动作行被视口裁掉、或者第一次点击遮罩层就触发关闭的问题。相关规则位于 `styles.css` 的 `.modal-backdrop`、`.modal` 与 `.modal-actions`。
+
+### 遮罩层居中网格
+`.modal-backdrop` 使用 `position: fixed` + `inset: 0` + `display: grid; place-items: center`，让模态框相对于视口水平和垂直居中。这正是"遮罩层居中把面板推出屏幕右边"的原因：任何超出视口的横向偏移都会让整个居中网格右移。
+
+### `.modal` 的 max-height 双写 vh → dvh
+默认 `.modal` 的高度约束为：
+
+```css
+.modal {
+  max-height: calc(100vh - 70px);
+  /* 横屏手机（可视高约 1130px）上，100vh 把底部动作行顶出可视区，只能靠滚动够到。
+     Chromium 97 不认 dvh 也不报错，所以先 vh 再 dvh，认得的浏览器才覆盖。 */
+  max-height: calc(100dvh - 70px);
+}
+```
+
+两条 `max-height` 的写法顺序非常重要：Chromium 97 等老内核会把无法解析的 `dvh` 声明整条丢弃。如果只写 `calc(100dvh - 70px)`，在旧内核上等于没设置最大高度，内容可能填满整个视口；而如果先写 `vh` 后再写 `dvh`，则旧内核保留 `vh` 作为兜底，较新的浏览器才被 `dvh` 覆盖。`-70px` 是为顶部 `.modal-top` 留出顶部余量。
+
+### `.modal-actions` 粘在滚动底部
+`.modal-actions` 原本只是 `.form-stack` 的最后一个子节点，在长表单场景中可能被视口压住。新版改为粘性定位：
+
+```css
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 9px;
+  margin-top: 18px;
+  position: sticky;
+  bottom: 0;
+  margin-left: -20px;
+  margin-right: -20px;
+  padding: 12px 20px 16px;
+  background: var(--panel-2);
+  border-top: 1px solid var(--line);
+}
+```
+
+设计动机与字段一一对应：
+- `position: sticky; bottom: 0`：使动作行在 `.modal` 内容溢出时可以"粘"在滚动底部，不再被截断在不可见区域。
+- `margin-left: -20px; margin-right: -20px`：抵消相邻 `.form-stack` 的 `padding: 20px`，让分隔线与内边距两侧对齐，视觉上铺满整行。
+- `padding: 12px 20px 16px`：为按钮行本身留出上下留白。
+- `background: var(--panel-2)` + `border-top: 1px solid var(--line)`：在内容滚到底部、被粘性定位盖住的同时依然可见。
+
+这个改动修复了"新建实例弹窗第一次点击落到 backdrop 上直接关闭"的问题：因为 `.modal-actions` 始终位于面板底部可视边界，用户无需先滚动即可触及确认按钮，不再误触遮罩层。
+
+### `.modal` 的三种尺寸形态
+标准模态框 `.modal` 与宽版修饰符 `.modal.wide` 的组合决定了面板在不同设备上的宽度：
+- **桌面**：`.modal` 基准宽度 470px；`.modal.wide` 覆盖为 680px。
+- **竖屏（≤1079px）**：`.modal.wide { width: 100% }`；`.modal.wide.manager-modal { width: 100vw; max-width: 100vw }`——让实例管理面板占满视口宽度。注意这里必须写成复合类名，因为 `.modal.wide` 的特异性高于单独的 `.manager-modal`。
+- **横屏（≤1079px 且 orientation: landscape）**：两者都变为 `width: min(92vw, 720px)`，`max-height: 92vh`（双写 `92dvh` 兜底），圆角 14px。此时面板不再是全屏抽屉，而是居中对话框。
+
+#### 宽高与尺寸决策示意
+
+```mermaid
+flowchart LR
+    ModalBase[".modal 470px<br/>max-height: calc(100vh - 70px)<br/>calc(100dvh - 70px)"] --> Wide[".modal.wide"]
+    Wide --> Desk{"视口宽度 > 1079px?"}
+    Wide --> Narrow{"视口宽度 ≤ 1079px?"}
+    Desk --> DeskWide["680px"]
+    Narrow --> Portrait{"orientation = portrait?"}
+    Narrow --> Land{"orientation = landscape?"}
+    Portrait --> PortWide["100% / 100vw"]
+    Land --> LandWide["min(92vw, 720px)<br/>max-height 92vh / 92dvh"]
+```
+
+**图示来源**
+- [styles_css_modal_base:1654-1670](file://src/styles.css#L1654-L1670)
+- [styles_css_modal_actions:1685-1703](file://src/styles.css#L1685-L1703)
+- [styles_css_modal_wide_desktop:1730-1732](file://src/styles.css#L1730-L1732)
+- [styles_css_modal_wide_mobile:3322-3337](file://src/styles.css#L3322-L3337)
+- [styles_css_modal_wide_landscape:3464-3476](file://src/styles.css#L3464-L3476)
+
+#### 关于"点击 backdrop 关闭"的注意事项
+`backdrop-filter` 会让半透明遮罩仍可接收鼠标事件。若某个弹窗不需要点击外层关闭，应在事件冒泡处阻止默认行为；当前样式层只负责"展示与定位"，是否响应关闭属于 `App.tsx` 的事件处理职责。
+
+**小节来源**
+- [styles_css_modal_backdrop:1644-1652](file://src/styles.css#L1644-L1652)
+- [styles_css_modal_base:1654-1670](file://src/styles.css#L1654-L1670)
+- [styles_css_modal_actions:1685-1703](file://src/styles.css#L1685-L1703)
+- [styles_css_modal_wide_desktop:1730-1732](file://src/styles.css#L1730-L1732)
 
 ## 安卓横屏与安全区适配
 在 Android APK 打包场景下，WebView 会以 360–430 CSS px 的窗口宽度运行；若不做适配，`body min-width: 1080px` 会强制产生横向滚动，而 `height: 100vh` 在地址栏收起/展开时也不稳定。为此 `styles.css` 末尾追加了两段专门的媒体查询，覆盖桌面端的固定尺寸假设。
@@ -255,7 +339,7 @@ Minecraft 本身是横屏玩的，因此手机横屏恢复左右分栏：
 - `body` 在横屏下重新设回 `overflow: hidden`，滚动完全交给 `.main-content` 自己处理。
 
 #### `.modal.wide` 的三个类名
-`.modal.wide` 是一个复合修饰符，负责把标准模态框宽度从默认 560px 提到 680px（桌面）。在移动端有两处专门覆写：
+`.modal.wide` 是一个复合修饰符，负责把标准模态框宽度从默认 470px 提到 680px（桌面）。在移动端有两处专门覆写：
 - 竖屏下为了让实例管理面板铺满整屏，必须写成 `.modal.wide.manager-modal` 才能生效——`.modal.wide` 的特异性高于单独的 `.manager-modal`，光写后者永远打不过前者，结果就是"遮罩层居中把面板往右推半截、右边按钮全被切"。
 - 横屏下把 `.modal.wide` 与 `.modal` 一起改成 `min(92vw, 720px)` 的居中对话框，把"全屏高度的抽屉"降级为"有边距的浮层"，避免内容被压成一条窄带。
 
@@ -586,10 +670,23 @@ Chromium 97 之类的旧内核不认识 `dvh`，会把无法解析的整条声�
 处理方式：
 在侧栏与主内容的 padding 上使用 `calc(Npx + env(safe-area-inset-{top,right,bottom,left}, 0px))`，并在顶部额外给出 12px 兜底，避免部分 ROM 上 `env()` 解析失败导致元素重叠。
 
+#### 问题九：模态框底部按钮在横屏下看不见或落出视口
+横屏可视高度可能只有约 1130px，`.modal` 默认的 `calc(100vh - 70px)` 会把底部动作行推到视口之外。当前方案是：
+- `.modal` 的 `max-height` 先写 `calc(100vh - 70px)`，后写 `calc(100dvh - 70px)`，让 `dvh` 只在被支持的浏览器里替代 `vh`。
+- `.modal-actions` 使用 `position: sticky; bottom: 0`，配合 `margin-left: -20px; margin-right: -20px` 抵掉父级 `.form-stack` 的 20px 内边距，再用 `padding: 12px 20px 16px`、`background: var(--panel-2)` 与 `border-top` 形成可见的粘性条，保证按钮无论内容多长都能触及。
+
+如果新增更多形似的新弹窗，请沿用这套"vh→dvh 双写 + actions sticky"的模式，不要单独只写 dvh。
+
+#### 问题十：点击弹窗遮罩层即关闭
+`.modal-backdrop` 虽然设置了 `backdrop-filter`，但它仍是可接收鼠标事件的固定遮罩；若某弹窗不希望点击外层关闭，需在事件回调中阻止默认行为。样式层只负责居中定位与模糊背景。
+
 **小节来源**
 - [styles_css_button_disabled:88-95](file://src/styles.css#L88-L95)
 - [styles_css_scrollbar:97-119](file://src/styles.css#L97-L119)
 - [styles_css_body_min_width:66-95](file://src/styles.css#L66-L95)
+- [styles_css_modal_backdrop:1644-1652](file://src/styles.css#L1644-L1652)
+- [styles_css_modal_base:1654-1670](file://src/styles.css#L1654-L1670)
+- [styles_css_modal_actions:1685-1703](file://src/styles.css#L1685-L1703)
 - [styles_css_mobile_manager_modal:3300-3337](file://src/styles.css#L3300-L3337)
 - [styles_css_mobile_landscape_safe_area:3355-3410](file://src/styles.css#L3355-L3410)
 
@@ -600,6 +697,7 @@ Aurora Launcher 的前端样式体系以 `styles.css` 中的 CSS 自定义属性
 - `--aurora` 三段极光渐变贯穿品牌标识；  
 - `body min-width: 1080px` 与 `tauri.conf.json` 的 `minWidth`、`minHeight` 共同约束最小窗口；  
 - 在 Android WebView 与横屏场景下，`@media (max-width: 1079px)` 及其横屏子集解除 `min-width` 锁定、切换到流式排版，并使用 dvh/vh 双声明与 `env(safe-area-inset-*)` 适配现代手机的安全区；`.modal.wide` 的三种尺寸形态（桌面 680px、竖屏 100vw、横屏居中对话框）覆盖实例管理面板在不同视口下的表现；  
+- 模态框在横屏矮视口下通过 `max-height` 的 `vh → dvh` 双写与 `.modal-actions` 的 `sticky: bottom`、负外边距 + 背景边框补齐，保证底部按钮始终可见并可触及，避免首次点击遮罩即关掉的体验问题；  
 - 按钮禁用态、滚动条、Flex 对齐与 Token 使用构成统一的交互约定；  
 - `App.tsx` 的"内嵌通用组件"通过类型先行、Props 契约和统一 Button/Card/List/Panel/Modal 类名，在大文件中维持可扩展的结构。
 

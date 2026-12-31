@@ -1,9 +1,9 @@
 # 知识卡导出索引文件
 schema_version: 1
 locale: zh-CN
-commit: 488b87bec328800c22ec0d58eeafed45a0373596
+commit: 7829c8ebc8cc52e4c0638f5f2d73c1be9d9206fe
 branch: aurora-launcher-android
-exported_at: "2026-12-31T03:51:42Z"
+exported_at: "2026-12-31T06:22:08Z"
 modules:
     build_scripts:
         dir_name: Aurora 构建与运维辅助脚本集

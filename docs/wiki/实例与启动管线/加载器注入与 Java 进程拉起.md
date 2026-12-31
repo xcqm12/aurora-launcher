@@ -8,6 +8,8 @@
 - [loaders.rs](../../src-tauri/src/loaders.rs)
 - [android_runtime.rs](../../src-tauri/src/android_runtime.rs)
 - [android_boot.rs](../../src-tauri/src/android_boot.rs)
+- [handoff.rs](../../src-tauri/src/handoff.rs)
+- [AndroidManifest.xml](../../src-tauri/gen/android/app/src/main/AndroidManifest.xml)
 - [compat.rs](../../src-tauri/src/compat.rs)
 - [device.rs](../../src-tauri/src/device.rs)
 - [Cargo.toml](../../src-tauri/Cargo.toml)
@@ -20,21 +22,20 @@
 1. [引言](#引言)
 2. [项目结构与职责划分](#项目结构与职责划分)
 3. [启动上下文与管线分叉入口](#启动上下文与管线分叉入口)
-4. [桌面端：版本解析、下载与 `prepare` 构造 `Prepared`](#桌面端版本解析下载与-prepared-构造-prepared)
+4. [桌面端：版本解析、下载与 `prepare` 构造 `Prepared`](#桌面端版本解析下载与-prepare-构造-prepared)
 5. [安卓端：计划先行、平台身份注入与模组配置降级](#安卓端计划先行平台身份注入与模组配置降级)
-6. [AndroidPlan 到反射调用的衔接](#androidplan-到反射调用的衔接)
-7. [`json_provides_client` 判断逻辑](#json_provides_client-判断逻辑)
-8. [加载器安装与注入流程](#加载器安装与注入流程)
-9. [Java 进程拉起、日志回传与退出码返回](#java-进程拉起日志回传与退出码返回)
-10. [端到端调用顺序示例](#端到端调用顺序示例)
-11. [依赖关系分析](#依赖关系分析)
-12. [性能考虑](#性能考虑)
-13. [常见启动失败排查指引](#常见启动失败排查指引)
-14. [结论](#结论)
+6. [`json_provides_client` 判断逻辑](#json_provides_client-判断逻辑)
+7. [加载器安装与注入流程](#加载器安装与注入流程)
+8. [Java 进程拉起、日志回传与退出码返回](#java-进程拉起日志回传与退出码返回)
+9. [端到端调用顺序示例](#端到端调用顺序示例)
+10. [依赖关系分析](#依赖关系分析)
+11. [性能考虑](#性能考虑)
+12. [常见启动失败排查指引](#常见启动失败排查指引)
+13. [结论](#结论)
 
 ## 引言
 
-Aurora 启动器的核心目标是把「实例配置 → 下载资源 → 解析加载器 → 拉起 JVM」串成一条可观测的流水线。当前实现已经由桌面端子进程管线和安卓端进程内管线共同组成，因此本节在保留原有文档目标的同时，补全安卓侧的行为边界：`launch::prepare` **只负责桌面端实际拉起**，而安卓端的“是否缺库、缺少哪份原生包、主类是什么”先通过 `plan_android` 算出 `AndroidPlan`，再交给 `android_boot.rs` 和 `android_runtime.rs` 完成预加载、属性下发与反射 `main` 调用。
+Aurora 启动器的核心目标是把「实例配置 → 下载资源 → 解析加载器 → 拉起 JVM」串成一条可观测的流水线。当前实现已经由桌面端子进程管线和安卓端进程内管线共同组成，因此本节在保留原有文档目标的同时，补全安卓侧的行为边界：`launch::prepare` **只负责桌面端实际拉起**，而安卓端的「是否缺库、缺少哪份原生包、主类是什么」先通过 `plan_android` 算出 `AndroidPlan`，再由 `android_boot.rs` 按阶段记账、最终在 Surface EGL 已 current 的线程上用 `URLClassLoader` 反射调用 `main`；此外还有一套独立的 `.mrpack` 交接管线（`handoff.rs`），把实例打包后交给外部运行层，同时保持 Aurora 自身的 MIT 许可证不被 copyleft 传染。
 
 本文不直接粘贴源码，而是通过路径引用定位实现位置，以便读者在仓库中逐行核对。
 
@@ -46,11 +47,12 @@ Rust Tauri crate 的模块组织遵循功能分层：
 
 | 模块 | 职责 |
 |---|---|
-| `lib.rs` | 暴露 Tauri 命令；装配 `LaunchContext`；处理账号、设置、实例状态、PID 表、日志队列；定义 `install_loader` / `launch_instance` / `smoke_launch` 等命令。 |
+| `lib.rs` | 暴露 Tauri 命令；装配 `LaunchContext`；处理账号、设置、实例状态、PID 表、日志队列；定义 `install_loader` / `launch_instance` / `smoke_launch` / `handoff_instance_pack` / `handoff_share_file` 等命令。 |
 | `launch.rs` | 启动管线：`pipeline_of`、`prepare`、`spawn`、`load_version`、`find_java`、`mirror_url`、`candidates`、`gc_preset_args`、`heap_args`、`json_provides_client`、`plan_android`、`unpack_android_natives`。 |
 | `loaders.rs` | 各加载器安装器安装逻辑、安装过程进度上报、失败库预下载、安装后版本扫描与实例元数据更新。 |
 | `android_runtime.rs` | 安卓侧 `build_jvm` 按 FCL 顺序预加载 `libc++_shared`、`libandroid-spawn`、`libjli`（`RTLD_GLOBAL`），并通过 `-Dos.name=Linux`、`-Dos.version=Android-API`、`-Dcpu.name`、`-XX:ActiveProcessorCount` 下发平台身份，同时回读校验。 |
-| `android_boot.rs` | 安卓端 `attempt()` 协调 `plan_android`、classpath 检查、JVM 选择与 Surface 线程排队；非安卓平台不 exec 外部 JVM。 |
+| `android_boot.rs` | 安卓端 `attempt()` 协调 `plan_android`、classpath 检查、JVM 选择与 `boot_body` 六段反射调用的阶段记账；非安卓平台不 exec 外部 JVM，只返回计划。 |
+| `handoff.rs` | 实例打包为 `.mrpack` 并交给外部运行层；分块写 MediaStore 输出流；三种探测分支（Empty / Found / Broken）；`HandoffResult` 承载结果。 |
 | `compat.rs` | 模组兼容性转换：第五层对 `config/` 中已存在的模组配置按渲染档位钉到安全值并改前备份。 |
 | `device.rs` | 安卓 `api_level()` / `soc_name()` 读取系统属性，为空时退回旧属性名，供 identity_opts 按需下发。 |
 | `Cargo.toml` | crate 声明为 staticlib/cdylib/rlib，依赖 reqwest、tokio、zip、serde_json 等。 |
@@ -58,12 +60,13 @@ Rust Tauri crate 的模块组织遵循功能分层：
 ```mermaid
 graph TB
     Tauri["Tauri 命令层<br/>lib.rs"] --> Launcher["Launcher 状态与日志桥<br/>lib.rs"]
-    Launcher --> Prepare["prepare / spawn<br/>launch.rs（桌面端）"]
-    Launcher --> Plan["plan_android<br/>launch.rs（只读计划）"]
-    Plan --> Boot["attempt<br/>android_boot.rs"]
+    Launcher --> Prepare["prepare / spawn（桌面）<br/>launch.rs"]
+    Launcher --> Plan["plan_android（只读计划）<br/>launch.rs"]
+    Plan --> Boot["attempt + boot_body<br/>android_boot.rs"]
     Boot --> Runtime["build_jvm + default_opts<br/>android_runtime.rs"]
     Boot --> Compat["downgrade_configs<br/>compat.rs"]
-    Tauri --> Install["install_loader<br/>loaders.rs"]
+    Tauri --> Install["install_loader（桌面+安卓皆可）<br/>loaders.rs"]
+    Tauri --> Handoff["handoff_instance_pack / share_file<br/>handoff.rs"]
     Prepare --> LoadVersion["load_version / merge_child<br/>launch.rs"]
     Prepare --> Download["mirror_url / candidates / download_all<br/>launch.rs"]
     Prepare --> GC["gc_preset_args / heap_args<br/>launch.rs"]
@@ -78,8 +81,8 @@ graph TB
 - [launch.rs:1410-1589](../../src-tauri/src/launch.rs#L1410-L1589)
 - [loaders.rs:570-1050](../../src-tauri/src/loaders.rs#L570-L1050)
 - [android_runtime.rs:712-770](../../src-tauri/src/android_runtime.rs#L712-L770)
-- [android_runtime.rs:842-863](../../src-tauri/src/android_runtime.rs#L842-L863)
-- [android_boot.rs:70-140](../../src-tauri/src/android_boot.rs#L70-L140)
+- [android_boot.rs:70-170](../../src-tauri/src/android_boot.rs#L70-L170)
+- [handoff.rs:380-650](../../src-tauri/src/handoff.rs#L380-L650)
 - [compat.rs:1113-1130](../../src-tauri/src/compat.rs#L1113-L1130)
 
 **Section sources**
@@ -115,7 +118,7 @@ graph TB
 `pipeline_of` 是两套行为的分叉点：值为 `"compat"` 时返回 `Pipeline::Compat`，其他值（含空字符串）均回落到 `Pipeline::Native`。这意味着：
 
 - **Native pipeline（默认）**：先行下载 asset index，再并行拉取 client jar、libraries 与资源对象；开启 JVM GC 预设、Xms/Xmx 固定初始堆、额外的 game arg 追加与 `--fullscreen`；按 `json_provides_client` 决定是否放原版 jar。
-- **Compat pipeline**：沿用旧版“先装 index，再串行全部下载、最后拉 assets”的两阶段顺序；不使用并发批次优化，也不注入 JVM GC 预设和 `-Xms`；最终仍以相同方式拼出 main class 并 spawn。
+- **Compat pipeline**：沿用旧版「先装 index，再串行全部下载、最后拉 assets」的两阶段顺序；不使用并发批次优化，也不注入 JVM GC 预设和 `-Xms`；最终仍以相同方式拼出 main class 并 spawn。
 
 两种模式在 `loaders.rs` 的安装期并不共享同一份代码，加载器安装本身独立于启动管线；管线差异主要体现在 `launch::prepare` 内。
 
@@ -140,15 +143,15 @@ flowchart TD
 
 ## 桌面端：版本解析、下载与 `prepare` 构造 `Prepared`
 
-`prepare(ctx, report)` 是桌面端唯一“补齐文件 + 拉起 JVM”的路径，输出 `Prepared { java, args, cwd }`：
+`prepare(ctx, report)` 是桌面端唯一「补齐文件 + 拉起 JVM」的路径，输出 `Prepared { java, args, cwd }`：
 
 1. 按 proxy 情况建立 bootstrap HTTP Client，解析 effective download source（`resolve_download_source` 对 `auto` 有 10 分钟进程内缓存）。
-2. 通过 `pipeline_of` 选择管线；compat 模式下报告“兼容模式”。
+2. 通过 `pipeline_of` 选择管线；compat 模式下报告「兼容模式」。
 3. `load_version` 拿到完整清单，从中读 `javaVersion.majorVersion`（缺省 17）。
 4. `find_java(preferred, required_java)` 选出满足最小版本的 Java：优先同名/同路径的 preferred，其次精确等于 required，其次更高的首个 JDK，最后汇总所有候选路径和版本号报错。Java 探测结果通过 `probe_java_map` 缓存 5 分钟，并发 spawn 减少多 JDK 机器上的启动耗时。
-5. 若用户未指定 `java` 且 `runtime_mode == managed`，则通过 `crate::runtime::ensure_java` 按 `javaVersion.component` 选取内置运行时；缺失组件按主版本猜。内置运行时不可用时退回到“提示安装 Java”的错误分支，而不是自行替换 Java。
+5. 若用户未指定 `java` 且 `runtime_mode == managed`，则通过 `crate::runtime::ensure_java` 按 `javaVersion.component` 选取内置运行时；缺失组件按主版本猜。内置运行时不可用时退回到「提示安装 Java」的错误分支，而不是自行替换 Java。
 6. 扫描 `version.libraries`：按 `rules.allow/disallow` 过滤，解析 `library_artifact`（classifier 优先），补齐 maven 相对路径，已有则跳过，否则加入下载清单；同时解析 `natives-windows` 模板里的 `${arch} → 64` 模板，收集 natives 解压任务。
-7. 解析 assetIndex；按管线决定是“index 先行 + 剩余批量并行”，还是“全部打包一次并行 + 后续 resources 再并行”。
+7. 解析 assetIndex；按管线决定是「index 先行 + 剩余批量并行」，还是「全部打包一次并行 + 后续 resources 再并行」。
 8. 若 index 标记 `virtual`/`map_to_resources`，把虚拟资源映射为 `resources` 或 `virtual/legacy` 下的副本。
 9. `natives` 目录按 `.aurora-natives` marker 中的 client jar SHA-1 做失效判断；不同 jar 自动删掉旧 natives 重解压。
 10. 按 `json_provides_client` 决定 classpath 是否包含 client jar。
@@ -199,7 +202,7 @@ flowchart LR
 
 ## 安卓端：计划先行、平台身份注入与模组配置降级
 
-安卓端与桌面端的最大区别在于：**`launch.rs` 不再负责拉起真正的 Java 子进程**。它的职责被拆成两段——
+安卓端与桌面端的最大区别在于：**`launch.rs` 不再负责拉起真正的 Java 子进程**。它的职责被拆成三段——
 
 ### `plan_android`：只读版本清单，返回 AndroidPlan
 
@@ -215,31 +218,94 @@ flowchart LR
 - `missing` 非空时提示先去安装包页面重装；
 - 索引缺失时提示进游戏会报缺资源。
 
-函数不下载任何文件、不写 natives、不 exec 外部 JVM，只返回可供前端展示的“到底缺什么”。
+函数不下载任何文件、不写 natives、不 exec 外部 JVM，只返回可供前端展示的「到底缺什么」。
 
 **Section sources**
 
 - [launch.rs:1410-1589](../../src-tauri/src/launch.rs#L1410-L1589)
 
-### `attempt`：与 `boot_body` 的衔接
+### `attempt` + `boot_body`：四段记账的通用进程内启动机器
 
 `android_boot.rs::attempt(app, &LaunchContext)` 是当前层的总调度：
 
 - 先在 `stage = "计划"` 跑 `plan_android`；
 - 拼装真实 classpath（`client_jar` + `plan.classpath`），空则记录 stage 为 `classpath` 并返回错误；
-- **非安卓目标**（桌面端编译产物）：不执行任何 exec，直接返回 plan，消息形如“桌面端走子进程管线，进程内启动链只在安卓上有效”，从而把控制权交还给桌面 `prepare`；
-- 安卓目标：走 `boot_android`，依次完成 `installed_java_home` → `ensure_jvm` → `unpack_android_natives` → `default_opts(identity_opts)` 的 JVM 预检，再把真正的主类调用排进 `android_gl::boot_on_surface`，让 Surface EGL 上下文已经 current 的线程执行。
+- **非安卓目标**（桌面端编译产物）：不执行任何 exec，直接返回 plan，消息形如「桌面端走子进程管线，进程内启动链只在安卓上有效」，从而把控制权交还给桌面 `prepare`；
+- 安卓目标：走 `boot_android`，依次完成「运行层 → JVM → 反射 main」的四段记账，再把真正的主类调用排进 `android_gl::boot_on_surface`，让 Surface EGL 上下文已经 current 的线程执行。
 
-这一衔接保证了同一个 `plan_android` 的输出既能在桌面展示“还差哪些库”，也能在安卓用来真实拉起运行层。
+这一衔接保证了同一个 `plan_android` 的输出既能在桌面展示「还差哪些库」，也能在安卓用来真实拉起运行层。
+
+`boot_android` 内部的四个阶段依次为：
+
+1. **`阶段 = 运行层`**：通过 `installed_java_home(app, plan.required_java)` 按最低要求（26.4.1 要 Java 25，老版本要 21）挑出一份自带运行层；随后通过 `android_renderer::WindowBackend::from_jars(...)` 和 `select(...)` 挑选渲染档，并把命中的 `.env` 与 `.so` 所在目录追加到 `java.library.path`。
+2. **`阶段 = JVM`**：调用 `ensure_jvm(&java_home, &[])` 保证 JVM 存在；之后 `unpack_android_natives` 解压 natives，并从**真正在跑的 JVM** 读 `java.version` 做比较。
+3. **`阶段 = 已排队`**：把 `classpath`、`args`、`mainClass` 与系统属性一并交给 `boot_on_surface`，`ok` 只代表「已排上队」，真实结论在渲染线程落盘。
+4. **Surface 线程上的 `boot_body`**：严格按 ①→②→③→④→⑤→⑥ 的顺序推进，任何一步失败都带上之前走过的路。
+
+#### `boot_body` 的六个可观测步骤
+
+| 步号 | 语义 | 典型失败原因 |
+|---|---|---|
+| ① | 附加当前线程 | Surface 线程未能 attach（EGL 不在预期线程） |
+| ② | 逐条 `System.setProperty` | `org.lwjgl.librarypath`、`java.library.path`、`jna.tmpdir` 等属性设不上 |
+| ③ | 构造 `URLClassLoader(new URL[]{file:///…})` | jar 路径 `%` 转义问题已由 `File.toURI().toURL()` 规避 |
+| ④ | `Class.forName(mainClass, false, loader)` + 判定 `getClassLoader` | 类不在 classpath 上，或父加载器里残留同名类 |
+| ⑤ | `getMethod("main", String[].class)` | `String.class` 与 `[Ljava/lang/String;` 描述符不一致，误报「主类不存在」 |
+| ⑥ | `method.invoke(null, Object[]{ String[] })` | varargs 必须用外层 `Object[]` 包装，否则会报 wrong number of arguments |
+
+需要注意的关键行为：
+
+- **首次真实报错才暴露根因**：`UnsupportedClassVersionError`（Java 版本不匹配）与「classpath 根本不全」是两条完全不同的路径，分别落在 `@4` 与 `@3` / `@4`；如果混成一句「启动失败」就失去了分诊价值。
+- **阶段串以 ` → ` 拼接**：例如 `①附加线程 ✓ → ②属性 …✓ → ③类加载器 ✗ …`，前端可直接按箭头数量判断走到哪里。
+- **结论持久化**：`set_result(&text, result_path.as_deref())` 会把结果写入 `static RESULT` 内存缓存，并且同步落盘到 `runtime_root(app)/boot-result.txt`。因为游戏 `System.exit` 会顺带杀掉整个启动器进程，重启后 `last_result(app)` 优先读内存、再回落到文件，从而显示上一次结论。
+- **异常清理**：第 ④ 步和第 ⑥ 步之间以及第 ⑥ 步末尾都会调用 `handoff::take_exception(&mut env)`，因为 Java 侧挂着的异常会让后续每个 JNI 调用都连坐失败，必须先读走再清掉。
+- **线程模型约束**：LWJGL 的 EGL 后端要求上下文与调用线程同生共死，而 Surface 到手时 `android_gl` 已经在那条线程上 `eglMakeCurrent` 成功过，所以任务不自己起线程，而是排进 `android_gl::boot_on_surface`；代价是 `main` 同步跑在渲染线程上，游戏真跑起来时这一页会一直占着，退出只能杀进程。
+
+```mermaid
+sequenceDiagram
+    participant FE as "前端"
+    participant Attempt as "android_boot::attempt"
+    participant Plan as "launch::plan_android"
+    participant VM as "ensure_jvm"
+    participant Sur as "android_gl::boot_on_surface"
+    participant Body as "boot_body"
+    participant Disk as "boot-result.txt / static RESULT"
+
+    FE->>Attempt: attempt(LaunchContext)
+    Attempt->>Plan: load_version + 扫描 libraries
+    Plan-->>Attempt: AndroidPlan
+    alt classpath 为空
+        Attempt-->>FE: stage=classpath，缺库数量
+    else 桌面端编译产物
+        Attempt-->>FE: 提示走子进程管线
+    else 安卓端
+        Attempt->>VM: installed_java_home → ensure_jvm
+        VM-->>Attempt: running_java + property(java.version)
+        Attempt->>Sur: boot_on_surface(boot_body)
+        loop ①→②→③→④→⑤→⑥
+            Sur->>Body: 各阶段
+            Body-->>Sur: steps.join(" → ")
+        end
+        Sur->>Disk: set_result(text, result_file)
+        Disk-->>FE: last_result()（内存优先、回落文件）
+    end
+```
+
+**图表来源**
+
+- [android_boot.rs:70-200](../../src-tauri/src/android_boot.rs#L70-L200)
+- [android_boot.rs:200-360](../../src-tauri/src/android_boot.rs#L200-L360)
+- [android_boot.rs:450-626](../../src-tauri/src/android_boot.rs#L450-L626)
 
 **Section sources**
 
-- [android_boot.rs:70-170](../../src-tauri/src/android_boot.rs#L70-L170)
-- [android_boot.rs:140-200](../../src-tauri/src/android_boot.rs#L140-L200)
+- [android_boot.rs:1-80](../../src-tauri/src/android_boot.rs#L1-L80)
+- [android_boot.rs:70-200](../../src-tauri/src/android_boot.rs#L70-L200)
+- [android_boot.rs:200-360](../../src-tauri/src/android_boot.rs#L200-L360)
 
 ### `build_jvm` 与 `identity_opts`：预加载 libc++_shared 并下发平台身份
 
-`android_runtime.rs::build_jvm` 按照 Fabric Companion Launcher 的顺序，先把 C++ 运行库、`libandroid-spawn`、`libjli` 以全局符号表方式打开，再 dlopen `lib/server/libjvm.so`。这样 libjvm 的 `DT_NEEDED` 可以复用已加载实例，避免两份 `libc++_shared` 抢占符号——这是安卓上最难排查的一类 dlopen 故障。失败时会把“预加载失败”的具体 so 名也带上，方便区分“缺运行库”和“找不到 JNI_CreateJavaVM”。
+`android_runtime.rs::build_jvm` 按照 Fabric Companion Launcher 的顺序，先把 C++ 运行库、`libandroid-spawn`、`libjli` 以全局符号表方式打开，再 dlopen `lib/server/libjvm.so`。这样 libjvm 的 `DT_NEEDED` 可以复用已加载实例，避免两份 `libc++_shared` 抢占符号——这是安卓上最难排查的一类 dlopen 故障。失败时会把「预加载失败」的具体 so 名也带上，方便区分「缺运行库」和「找不到 JNI_CreateJavaVM」。
 
 `default_opts` 先给出 `-Xmx`、`-Xss1m`、`-Djava.home`、`-Dfile.encoding=UTF-8`、`-Dsun.java.command=aurora.runtime.boot`、`-Djava.library.path={java_home}/libs`，然后接上 `identity_opts(api_level, soc_name, available_parallelism)`，最后追加调用方传入的 extra opts。
 
@@ -273,65 +339,12 @@ flowchart LR
 3. 命中键值时，把旧值落盘到备份根同级目录的原始文件名下，再写入安全值；
 4. 幂等：重复调用不会反复改写，测试结果保证 `backup/` 内内容不变。
 
-它与“字节码转换”“AWT/Swing 引用检测”“Mixin 目标判定”“推荐补装模组”并列，但只改配置文件、风险更低；FCL 走的是同一条思路，本模块只参考机制并自实现。
+它与「字节码转换」「AWT/Swing 引用检测」「Mixin 目标判定」「推荐补装模组」并列，但只改配置文件、风险更低；FCL 走的是同一条思路，本模块只参考机制并自实现。
 
 **Section sources**
 
 - [compat.rs:1-20](../../src-tauri/src/compat.rs#L1-L20)
 - [compat.rs:1113-1130](../../src-tauri/src/compat.rs#L1113-L1130)
-
-## AndroidPlan 到反射调用的衔接
-
-桌面端的 `Prepare` + `std::process::Command` 路径与安卓端 `URLClassLoader` 路径在此分离：
-
-- 桌面：`prepare` 生成 `-cp` 经典类路径参数，再由 `spawn` 调 `Command::new(java).args(args).current_dir(cwd)`。
-- 安卓：由于 JVM 已在同进程中由 `JNI_CreateJavaVM` 拉起，**不能用 `-cp`**，只能自己建 `URLClassLoader`，逐个 jar 走 `File.toURI().toURL()`。这样做的原因是直接拼 `file://` 会把路径中的 `%` 误作转义，实例名带中文或空格时可能加载到别的文件，而且报错只会说“找不到类”。
-
-反射调用分六个可观测步骤，任何一步失败都留下前面走过的阶段：
-
-1. 附加线程（Surface 线程必须已经是 EGL current 的线程）。
-2. 设置 `org.lwjgl.librarypath` / `java.library.path` / `org.lwjgl.util.Debug` 三个属性。
-3. 构造 `URLClassLoader`，打印成功时附带 jar 个数。
-4. `Class.forName(mainClass, false, loader)`，并用 `getClassLoader` 判断类是否真的来自我们的加载器，否则说明父加载器里残留了同名类。
-5. `getMethod("main", new Class[]{String[].class})`，注意参数描述符是 `[Ljava/lang/String;`，写成 `String.class` 会得到看似“主类不存在”的假错误。
-6. 先建 `Object[]` 包装一个 `String[]` 再 `invoke`；忘记这层包装会让 Java 把 varargs 摊开并报 “wrong number of arguments”。
-
-```mermaid
-sequenceDiagram
-    participant FE as "前端"
-    participant Attempt as "android_boot::attempt"
-    participant Plan as "launch::plan_android"
-    participant VM as "android_runtime::ensure_jvm"
-    participant Sur as "android_gl::boot_on_surface"
-    participant Body as "boot_body"
-
-    FE->>Attempt: attempt(LaunchContext)
-    Attempt->>Plan: load_version + 扫描 libraries
-    Plan-->>Attempt: AndroidPlan
-    alt classpath 为空
-        Attempt-->>FE: stage=classpath，缺库数量
-    else 桌面端编译产物
-        Attempt-->>FE: 提示走子进程管线
-    else 安卓端
-        Attempt->>VM: installed_java_home + ensure_jvm
-        VM-->>Attempt: running_java
-        Attempt->>Sur: boot_on_surface(boot_body)
-        Sur->>Body: ①→②→③→④→⑤→⑥
-        Body-->>Sur: 阶段串 + 异常链
-        Sur-->>FE: ok=true 并按阶段写入实例日志
-    end
-```
-
-**图表来源**
-
-- [android_boot.rs:70-200](../../src-tauri/src/android_boot.rs#L70-L200)
-- [android_boot.rs:200-360](../../src-tauri/src/android_boot.rs#L200-L360)
-- [launch.rs:1410-1589](../../src-tauri/src/launch.rs#L1410-L1589)
-
-**Section sources**
-
-- [android_boot.rs:200-360](../../src-tauri/src/android_boot.rs#L200-L360)
-- [launch.rs:1410-1589](../../src-tauri/src/launch.rs#L1410-L1589)
 
 ## `json_provides_client` 判断逻辑
 
@@ -349,7 +362,7 @@ sequenceDiagram
 
 反之返回 `true`，表示需要原版 jar，用于：
 
-- Fabric/LegacyFabric（Knot）：Knot 没有自装配逻辑，靠扫描 classpath 找原版 jar，缺失会报 “couldn't locate the game”。
+- Fabric/LegacyFabric（Knot）：Knot 没有自装配逻辑，靠扫描 classpath 找原版 jar，缺失会报「couldn't locate the game」。
 - Launchwrapper 系（老 Forge ≤1.12、LiteLoader）：`mainClass = net.minecraft.launchwrapper.Launch`，需原版 jar。
 - OptiFine：主类仍是原版主类，配合 `--tweakClass` 工作。
 
@@ -502,7 +515,7 @@ sequenceDiagram
 
 ## 端到端调用顺序示例
 
-下面给出两条端到端序列：桌面端“命令 → `LaunchContext` → `load_version` → `mirror_url_at` → download → loaders → `Command`”，以及安卓端“命令 → `plan_android` → 平台身份 → `boot_body` 反射 `main`”。图中每一步都能在仓库对应文件中找到调用点。
+下面给出三条端到端序列：桌面端「命令 → `LaunchContext` → `load_version` → `mirror_url_at` → download → loaders → `Command`」，安卓端「命令 → `plan_android` → 平台身份 → `boot_body` 反射 `main`」，以及 `.mrpack` 交接「命令 → `export_and_share` → 分块写 MediaStore → 三种探测分支 → FileProvider `content://`」。图中每一步都能在仓库对应文件中找到调用点。
 
 ```mermaid
 sequenceDiagram
@@ -514,8 +527,9 @@ sequenceDiagram
     participant BOOT as "boot_body（安卓）"
     participant CMD as "std::process::Command"
     participant LD as "loaders::install"
+    participant HF as "handoff/export_and_share"
 
-    FE->>API: install_loader / launch_instance
+    FE->>API: install_loader / launch_instance / handoff_*
     API->>CTX: 从实例+设置拼装 LaunchContext
     alt 桌面端
         API->>LA: prepare(&ctx, report)
@@ -528,6 +542,12 @@ sequenceDiagram
         PLAN-->>BOOT: AndroidPlan.classpath + game_args + mainClass
         BOOT->>BOOT: build_jvm + identity_opts + 反射调用 main
         BOOT-->>FE: 阶段串与异常链
+    else 交接
+        API->>HF: export_and_share(instance_id)
+        HF->>HF: export_pack_to → .mrpack
+        HF->>HF: save_to_downloads 分块写 MediaStore
+        HF->>HF: 探测 Empty / Found / Broken
+        HF-->>FE: HandoffResult{path,name,size,files,launched,message}
     end
 ```
 
@@ -537,6 +557,7 @@ sequenceDiagram
 - [launch.rs:1266-1645](../../src-tauri/src/launch.rs#L1266-L1645)
 - [launch.rs:1410-1589](../../src-tauri/src/launch.rs#L1410-L1589)
 - [android_boot.rs:70-200](../../src-tauri/src/android_boot.rs#L70-L200)
+- [handoff.rs:300-650](../../src-tauri/src/handoff.rs#L300-L650)
 - [loaders.rs:420-1050](../../src-tauri/src/loaders.rs#L420-L1050)
 
 **Section sources**
@@ -550,10 +571,13 @@ sequenceDiagram
 
 安卓侧新增了一条独立的启动依赖：`android_boot.rs::attempt` 依赖 `launch::plan_android`，`build_jvm` / `default_opts` / `identity_opts` 依赖 `device.rs` 的 api_level/soc_name，`boot_body` 又通过 JNI 倒序访问 `System.setProperty` 与 `URLClassLoader.newInstance`。`compat.rs` 与这两个启动路径都解耦，只提供纯字节的 `downgrade_configs`。
 
+`.mrpack` 交接管线与上述路径完全独立，依赖 `packs.rs` 的导出能力以及 Android 的 PackageManager/MediaStore/FileProvider/JNI：`export_and_share` → `share_file` → `resolver_count`（三种 mimeType 轮询）→ `save_to_downloads`（`openOutputStream` 分块写）→ `describe(Handoff)` 产出一行人类可读文案。
+
 ```mermaid
 graph LR
     Lib["lib.rs<br/>Tauri 命令"] --> Launch["launch.rs<br/>prepare/spawn/find_java"]
     Lib --> Loaders["loaders.rs<br/>install/install_*"]
+    Lib --> Handoff["handoff.rs<br/>export_and_share/share_file"]
     Launch --> Files["文件系统: versions/*.json<br/>libraries/* / assets/*"]
     Loaders --> Files
     Launch --> Cmd["std::process::Command"]
@@ -563,6 +587,8 @@ graph LR
     Boot --> Runtime["android_runtime.rs<br/>build_jvm/identity_opts"]
     Boot --> Device["device.rs<br/>api_level/soc_name"]
     Launch --> Compat["compat.rs<br/>downgrade_configs"]
+    Handoff --> Packs["packs.rs<br/>export_pack_to"]
+    Handoff --> Provider["Android FileProvider<br/>content:// URI"]
 ```
 
 **图表来源**
@@ -570,9 +596,10 @@ graph LR
 - [lib.rs:1-80](../../src-tauri/src/lib.rs#L1-L80)
 - [launch.rs:1-110](../../src-tauri/src/launch.rs#L1-L110)
 - [loaders.rs:1-70](../../src-tauri/src/loaders.rs#L1-L70)
+- [handoff.rs:380-650](../../src-tauri/src/handoff.rs#L380-L650)
 - [android_runtime.rs:712-770](../../src-tauri/src/android_runtime.rs#L712-L770)
 - [android_boot.rs:70-140](../../src-tauri/src/android_boot.rs#L70-L140)
-- [compat.rs:1113-1130](../../src-tauri/src/compat.rs#L1113-L1130)
+- [AndroidManifest.xml:50-72](../../src-tauri/gen/android/app/src/main/AndroidManifest.xml#L50-L72)
 
 **Section sources**
 
@@ -592,6 +619,10 @@ graph LR
 8. **安卓端 JVM 单例**：`ensure_jvm` 在全局 `Mutex<Option<JniHandle>>` 中只建一份 JVM；进程内第二次 `attach_current_thread` 直接复用，不需要重复 `dlopen libjvm.so`。
 9. **平台属性按需下发**：`identity_opts` 的空值省略避免把桌面默认值泄漏到安卓 JVM，同时也减少不必要的系统属性读写。
 10. **`downgrade_configs` 幂等**：只写确实变化的键，测试覆盖重复调用仍保持备份目录一致。
+11. **`.mrpack` 交接分块写**：`WRITE_CHUNK = 512 * 1024`，每块调用 `env.delete_local_ref(chunk)` 主动释放局部引用，避免上百 MB 整合包触发 ART local reference table overflow 直接 abort。
+12. **`resolver_count` 三次短路**：三种 mimeType 按 `application/x-modrinth-modpack` → `application/x-mrpack` → `application/zip` 顺序探测，命中 `Found` 立刻 break，不把三次包可见性查询全做一遍。
+13. **`HandoffResult` 轻量**：`size`、`files`、`path`、`name`、`launched`、`message` 都是即时计算的标量值，不在 Rust 侧缓存大对象。
+14. **`result_file` 只写一次**：`set_result` 每次调用覆写 `boot-result.txt`，启动路径只读一次，无锁竞争。
 
 [无来源标注，因为本节为基于已引用实现的概括]
 
@@ -599,21 +630,21 @@ graph LR
 
 ### 1. Java 版本不匹配
 
-**现象**：`prepare` 阶段直接返回错误，或启动后立即被 JVM 拒绝。
+**现象**：`prepare` 阶段直接返回错误，或启动后立即被 JVM 拒绝；安卓端报 `UnsupportedClassVersionError`。
 
 **根因与定位**：
 
 - `load_version` 解析出的 `javaVersion.majorVersion` 小于所选 JDK；若版本清单未声明则回退 17。
 - `find_java` 的决策顺序是：preferred 且 ≥ required → exact required → higher first → 列举所有候选并报错。
-- 安卓端会在 `attempt` 中比较 `running_java` 与 `required_java`，低版时报错并建议从最近任务划掉重启以避免“一个进程一个 JVM”的固有限制。
+- 安卓端会在 `attempt` 的 JVM 阶段比较 `running_java` 与 `required_java`，低版时报错并建议从最近任务划掉重启以避免「一个进程一个 JVM」的固有限制；此时 `detail` 会明确指出「运行时 Java X 低于版本要求的 Y，主类大概率报 UnsupportedClassVersionError」。
 
-**排查建议**：检查实例设置的 Java 路径、版本清单 `javaVersion`、`find_java` 错误信息中的候选列表；安卓端查看 last_result 中的“运行时 Java X 低于版本要求的 Y”。
+**排查建议**：检查实例设置的 Java 路径、版本清单 `javaVersion`、`find_java` 错误信息中的候选列表；安卓端查看 `last_result()` 或 `boot-result.txt` 中的 Java 版本对比行。
 
 **Section sources**
 
 - [launch.rs:970-1120](../../src-tauri/src/launch.rs#L970-L1120)
 - [launch.rs:1280-1305](../../src-tauri/src/launch.rs#L1280-L1305)
-- [android_boot.rs:120-170](../../src-tauri/src/android_boot.rs#L120-L170)
+- [android_boot.rs:120-210](../../src-tauri/src/android_boot.rs#L120-L210)
 
 ### 2. 主类不存在或 classpath 异常
 
@@ -624,10 +655,10 @@ graph LR
 - `mainClass` 来自 `VersionJson.mainClass`，若缺失则 `prepare` 直接报错。
 - 原版 jar 位置由 `json_provides_client` 决定：Forge/NeoForge/Cleanroom 等自装配加载器不应带上原版 jar，否则会生成自动模块并与生成的 `minecraft` 模块冲突；Fabric/Knot、Launchwrapper、LiteLoader、OptiFine 需要原版 jar。
 - 安卓端若 classpath 为空，`attempt` 会在 stage 停留在 `classpath`，并提示先去安装包页面装游戏或加载器。
-- 反射调用第 ④ 步会用 `getClassLoader` 判断类是否真的来自我们自己的 `URLClassLoader`；若是“另有其人”，通常是父加载器残留同名类。
+- 反射调用第 ④ 步会用 `getClassLoader` 判断类是否真的来自我们自己的 `URLClassLoader`；若是「另有其人」，通常是父加载器残留同名类。
 - 若安装了 LiteLoader，需确认对应的 `*-LiteLoader` 版本 JSON 确实包含 `--tweakClass com.mumfrey.liteloader.launch.LiteLoaderTweaker`。
 
-**排查建议**：核对 `launch_version_id` 指向的 JSON 中的 `mainClass` 与 `arguments.game`；对比 `json_provides_client` 的判定分支；安卓端看第 ④ 步的“命中 / 另有其人”。
+**排查建议**：核对 `launch_version_id` 指向的 JSON 中的 `mainClass` 与 `arguments.game`；对比 `json_provides_client` 的判定分支；安卓端看第 ④ 步的「命中 / 另有其人」那行。
 
 **Section sources**
 
@@ -691,15 +722,15 @@ graph LR
 
 ### 6. 安卓 `dlopen` 失败或符号抢占
 
-**现象**：安卓端 JVM 拉起失败，错误中出现“dlopen libjvm.so 失败”或预加载某 so 失败。
+**现象**：安卓端 JVM 拉起失败，错误中出现「dlopen libjvm.so 失败」或预加载某 so 失败。
 
 **根因与定位**：
 
 - `build_jvm` 严格按 `libc++_shared.so → libandroid-spawn.so → libjli.so` 的顺序尝试 `open_lib`，任一失败都会记录 to 具体文件名与详情，再继续加载 libjvm；
-- libjvm 加载成功后，`create` 查找的是 `JNI_CreateJavaVM`，不存在时明确报“libjvm.so 里没有 JNI_CreateJavaVM”；
-- 若应用私有目录被 linker 禁止 `dlopen`，`device.rs::dlopen_probe` 会把探针结果（“linker 没堵”或“dlopen 被拒：…”）放在设备就绪报告中。
+- libjvm 加载成功后，`create` 查找的是 `JNI_CreateJavaVM`，不存在时明确报「libjvm.so 里没有 JNI_CreateJavaVM」；
+- 若应用私有目录被 linker 禁止 `dlopen`，`device.rs::dlopen_probe` 会把探针结果（「linker 没堵」或「dlopen 被拒：…」）放在设备就绪报告中。
 
-**排查建议**：优先看报错里“预加载 … 失败：…”，确认对应 so 是否存在、ROM 是否从 `/apex` 释放；若链路全部通过但仍报错，再看 `describe_jint` 给出的 JNI 返回码。
+**排查建议**：优先看报错里「预加载 … 失败：…」，确认对应 so 是否存在、ROM 是否从 `/apex` 释放；若链路全部通过但仍报错，再看 `describe_jint` 给出的 JNI 返回码。
 
 **Section sources**
 
@@ -724,10 +755,59 @@ graph LR
 - [compat.rs:1-20](../../src-tauri/src/compat.rs#L1-L20)
 - [compat.rs:1113-1130](../../src-tauri/src/compat.rs#L1113-L1130)
 
+### 8. `.mrpack` 交接：没人接收、选择器空白、或共享目录没写进去
+
+**现象**：点击「交给手机运行层」后要么弹出一个空选择面板，要么返回「没有运行层」却提示下载目录已写好，又或者提示 `ActivityNotFoundException`。
+
+**根因与定位**：`handoff.rs` 把结果分成三类——
+
+| 分支 | 触发条件 | 前端行为 |
+|---|---|---|
+| `Probe::Found` | 至少一个 App 对 `application/x-modrinth-modpack`、`application/x-mrpack` 或 `application/zip` 任意一项的 `queryIntentActivities` 返回 > 0 | 用 `Intent.createChooser` 弹出选择器；`launched=true`，消息里附 MIME 名 |
+| `Probe::Empty` | 三种 mimeType 都确定返回 0 | 不走系统选择器，直接说清楚缺运行层；`launched=false` |
+| `Probe::Broken` | 探测调用本身失败（MIUI 的 PackageManager 在工作线程抛异常） | 改成直接把 VIEW 意图交给系统：有人接则系统弹自己的「用哪个应用打开」，没人接则 `startActivity` 抛 `ActivityNotFoundException`，归入 `Handoff::NoRuntime` |
+
+三个关键实现细节：
+
+- **`queries` 清单必须登记 mimeType**：`AndroidManifest.xml` 的 `<queries>` 只声明了 VIEW + 三种 mimeType，不登记的话 `queryIntentActivities` 永远返回 0，「有没有装运行层」就无从判断，只能盲弹一个可能空白的选择器。
+- **分块写 MediaStore 输出流**：`save_to_downloads` 用 `openOutputStream` 返回 `java.io.OutputStream`，512 KiB slab 循环读取，每块构造完后立即 `delete_local_ref(chunk)`。ART 的局部引用表上限是几百项，数百 MB 整合包的上千次迭代若不主动释放就是 local reference table overflow 直接 abort；此前按 `ParcelFileDescriptor` 写的分支会出现「insert 成功、内容没写进去」的空行。
+- **`ContentValues.put` 签名是 `(Ljava/lang/String;Ljava/lang/String;)V`**，写成 `Z` 返回布尔时 ART 报 NoSuchMethodError，共享目录那份就永远写不成；另外不写 `_mime_type`，否则 MediaProvider 会把「我的新世界.mrpack」变成「我的新世界.mrpack.zip」，运行层导入页按 `.mrpack` 后缀过滤就找不到。
+- **`fileprovider_authority` 动态拼接**：authority 是 `${applicationId}.fileprovider`，只能运行时从包名推导，不能写死。
+- **apk 保持 MIT**：只导出 `.mrpack` 并通过 `content://` URI 交给外部运行层，APK 自身不包含任何 GPL/LGPL/AGPL 运行层代码。
+
+**排查建议**：先看 message 是否带「探测：…」——那说明是探测环节出问题而非真没人接；若带 `ActivityNotFoundException`，说明系统也没找到目标，需要先从「下载/Aurora/{name}.mrpack」手动点开；注意 Android 10 以下写不进共享下载目录，会返回那条错误。
+
+**Section sources**
+
+- [handoff.rs:1-120](../../src-tauri/src/handoff.rs#L1-L120)
+- [handoff.rs:250-380](../../src-tauri/src/handoff.rs#L250-L380)
+- [handoff.rs:380-650](../../src-tauri/src/handoff.rs#L380-L650)
+- [AndroidManifest.xml:1-25](../../src-tauri/gen/android/app/src/main/AndroidManifest.xml#L1-L25)
+- [AndroidManifest.xml:50-72](../../src-tauri/gen/android/app/src/main/AndroidManifest.xml#L50-L72)
+
+### 9. 表面线程（Surface）阶段失败
+
+**现象**：`attempt` 返回 `ok=false`，`stage = "Surface"`，消息形如「起不来 Surface 页：…」。
+
+**根因与定位**：这是指真正把 `boot_body` 排进 `android_gl::boot_on_surface` 之前就失败了，不是 `boot_body` 内部 ①~⑥ 的阶段；多半是 Surface 线程不可用或 EGL 上下文尚未 current。
+
+**排查建议**：确认是从渲染线程发起的自检（`MinecraftActivity` 的 singleTask 页面），不要在普通 Activity 里直接调 `attempt`。
+
+**Section sources**
+
+- [android_boot.rs:200-360](../../src-tauri/src/android_boot.rs#L200-L360)
+- [AndroidManifest.xml:44-50](../../src-tauri/gen/android/app/src/main/AndroidManifest.xml#L44-L50)
+
 ## 结论
 
-这套设计把“实例元数据”和“运行时启动”解耦：`loaders.rs` 负责把各加载器需要的资源、依赖和 launchable version JSON 准备好，`launch.rs` 承担稳定的启动编排。`pipeline_of` 在 `prepare` 入口处分叉 native 与 compat 两条实现，`json_provides_client` 依据主类特征和 `inheritsFrom` 决定原版 jar 是否上 classpath，两者共同保证了 Fabric/Knot 与 Forge/NeoForge/Cleanroom 的不同加载模型都能正确启动。
+这套设计把「实例元数据」和「运行时启动」彻底解耦：`loaders.rs` 负责把各加载器需要的资源、依赖和 launchable version JSON 准备好，`launch.rs` 承担稳定的启动编排。`pipeline_of` 在 `prepare` 入口处分叉 native 与 compat 两条实现，`json_provides_client` 依据主类特征和 `inheritsFrom` 决定原版 jar 是否上 classpath，两者共同保证了 Fabric/Knot 与 Forge/NeoForge/Cleanroom 的不同加载模型都能正确启动。
 
-桌面端通过 `Prepared { java, args, cwd }` + `std::process::Command` 拉起 JVM，并以行级别日志和无输出时的失败提示把可观测性传递给前端；安卓端则由 `plan_android` 回答“缺什么”、`build_jvm` 预加载共享库并以 RTLD_GLOBAL 避免符号抢占、`identity_opts` 按需下发 `os.name/os.version/cpu.name/ActiveProcessorCount`、`compat::downgrade_configs` 按渲染档位把已存在的 `config/` 钉回安全值，最终在 Surface 已 current 的线程上用反射调用 `main`。两条路径共享同一份 `LaunchContext` 与 `VersionJson` 解析结果，但在是否执行外部 JVM、如何拼装 classpath、以及如何报告错误这几个关键点上清晰分开，避免了“手机上也想 spawn 子进程”或“桌面端拿到安卓独有属性”两类混淆。
+桌面端通过 `Prepared { java, args, cwd }` + `std::process::Command` 拉起 JVM，并以行级别日志和无输出时的失败提示把可观测性传递给前端；安卓端则由 `plan_android` 回答「缺什么」、`build_jvm` 预加载共享库并以 RTLD_GLOBAL 避免符号抢占、`identity_opts` 按需下发 `os.name/os.version/cpu.name/ActiveProcessorCount`、`compat::downgrade_configs` 按渲染档位把已存在的 `config/` 钉回安全值，最终在 Surface 已 current 的线程上用 `URLClassLoader` 反射调用 `main`。
+
+安卓侧还带来了两项新的可观测设计：`BootAttempt` 的 stage 字段在「计划 → classpath → 运行层 → JVM → 已排队 → Surface」逐级推进，使得 `UnsupportedClassVersionError` 和「classpath 根本不全」成为两条不同的排查路径；`set_result` 同时在 `static RESULT` 内存缓存与 `boot-result.txt` 落盘，因为游戏 `System.exit` 会顺带杀掉整个启动器进程，下次启动优先读内存、再回落到文件，从而显示上一次结论。
+
+与之并列的 `.mrpack` 交接管线（`handoff.rs`）完全不依赖任何 copyleft 运行层：Aurora 本身保持 MIT 许可证，只通过 FileProvider 的 `content://` URI 把包交给用户在系统中已有的 FCL / Zalith / Amethyst。`HandoffResult` 的三个字段组合（`path/name/size/files/launched/message`）配合 `Probe::Empty | Found | Broken` 三态探测，既避免了 MIUI 上包可见性导致的空选择器，也让「真没人接」和「问不出来」两类问题在前端呈现为可区分的文案。
+
+两条启动路径共享同一份 `LaunchContext` 与 `VersionJson` 解析结果，但在是否执行外部 JVM、如何拼装 classpath、以及如何报告错误这几个关键点上清晰分开，避免了「手机上也想 spawn 子进程」或「桌面端拿到安卓独有属性」两类混淆。
 
 [无来源标注，因为本节为全文总结]

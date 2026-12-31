@@ -983,9 +983,17 @@ core 的量也当场数过：`javap -p` 扫 core jar 的 392 个基线类（`MET
 `1775 == 1775` 是必看的等式：少一个都会在真机上变成一条懒加载的 `UnsatisfiedLinkError`。
 SHA-256：arm64 `e4c322eace8094eb51eec765bfd0d47879e58ac001b22fbe6844ce0d8c7a2683`、
 armv7 `7abc6ed99a68754e340e1ecd81d152d6255d83c958885a87757ebfddbc2d97a2`。
-SDL3 那颗是 `libSDL3.so` 2,259,712 B（strip 后，soname `libSDL3.so`，
-DT_NEEDED 只有 `libm/libOpenSLES/libdl/liblog/libandroid/libGLESv1_CM/libGLESv2/libc`），
-目前只编了 arm64，armv7 还在编——所以包里 32 位那一档会照实写「APK 的 native 目录里没有 libSDL3.so」。
+SDL3（上游 3.4.x，zlib-LICENSE，同一份 CMake 配置分别出两档）strip 后：
+
+| 产物 | 大小 | `SDL_*@@SDL3` 导出 | DT_NEEDED |
+| --- | --- | --- | --- |
+| `libSDL3-arm64-v8a.so` | 2,259,712 B | 1,269 | libm / libOpenSLES / libdl / liblog / libandroid / libGLESv1_CM / libGLESv2 / libc |
+| `libSDL3-armeabi-v7a.so` | 1,680,176 B | 1,269 | 同上 |
+
+两档的 soname 都是 `libSDL3.so`，导出数一致；符号带 `@@SDL3_0.0.0` 默认版本，
+`dlsym("SDL_CreateWindow")` 这种不带版本名的查找能命中。SHA-256：arm64
+`ac4b3f2cd98429c95bb5e6b353ed825d44619b7e00b17bf83f18ef010e69e268`、armv7
+`36fdc2adb6c6d33b77f5fe8ccc6948aa03ef5dc5122b2b28f7ac9eef8ce95fe1`。
 
 落盘方式随 APK：两颗 .so 进 `jniLibs/<abi>/`，启动时在 natives 解压之后按
 `/proc/self/maps` 里 `libaurora_launcher_lib.so` 所在目录（APK 解出的 native 目录每次安装都变，

@@ -26,6 +26,7 @@
     <application
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:theme="@style/Theme.aurora_launcher"
         android:usesCleartextTraffic="${usesCleartextTraffic}">
         <!-- 启动器固定横屏：桌面版本来就是「侧栏 + 正文」的宽布局，竖屏只能把它压成上下堆叠，

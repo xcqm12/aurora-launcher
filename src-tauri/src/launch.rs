@@ -1370,6 +1370,352 @@ fn build_asset_items(parsed: &AssetObjects, assets_root: &Path) -> Vec<DownloadI
     items
 }
 
+/// 安卓进程内启动前的资源索引预取。MC 只读本地 `<assets>/indexes/<id>.json`，缺了就在
+/// `Bootstrap` 里崩掉，报的是「Unable to download assets」这种看不出根因的话；索引只有
+/// 1–3 MB，先取回来，剩下的资源对象这一版仍交给游戏自己。
+///
+/// 放在起 JVM 之前、而不是写进 `AndroidPlan`：计划是「一个字节都不下载」的只读快照，
+/// 而且排队之后再去下载就赶不上 Surface 线程上的 `main`。
+pub(crate) async fn prefetch_asset_index(
+    ctx: &LaunchContext,
+    client: &reqwest::Client,
+) -> Result<String, String> {
+    let version = load_version(ctx, &ctx.version_id, 0)?;
+    let index = version
+        .asset_index
+        .as_ref()
+        .ok_or_else(|| "版本 JSON 没有 assetIndex 段".to_string())?;
+    let target = ctx
+        .assets_root
+        .join("indexes")
+        .join(format!("{}.json", index.id));
+    if target.exists() {
+        return Ok(format!("资源索引 {} 已在本地", index.id));
+    }
+    let bytes = crate::loaders::fetch_first(
+        client,
+        &candidates(&index.url, &ctx.download_source, &ctx.version_id),
+    )
+    .await
+    .map_err(|e| format!("取资源索引 {} 失败：{e}", index.id))?;
+    if let Some(expected) = &index.sha1 {
+        let actual = hex::encode(Sha1::digest(&bytes));
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(format!(
+                "资源索引 {} 校验失败（期望 {expected}，实际 {actual}）",
+                index.id
+            ));
+        }
+    }
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("建 indexes 目录失败：{e}"))?;
+    }
+    std::fs::write(&target, &bytes).map_err(|e| format!("写 {} 失败：{e}", target.display()))?;
+    Ok(format!(
+        "资源索引 {} 已下载 {} B → {}",
+        index.id,
+        bytes.len(),
+        target.display()
+    ))
+}
+
+/// classpath 里那颗 JNA jar 的版本号。坐标长这样：
+/// `…/libraries/net/java/dev/jna/jna/5.19.1-mojang/jna-5.19.1-mojang.jar`。
+/// Mojang 重打包时在版本号后挂 `-mojang`，Maven 上没这个坐标，取 `-` 前的主干。
+pub(crate) fn jna_version_from_classpath(classpath: &[String]) -> Option<String> {
+    const MARK: &str = "/net/java/dev/jna/jna/";
+    for raw in classpath {
+        let path = raw.replace('\\', "/");
+        let Some(rest) = path.split_once(MARK).map(|(_, tail)| tail) else {
+            continue;
+        };
+        let version = rest.split('/').next().unwrap_or_default();
+        let base = version.split('-').next().unwrap_or_default();
+        if base.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            return Some(base.to_string());
+        }
+    }
+    None
+}
+
+/// JNA 官方 aar 的候选源。JNA 在 jar 里只发 glibc/darwin/windows 三形状的 `.so`，
+/// Android 那份在 **aar** 的 `jni/<abi>/libjnidispatch.so` 里（bionic 链接），Maven 上两条路径都通。
+pub(crate) fn jna_aar_candidates(version: &str) -> Vec<String> {
+    let tail = format!("net/java/dev/jna/jna/{version}/jna-{version}.aar");
+    [
+        "https://maven.aliyun.com/repository/central/",
+        "https://repo.huaweicloud.com/repository/maven/",
+        "https://repo1.maven.org/maven2/",
+    ]
+    .into_iter()
+    .map(|base| format!("{base}{tail}"))
+    .collect()
+}
+
+/// 把 JNA 的 Android 原生层落到 natives 目录，供 `jna.boot.library.path` 指过去。
+///
+/// MC 26.4 的 `NativeLibrariesBootstrap.loadLibraries` 第一件正事就是无条件调 `loadJNA()`
+/// （`com.sun.jna.Native.getLastError()`），任何 Throwable 都直接 CrashReport「Loading JNA」。
+/// 版本 JSON 只给 jna 留了 glibc 分类器，JNA 于是从 jar 里抽出 `libc.so.6` 那份解到 tmp，
+/// dlopen 报 `library "libc.so.6" not found`。这条路绕不过去，只能喂一颗 bionic 的。
+pub(crate) async fn prefetch_jna_native(
+    plan: &AndroidPlan,
+    client: &reqwest::Client,
+    abi_dir: &str,
+) -> Result<String, String> {
+    let target = Path::new(&plan.natives_dir).join("libjnidispatch.so");
+    if target.is_file() {
+        return Ok(format!("JNA 原生层已在本地：{}", target.display()));
+    }
+    let version = jna_version_from_classpath(&plan.classpath)
+        .ok_or_else(|| "classpath 里没有 net.java.dev.jna:jna，不需要 JNA 原生层".to_string())?;
+    let bytes = crate::loaders::fetch_first(client, &jna_aar_candidates(&version))
+        .await
+        .map_err(|error| format!("取 jna-{version}.aar 失败：{error}"))?;
+    let entry = format!("jni/{abi_dir}/libjnidispatch.so");
+    let mut archive = ZipArchive::new(std::io::Cursor::new(&bytes))
+        .map_err(|error| format!("jna-{version}.aar 读成 zip 失败：{error}"))?;
+    let mut found = archive
+        .by_name(&entry)
+        .map_err(|error| format!("jna-{version}.aar 里没有 {entry}：{error}"))?;
+    let mut so = Vec::new();
+    found
+        .read_to_end(&mut so)
+        .map_err(|error| format!("读 {entry} 失败：{error}"))?;
+    if !so.starts_with(b"\x7fELF") {
+        return Err(format!("{entry} 不是 ELF 文件（{} B）", so.len()));
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|error| format!("建 natives 目录失败：{error}"))?;
+    }
+    fs::write(&target, &so).map_err(|error| format!("写 {} 失败：{error}", target.display()))?;
+    Ok(format!(
+        "JNA 原生层 {version}/{abi_dir} 已下载 {} B → {}",
+        so.len(),
+        target.display()
+    ))
+}
+
+/// MC 26.4.1 要的四组实体库（OpenAL / FreeType / shaderc / SPIRV-Cross）及其传递依赖，
+/// 打成 `aurora-natives-<abi>.zip`，由 `scripts/android-natives-pack.sh` 产出。候选源和
+/// JRE 索引同一套：分发站优先，GitHub / Gitee 上的仓库副本兜底。
+///
+/// 为什么不随 APK 装：这十四颗约 18 MiB，压在 APK 里每改一次界面都要重下整包；而且
+/// `libz.so.1`、`libbz2.so.1.0` 这种带版本号尾巴的名字，安卓安装器解 APK 时只认
+/// `lib*.so`，不保证落到 `/data/app/…/lib/<abi>/`。所以走「启动前按 manifest 校验后取到
+/// 实例 natives 目录」这条，和 JNA 那颗官方 aar 完全同一做法。
+pub(crate) fn android_natives_candidates(abi_dir: &str) -> Vec<String> {
+    let tail = format!("runtimes/android/aurora-natives-{abi_dir}.zip");
+    [
+        "https://aurora.qlm.org.cn/download/",
+        concat!(
+            "https://raw.githubusercontent.com/xcqm12/aurora-launcher/aurora-launcher-android/",
+            "server/distribution-site/download/"
+        ),
+        concat!(
+            "https://gitee.com/xcqmtd/aurora-launcher/raw/aurora-launcher-android/",
+            "server/distribution-site/download/"
+        ),
+    ]
+    .into_iter()
+    .map(|base| format!("{base}{tail}"))
+    .collect()
+}
+
+/// 组件包里的清单。`name` 就是落位后的文件名（脚本里已经按 MC/LWJGL 期望的名字改过）。
+#[derive(Deserialize, serde::Serialize)]
+struct NativesManifest {
+    abi: String,
+    files: Vec<NativesFile>,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+struct NativesFile {
+    name: String,
+    size: u64,
+    sha256: String,
+}
+
+/// manifest 落在 natives 目录里的名字。有它就说明上一轮已经逐颗校验过，可以直接看文件在不在，
+/// 不必每次启动都重下 6 MiB。
+fn natives_stamp_name(abi_dir: &str) -> String {
+    format!(".aurora-natives-{abi_dir}.json")
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = sha2::Sha256::new();
+    Digest::update(&mut hasher, bytes);
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>()
+}
+
+/// `LWJGL 库属性 → 文件名`。属性名逐个从上游源码核过（`org/lwjgl/system/Configuration.java`）：
+/// `LIBRARY_NAME`=`org.lwjgl.libname`、`OPENAL_LIBRARY_NAME`、`SPVC_LIBRARY_NAME`、
+/// `FREETYPE_LIBRARY_NAME`、`SHADERC_LIBRARY_NAME`，外加
+/// `SPIRV_TOOLS_LIBRARY_NAME`=`org.lwjgl.shaderc.spirv_tools.libname`。
+///
+/// 最后一条是这轮才补上的：桌面端 Mojang 那颗 `libshaderc.so` 有 9 MiB，因为它把 glslang 和
+/// SPIRV-Tools 静态链在了一起，所以 `SPV$Functions` 在属性不设时会退回 `Shaderc::getLibrary()`
+/// 去要地址。我们用的是 Termux 那套分开链接的成品（`libshaderc.so` 只有 124 KiB，只导
+/// `shaderc_*`），不设属性就会在 `SPV` 那 55 个函数上原地炸掉。MC 26.4.1 确实引用了
+/// `org.lwjgl.util.shaderc.SPV`（`GLSLang`/`SPVOptimizer` 没引用，所以那两颗不用管）。
+///
+/// **SDL 那颗故意不在表里**，而且实例 natives 目录里也不放 `libSDL3.so`：窗口层（S1）用的是
+/// 随 APK 装的那颗，`SDLActivity` 早于游戏用 `System.loadLibrary("SDL3")` 把它装进了本进程，
+/// JNI 方法（`nativeSetupJNI`、`nativeRunMain` 那 67 颗 `Java_org_libsdl_app_*`）也只登记在
+/// 那一份上。LWJGL 的 `SDL.java:12` 是
+/// `Library.loadNative(SDL.class, "org.lwjgl.sdl", Configuration.SDL_LIBRARY_NAME.get(
+/// Platform.mapLibraryNameBundled("SDL3")), true)`：给了绝对路径、或者 `org.lwjgl.librarypath`
+/// 目录里有同名文件，它就会再 dlopen 一份**新的 SDL3 实例**（bionic 只按 realpath 去重，
+/// 实例目录那颗和 APK 装的那颗是两个 inode）。两份 SDL3 各有一套全局状态——MC 调
+/// `SDL_CreateWindow` 的那份从没拿到 Surface 和 JavaVM，游戏必然起不来。所以这里既不下发
+/// `org.lwjgl.sdl.libname`（真机 test9 打过 `Loading library: …/natives/26.4.1/libSDL3.so`，
+/// 就是这个坑），也不往实例目录复制那颗文件，让 LWJGL 走到 `loadNativeFromSystem("libSDL3.so")`：
+/// 按 soname 的 dlopen 走的是本进程命名空间的搜索路径，命中的正是 `System.loadLibrary` 已经
+/// 装上的那一份，天然去重。
+const LWJGL_LIB_PROPS: &[(&str, &str)] = &[
+    ("org.lwjgl.libname", "liblwjgl.so"),
+    ("org.lwjgl.openal.libname", "libopenal.so"),
+    ("org.lwjgl.spvc.libname", "libspirv-cross.so"),
+    ("org.lwjgl.freetype.libname", "libfreetype.so"),
+    ("org.lwjgl.shaderc.libname", "libshaderc.so"),
+    ("org.lwjgl.shaderc.spirv_tools.libname", "libSPIRV-Tools-shared.so"),
+];
+
+/// 起 JVM 之前要逐个 dlopen 的九颗。顺序按真机 crash report 的 `Loading order` 字段
+/// （`OpenAL,SDL,spvc,freetype,OpenGL,shaderc,STB`），`libjnidispatch.so` 再往前——
+/// `NativeLibrariesBootstrap.loadLibraries` 第一件正事是无条件 `loadJNA()`，它在
+/// `liblwjgl.so` 之前；`liblwjgl_opengl.so` / `liblwjgl_stb.so` 排在 core 之后，
+/// 因为 OpenGL 和 STB 是最后两个 loader。
+///
+/// 这七颗 loader 六颗致命（只有 `tryLoadingVulkan()` 自己 catch Throwable），所以缺哪颗都
+/// 会伪装成「游戏启动失败」。缺库这件事在启动器里就该说清楚：库文件是启动器给的。
+pub(crate) const ANDROID_NATIVE_PRECHECK: &[&str] = &[
+    "libjnidispatch.so",
+    "libopenal.so",
+    "libSDL3.so",
+    "libspirv-cross.so",
+    "libfreetype.so",
+    "liblwjgl.so",
+    "libshaderc.so",
+    "liblwjgl_opengl.so",
+    "liblwjgl_stb.so",
+];
+
+/// 已经落在 natives 目录里的那些，才下发绝对路径属性。
+///
+/// 必须挑着发：`Library.loadSystem` 的 METHOD 1 是「名字是绝对路径就直接 load，不兜底」，
+/// 给一条指向不存在文件的路径，报出来的会是比「缺库」更难懂的 `UnsatisfiedLinkError`。
+/// 没下发的仍然由 `org.lwjgl.librarypath` / `java.library.path` 两条搜索路径兜住。
+pub(crate) fn lwjgl_lib_props(natives_dir: &str) -> Vec<(String, String)> {
+    let dir = Path::new(natives_dir);
+    LWJGL_LIB_PROPS
+        .iter()
+        .filter(|(_, file)| dir.join(file).is_file())
+        .map(|(prop, file)| (prop.to_string(), dir.join(file).display().to_string()))
+        .chain(std::iter::once((
+            "org.lwjgl.util.DebugLoader".to_string(),
+            "true".to_string(),
+        )))
+        .collect()
+}
+
+/// 只看 stamp + 文件在不在、大小对不对。sha256 是在入库那一刻逐颗验过的（下面
+/// `prefetch_android_natives`），每次启动再哈希 18 MiB 对手机是白付的几百毫秒。
+fn natives_already_ready(natives_dir: &Path, abi_dir: &str) -> Option<(usize, u64)> {
+    let raw = fs::read(natives_dir.join(natives_stamp_name(abi_dir))).ok()?;
+    let manifest: NativesManifest = serde_json::from_slice(&raw).ok()?;
+    let mut total = 0u64;
+    for file in &manifest.files {
+        // 只看存在与大小：内容已经在校验入库那一刻定死，运行期改这个目录的人等于改游戏本体。
+        let meta = fs::metadata(natives_dir.join(&file.name)).ok()?;
+        if !meta.is_file() || meta.len() != file.size {
+            return None;
+        }
+        total += file.size;
+    }
+    Some((manifest.files.len(), total))
+}
+
+/// 取原生层组件包并按 manifest 逐颗校验 sha256，落进实例的 natives 目录。
+///
+/// 这一步只做「有/没有」，不做「能不能用」：能不能 dlopen 由 `android_boot` 起 JVM 之前的
+/// 预检负责，那里报出来的是 linker 原文（缺依赖、架构不符都会在那句话里）。
+pub(crate) async fn prefetch_android_natives(
+    plan: &AndroidPlan,
+    client: &reqwest::Client,
+    abi_dir: &str,
+) -> Result<String, String> {
+    let dir = Path::new(&plan.natives_dir);
+    if let Some((count, bytes)) = natives_already_ready(dir, abi_dir) {
+        return Ok(format!(
+            "原生层组件包已就位（{count} 颗共 {bytes} B），跳过下载"
+        ));
+    }
+    let urls = android_natives_candidates(abi_dir);
+    let bytes = crate::loaders::fetch_first(client, &urls)
+        .await
+        .map_err(|error| format!("取 aurora-natives-{abi_dir}.zip 失败：{error}"))?;
+    let mut archive = ZipArchive::new(std::io::Cursor::new(&bytes))
+        .map_err(|error| format!("aurora-natives-{abi_dir}.zip 读不成 zip：{error}"))?;
+    let mut manifest_raw = Vec::new();
+    archive
+        .by_name("manifest.json")
+        .map_err(|error| format!("组件包里没有 manifest.json：{error}"))?
+        .read_to_end(&mut manifest_raw)
+        .map_err(|error| format!("读 manifest.json 失败：{error}"))?;
+    let manifest: NativesManifest =
+        serde_json::from_slice(&manifest_raw).map_err(|error| format!("manifest.json 不合法：{error}"))?;
+    if manifest.abi != abi_dir {
+        return Err(format!(
+            "组件包是给 {} 的，本机要 {}",
+            manifest.abi, abi_dir
+        ));
+    }
+    if manifest.files.is_empty() {
+        return Err("组件包的 manifest 里一个文件都没有".to_string());
+    }
+    fs::create_dir_all(dir).map_err(|error| format!("建 natives 目录失败：{error}"))?;
+    let mut written = 0usize;
+    let mut total = 0u64;
+    for file in &manifest.files {
+        let mut blob = Vec::new();
+        archive
+            .by_name(&file.name)
+            .map_err(|error| format!("组件包里没有 {}：{error}", file.name))?
+            .read_to_end(&mut blob)
+            .map_err(|error| format!("读 {} 失败：{error}", file.name))?;
+        let got = sha256_hex(&blob);
+        if got != file.sha256 {
+            return Err(format!(
+                "{} 哈希不符（want {} got {}）",
+                file.name, file.sha256, got
+            ));
+        }
+        if blob.len() as u64 != file.size {
+            return Err(format!("{} 大小不符（manifest {}，实际 {}）", file.name, file.size, blob.len()));
+        }
+        if !blob.starts_with(b"\x7fELF") {
+            return Err(format!("{} 不是 ELF 文件", file.name));
+        }
+        fs::write(dir.join(&file.name), &blob)
+            .map_err(|error| format!("写 {} 失败：{error}", file.name))?;
+        written += 1;
+        total += file.size;
+    }
+    // stamp 最后写：中途失败时下一轮还会重来，不会把半套当成「已就位」。
+    fs::write(dir.join(natives_stamp_name(abi_dir)), manifest_raw)
+        .map_err(|error| format!("写组件包 stamp 失败：{error}"))?;
+    Ok(format!(
+        "原生层组件包已下载并校验 {written} 颗共 {} B → {}",
+        total,
+        dir.display()
+    ))
+}
+
 /// 安卓进程内启动的「只读计划」：把版本 JSON 的 mainClass、真实 classpath、缺的库、
 /// natives 与 Java 要求算出来，一个字节都不下载。
 ///
@@ -2243,6 +2589,96 @@ pub async fn smoke(ctx: &LaunchContext, seconds: u64) -> Result<String, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jna_version_drops_the_mojang_suffix() {
+        // Maven 上没有 `5.19.1-mojang` 这个坐标，aar 要找的是 `-` 前的主干版本。
+        let classpath = vec![
+            "/game/libraries/org/lwjgl/lwjgl/3.4.3-mojang/lwjgl-3.4.3-mojang.jar".to_string(),
+            "/game/libraries/net/java/dev/jna/jna/5.19.1-mojang/jna-5.19.1-mojang.jar".to_string(),
+        ];
+        assert_eq!(jna_version_from_classpath(&classpath).as_deref(), Some("5.19.1"));
+        // 反斜杠（桌面上跑同一段代码时）与没有 jna 两种情况都要有结论。
+        let windows = vec!["C:\\game\\libraries\\net\\java\\dev\\jna\\jna\\5.13.0\\jna-5.13.0.jar".to_string()];
+        assert_eq!(jna_version_from_classpath(&windows).as_deref(), Some("5.13.0"));
+        assert_eq!(jna_version_from_classpath(&[]), None);
+    }
+
+    #[test]
+    fn jna_aar_candidates_are_plain_maven_paths() {
+        let urls = jna_aar_candidates("5.19.1");
+        assert_eq!(urls.len(), 3);
+        for url in &urls {
+            assert!(
+                url.ends_with("net/java/dev/jna/jna/5.19.1/jna-5.19.1.aar"),
+                "坐标拼错：{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn natives_zip_urls_cover_site_and_repo_copies() {
+        let urls = android_natives_candidates("arm64-v8a");
+        assert_eq!(urls.len(), 3);
+        assert!(urls[0].starts_with("https://aurora.qlm.org.cn/"));
+        for url in &urls {
+            assert!(
+                url.ends_with("runtimes/android/aurora-natives-arm64-v8a.zip"),
+                "包名拼错：{url}"
+            );
+        }
+        // 仓库副本必须落在安卓线分支：v* tag 的桌面 CI 会重刷发行物，安卓产物不跟它走。
+        assert!(urls[1].contains("/aurora-launcher-android/"));
+        assert!(urls[2].contains("/aurora-launcher-android/"));
+    }
+
+    #[test]
+    fn precheck_covers_every_fatal_loader() {
+        // crash report 的 Loading order 是 OpenAL,SDL,spvc,freetype,OpenGL,shaderc,STB，
+        // 七颗都要在；再加上 loadJNA 那颗和 core。少一颗就是让游戏去报 UnsatisfiedLinkError。
+        let need = [
+            "libjnidispatch.so",
+            "libopenal.so",
+            "libSDL3.so",
+            "libspirv-cross.so",
+            "libfreetype.so",
+            "liblwjgl.so",
+            "libshaderc.so",
+            "liblwjgl_opengl.so",
+            "liblwjgl_stb.so",
+        ];
+        assert_eq!(ANDROID_NATIVE_PRECHECK, &need);
+    }
+
+    #[test]
+    fn lwjgl_lib_props_only_point_at_files_that_exist() {
+        let root = std::env::temp_dir().join("aurora-lwjgl-props");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let dir = root.to_string_lossy().to_string();
+        let props = lwjgl_lib_props(&dir);
+        // 空目录里只该剩 DebugLoader 一条：绝对路径属性会把 Library.loadSystem 逼进
+        // 「METHOD 1: absolute path，不兜底」那条支路，指向不存在的文件比不发属性更糟。
+        assert_eq!(props.len(), 1);
+        assert_eq!(props[0].0, "org.lwjgl.util.DebugLoader");
+
+        for name in ["libopenal.so", "libshaderc.so", "liblwjgl.so"] {
+            fs::write(root.join(name), b"\x7fELFfake").unwrap();
+        }
+        let props = lwjgl_lib_props(&dir);
+        let got: HashMap<String, String> = props.into_iter().collect();
+        assert_eq!(
+            got.get("org.lwjgl.openal.libname").map(|s| s.as_str()),
+            Some(root.join("libopenal.so").to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            got.get("org.lwjgl.shaderc.spirv_tools.libname"),
+            None,
+            "没落位的库不该下发属性"
+        );
+        assert!(got.contains_key("org.lwjgl.libname"));
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn part_paths_stay_unique_per_target() {

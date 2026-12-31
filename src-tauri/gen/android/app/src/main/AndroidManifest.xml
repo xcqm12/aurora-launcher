@@ -59,6 +59,23 @@
             android:name=".MinecraftActivity"
             android:screenOrientation="sensorLandscape" />
 
+        <!-- 26.4+ 的窗口层页（路线 S1）：`SdlMinecraftActivity extends org.libsdl.app.SDLActivity`。
+             configChanges 取上游 android-project 那份的全集再补几项：SDL 的原生层把
+             Activity 的重建当成「进程要重跑」，`onCreate` 里 `nativeCheckSDLThreadCounter()` 不是 0
+             就直接 `System.exit(0)`（除非 `SDL_ANDROID_ALLOW_ACTIVITY_RECREATION` 顶上来），而进程内
+             JVM 一死整个启动器也一起走——所以任何能被系统触发的配置变更都必须在这条里被吃掉，
+             漏一项就是一次「点开游戏，回到桌面」。`alwaysRetainTaskState` 同样是防系统把这一页回收。
+             这里只能列 aapt 认得的 configChanges 位（orientation 而非 screenOrientation，后者是
+             activity 属性；测试包第一次就写错在这里被 AAPT 拦下）。
+             只由本 App startActivity，不对外暴露。 -->
+        <activity
+            android:alwaysRetainTaskState="true"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode|layoutDirection|navigation|density|fontScale|mcc|mnc|touchscreen|colorMode|fontWeightAdjustment|grammaticalGender"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:name=".SdlMinecraftActivity"
+            android:screenOrientation="sensorLandscape" />
+
         <provider
           android:name="androidx.core.content.FileProvider"
           android:authorities="${applicationId}.fileprovider"

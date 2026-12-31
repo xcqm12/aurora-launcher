@@ -10,6 +10,10 @@
 - [picker.rs](../../src-tauri/src/picker.rs)
 - [device.rs](../../src-tauri/src/device.rs)
 - [lib.rs](../../src-tauri/src/lib.rs)
+- [android_sdl.rs](../../src-tauri/src/android_sdl.rs)
+- [lwjgl-core-pack.sh](../../scripts/lwjgl-core-pack.sh)
+- [libffi-pack.sh](../../scripts/libffi-pack.sh)
+- [android-natives-pack.sh](../../scripts/android-natives-pack.sh)
 
 
 
@@ -26,9 +30,16 @@
 9. [故障排查指南](#故障排查指南)
 10. [真机证据与路线定调](#真机证据与路线定调)
 11. [64 位真机跑到的位置（2026-12-31）](#64-位真机跑到的位置2026-12-31)
-12. [窗口层自研设计（SDL 路线的量与不量）](#窗口层自研设计sdl-路线的量与不量)
-13. [纯自研线与衍生产品不混用](#纯自研线与衍生产品不混用)
-14. [结论](#结论)
+12. [JNA 这一关：官方有 bionic 产物，但 JNA 的检测走不到它](#jna-这一关官方有-bionic-产物但-jna-的检测走不到它)
+13. [还差几颗：MC 26.4.1 的原生层清单](#还差几颗mc-2641-的原生层清单)
+14. [窗口层自研设计（SDL 路线的量与不量）](#窗口层自研设计sdl-路线的量与不量)
+15. [JVM 起来之后：LWJGL 属性层的三堵墙](#jvm-起来之后lwjgl-属性层的三堵墙)
+16. [S1 窗口层落地：整包 vendor SDL 官方 Java 胶水](#s1-窗口层落地整包-vendor-sdl-官方-java-胶水)
+17. [libffi 之墙：回调机制在安卓上没有实现](#libffi-之墙回调机制在安卓上没有实现)
+18. [test11 真机：libffi 过了，墙挪到 GL 后端](#test11-真机libffi-过了墙挪到-gl-后端)
+19. [原生层组件包与九库预检](#原生层组件包与九库预检)
+20. [纯自研线与衍生产品不混用](#纯自研线与衍生产品不混用)
+21. [结论](#结论)
 
 ## 引言
 
@@ -43,13 +54,14 @@
 
 ## 项目结构
 
-六个 Rust 源文件分别承担不同职责：
+七个 Rust 源文件分别承担不同职责：
 
 | 文件 | 职责 | 运行平台条件 |
 | --- | --- | --- |
 | [android_boot.rs](../../src-tauri/src/android_boot.rs) | 构建 `AndroidPlan`、准备 classpath、匹配目标 Java 对应的内置运行层、选择渲染档位、进入 Surface 线程执行六阶段 Java 自检 | Android 侧实际排队；非 Android 只返回计划 |
 | [android_renderer.rs](../../src-tauri/src/android_renderer.rs) | 按窗口后端与 ABI 求解 Mesa / ANGLE / GL4ES 等渲染后端档位，产出 env、props、found、missing 与可供 `java.library.path` 追加的目录 | Android |
 | [android_gl.rs](../../src-tauri/src/android_gl.rs) | 从 Kotlin `Surface` 取出 `ANativeWindow`，自己创建 EGL Display / Config / Context / Surface，执行探测帧；当前 thread 已 current 后调用 `boot_on_surface` 中的工作函数 | Android |
+| [android_sdl.rs](../../src-tauri/src/android_sdl.rs) | S1 窗口层：导出 `SDL_main` 给 `libSDL3.so` 在 SDLThread 上调用，把进程内启动任务排在一条槽上并打开 `SdlMinecraftActivity` | Android |
 | [handoff.rs](../../src-tauri/src/handoff.rs) | 把实例导出为 `.mrpack`，构造 FileProvider URI 和 `ACTION_VIEW` Intent，探测可用目标，写 MediaStore 下载目录，组装结果 | Android |
 | [picker.rs](../../src-tauri/src/picker.rs) | rfd 对话框封装；Android 上整个模块退化为空结果，由其他路径接管 | 全部平台 |
 | [device.rs](../../src-tauri/src/device.rs) | 采集 ABI、API 级别、GPU 线索、内存与线程数，并在应用私有目录里执行可执行探针与 dlopen 探针 | Android 提供完整探针；非 Android 返回最小数据 |
@@ -985,20 +997,131 @@ SHA-256：arm64 `e4c322eace8094eb51eec765bfd0d47879e58ac001b22fbe6844ce0d8c7a268
 armv7 `7abc6ed99a68754e340e1ecd81d152d6255d83c958885a87757ebfddbc2d97a2`。
 SDL3（上游 3.4.x，zlib-LICENSE，同一份 CMake 配置分别出两档）strip 后：
 
-| 产物 | 大小 | `SDL_*@@SDL3` 导出 | DT_NEEDED |
-| --- | --- | --- | --- |
-| `libSDL3-arm64-v8a.so` | 2,259,712 B | 1,269 | libm / libOpenSLES / libdl / liblog / libandroid / libGLESv1_CM / libGLESv2 / libc |
-| `libSDL3-armeabi-v7a.so` | 1,680,176 B | 1,269 | 同上 |
+| 产物 | 大小 | `SDL_*@@SDL3` 导出 | `Java_org_libsdl_app_*` | DT_NEEDED |
+| --- | --- | --- | --- | --- |
+| `libSDL3-arm64-v8a.so` | 2,259,712 B | 1,269 | **67** | libm / libOpenSLES / libdl / liblog / libandroid / libGLESv1_CM / libGLESv2 / libc |
+| `libSDL3-armeabi-v7a.so` | 1,685,328 B | 1,269 | **67** | 同上 |
 
 两档的 soname 都是 `libSDL3.so`，导出数一致；符号带 `@@SDL3_0.0.0` 默认版本，
 `dlsym("SDL_CreateWindow")` 这种不带版本名的查找能命中。SHA-256：arm64
 `ac4b3f2cd98429c95bb5e6b353ed825d44619b7e00b17bf83f18ef010e69e268`、armv7
-`36fdc2adb6c6d33b77f5fe8ccc6948aa03ef5dc5122b2b28f7ac9eef8ce95fe1`。
+`0ec4143ceef171db…`（重链后新值，旧那颗是 1,680,176 B / `36fdc2ad…`）。
 
-落盘方式随 APK：两颗 .so 进 `jniLibs/<abi>/`，启动时在 natives 解压之后按
-`/proc/self/maps` 里 `libaurora_launcher_lib.so` 所在目录（APK 解出的 native 目录每次安装都变，
-从包名拼不出来）把它们复制进 `plan.natives_dir`——那正是 `org.lwjgl.librarypath` 与
-`java.library.path` 的头一项，不需要额外的 `-D`。
+32 位这颗早期只有 1,271 个动态导出、`Java_org_libsdl_app_*` **一个都没有**。不是少编了文件，
+是 `src/dynapi/SDL_dynapi.sym` 末尾那行 `local: *;` 把没点名的符号全收进了私有作用域——
+arm64 那份是构建时手工补过一行才有的 67，armv7 照原样配置就漏了。修法是一行导出清单调整：
+在 `# extra symbols go here (don't modify this line)` 标记行前加
+
+```
+    Java_org_libsdl_app_*;
+```
+
+重链即可（不需要重编 400 个 .c）。补完后 armv7 从 1,680,176 B 变 1,685,328 B，
+`llvm-readelf --dyn-syms | grep -c Java_org_libsdl_app_` 两档都是 67。
+Java 侧那 12 个文件里声明的 `static native` 恰好也是 67 个，逐名比对
+`decl=67 exp=67 missing=0 extra=0`（脚本按每个文件的顶层类名拼 JNI 名，内部类不参与
+——早期版本把 `SDLActivity$SDLCommandHandler` 也拼进去，凭空多出 44 条假不匹配）。
+
+落盘方式：`liblwjgl.so` / `liblwjgl_opengl.so` / `liblwjgl_stb.so` 三颗进 `jniLibs/<abi>/`，
+启动时在 natives 解压之后按 `/proc/self/maps` 里 `libaurora_launcher_lib.so` 所在目录
+（APK 解出的 native 目录每次安装都变，从包名拼不出来）复制进 `plan.natives_dir`——
+那正是 `org.lwjgl.librarypath` 与 `java.library.path` 的头一项，不需要额外的 `-D`。
+**`libSDL3.so` 反其道而行**：只进 `jniLibs`，既不下发 `org.lwjgl.sdl.libname`，也不复制进
+实例目录（连旧实例里已经躺着的那颗都要删掉），原因见下面「S1 窗口层落地」一节。
+
+## JNA 这一关：官方有 bionic 产物，但 JNA 的检测走不到它
+
+`jna.tmpdir` 钉对之后，报错只往前挪了一步——解包成功，加载失败：
+
+```
+WARNING: java.lang.System::load has been called by com.sun.jna.Native in an unnamed module
+    (file:/…/game/libraries/net/java/dev/jna/jna/5.19.1-mojang/jna-5.19.1-mojang.jar)
+java.lang.UnsatisfiedLinkError: /…/game/tmp/jna7309009191770989176.tmp:
+    dlopen failed: library "libc.so.6" not found: needed by … in namespace clns-10
+#@!@# Game crashed! Crash report saved to: …/crash-reports/crash-2026-12-31_08.22.56-client.txt
+```
+
+这一条是**机理**问题，不是环境问题，`javap -c` 把三段字节码摆出来就闭合了：
+
+1. **绕不过去。** `NativeLibrariesBootstrap.loadLibraries()` 第 14 条字节码就是 `loadJNA()`，
+   在 `configureLWJGLLibraryPath()` 之前；`loadJNA()` 的异常表把 `Throwable` 全接住转成
+   CrashReport「Loading JNA」再抛 `ReportedException`。没有属性、没有开关能让它跳过。
+   同样地，七个 `loadXxx()` 里只有 `tryLoadingVulkan()` 自带 `catch (Throwable)`，
+   其余（SDL / OpenGL / OpenAL / STB / freetype / shaderc / spvc）任一失败都是
+   `loadLWJGLLibrary` 包成 CrashReport「Loading libraries」并附「Loading order / Loading index」，
+   当场致命。**「先只补 lwjgl 和 SDL 就能进游戏」这个假设是错的。**
+2. **JNA 为什么去抽 glibc 那颗。** `Platform` 的静态块判安卓只看 `java.vm.name == "dalvik"`
+   （前提 `os.name` 以 Linux 开头）。我们的运行层是 Termux 打包的 HotSpot，
+   `java.vm.name` 是 `OpenJDK 64-Bit Server VM`，于是判定落到 LINUX 分支 → 资源前缀
+   `linux-aarch64` → 从 jar 抽出 Mojang 编的那颗 glibc 版 → `DT_NEEDED libc.so.6`，
+   bionic 没有这个 soname，linker 直接拒。
+3. **JNA 找原生层的真实顺序**（`loadNativeDispatchLibrary` 字节码）：
+   `jna.boot.library.path` 逐目录 `System.load(绝对路径)` → `!jna.nosys || Platform.isAndroid()`
+   时 `System.loadLibrary` → 最后才是从 classpath 抽取。`jna.noclasspath` 能关掉第三条。
+
+### 为什么选 `jna.boot.library.path` 而不是 `-Djava.vm.name=dalvik`
+
+改 VM 名能让 `Platform.isAndroid()` 成立，从而走 `System.loadLibrary("jnidispatch")`；
+但**我们的 JNA 类挂在自己 `URLClassLoader.newInstance` 造出来的加载器上**，它没有
+`nativeLibraryDirectories`，ART 只会拿 `java.library.path` 去搜 `/system/lib64`、`/vendor/lib64`，
+APK 的 `jniLibs` 在这条路上永远看不见。所以只下发绝对路径那一条：
+
+```rust
+sys_props.push(("jna.boot.library.path".to_string(), plan.natives_dir.clone()));
+sys_props.push(("jna.noclasspath".to_string(), "true".to_string()));
+sys_props.push(("jna.debug_load".to_string(), "true".to_string()));
+```
+
+`jna.noclasspath` 是防回退：万一文件没就位，宁可要一句
+`Unable to locate JNA native support library`，也不要那句把人往权限问题上带的
+`library "libc.so.6" not found`。`jna.debug_load` 留下逐目录查找的日志——真机上
+读不到 crash report（`/data/user/0/…` 对 `adb shell` 是 Permission denied，release 包不可
+debuggable），stdout 是唯一通道。不动 Mojang 的 jar，上游 SHA 校验链因此完整。
+
+### 现成的干净来源：JNA 官方 aar（不用自编）
+
+`jna-5.19.1.jar` 里 30 个平台目录确实一个 android 都没有，但 **aar** 里有——这是 JNA 项目
+自己发的产物，不是别家启动器改过的成品，取 Apache-2.0 那一半许可，与 MIT 自研线兼容：
+
+```
+https://maven.aliyun.com/repository/central/net/java/dev/jna/jna/5.19.1/jna-5.19.1.aar
+  sha256 b57125cb7d16253f0d65a80f7d3a4c3664effa711b8bdbb7f87fb572ce1624ed  (525,093 B)
+  jni/arm64-v8a/libjnidispatch.so    176,520 B
+  jni/armeabi-v7a/libjnidispatch.so  126,496 B
+```
+
+arm64 那颗验过三件事：`DT_NEEDED` 只剩 `libc.so / libdl.so / libm.so`（无 `libc.so.6`，
+二进制里 0 次出现）、`Java_com_sun_jna_Native_*` 导出 69 个、内嵌 API 版本串是 `7.0.4`——
+与 `jna-5.19.1-mojang.jar` Java 侧 `VERSION_ID` 完全一致，不会触发
+「incompatible JNA native library」。落位在 `prefetch_jna_native()`：版本从 classpath 里
+`/net/java/dev/jna/jna/<ver>/` 读出并去掉 `-mojang` 后缀（Maven 上没这个坐标），
+mirrors 依次是 aliyun central、huaweicloud、repo1。
+
+## 还差几颗：MC 26.4.1 的原生层清单
+
+按上表的加载顺序，把上游 `natives-linux-arm64` 逐个拆开数过（`org/lwjgl/<mod>/` 这个布局
+Mojang 与上游一致，只是 Mojang 用 `x64` 而非 `arm64` 目录名）：
+
+| loader | jar 里那颗 .so | 上游大小 | 来源许可 | 自研状态 |
+| --- | --- | --- | --- | --- |
+| `loadLibraries` 前置 | `libjnidispatch.so` | 176,520 B | JNA Apache-2.0 | 官方 aar 直取，见上节 |
+| LWJGL system | `org/lwjgl/liblwjgl.so` | 563,928 B | BSD-3-Clause | **已自编** 410,920 B |
+| `loadSdl` | `sdl/libSDL3.so` | 3,616,688 B | zlib | **已自编** 2,259,712 B |
+| `loadOpenGL` | `opengl/liblwjgl_opengl.so` | 370,464 B | BSD-3-Clause | 待编（core 同源，桩库） |
+| `loadOpenAL` | `openal/libopenal.so` | 1,763,064 B | LGPL-2.1 | 待编（OpenAL-soft 实体） |
+| `loadSTB` | `stb/liblwjgl_stb.so` | 512,768 B | BSD-3-Clause + vendored stb | 待编（core 同源，桩库） |
+| `loadFreeType` | `freetype/libfreetype.so` | 2,544,696 B | FTL/zlib | 待编（FreeType 实体） |
+| `loadShaderc` | `shaderc/libshaderc.so` | 9,047,672 B | Apache-2.0 | 待编（shaderc+glslang，最重） |
+| `loadSpvc` | `spvc/libspirv-cross.so` | 2,851,144 B | Apache-2.0 | 待编（SPIRV-Cross） |
+| 仅 Vulkan 命中时 | `vma/libvma.so` | — | MIT | 有 `catch`，可暂缓 |
+| — | `jemalloc/libjemalloc.so` | 486,752 B | BSD-2 | 不在这七个 loader 里 |
+
+结论要如实写：**LWJGL 全线上游都没有 android 分类器**（`lwjgl` 与七个模块在 Central 上只有
+freebsd / linux{,-arm32,-arm64,-ppc64le,-riscv64} / macos{,-arm64} / windows{,-arm64,-x86}），
+所以除 JNA 之外这六颗都得自己为 bionic 编。两颗桩库（opengl / stb）与 core 同一份源码树，
+成本是 `lwjgl-core-pack.sh` 加几个 `generated/c/<mod>/*.c`；四颗实体库
+（openal / freetype / shaderc / spvc）是第三方 C/C++ 的交叉编译，shaderc 那颗 9 MB 说明
+它带着整个 glslang。这是纯自研线离「进得去游戏」之间真实剩下的量。
 
 ## 窗口层自研设计（SDL 路线的量与不量）
 
@@ -1080,6 +1203,580 @@ LWJGL 的 `org.lwjgl.sdl` 再翻成 MC 认的鼠标键盘事件。这是选 SDL 
 `RESULT` 是进程内静态量，进程一没，下次打开启动器只能显示「没有结论」。所以 `set_result` 现在
 除了写内存，还打一行 stdout（release 包不可调试，logcat 是唯一现场）并把结论落进
 `<运行层目录>/boot-result.txt`，`last_result(app)` 内存为空时回读文件。
+
+### MC 到底要多少个 SDL 符号：389，不是 1,045
+
+上一节那个 **1,047** 是「这份 jar 一共会去 dlsym 多少名字」，它衡量的是绑定的**全量面**；
+做 shim 的取舍要看的是**MC 26.4.1 真会碰到的那一子集**。用同一份
+`lwjgl-sdl-3.4.3-mojang.jar` 与客户端 jar 重算一遍（数法：扫客户端每个 `.class` 的常量池，
+收集 `org/lwjgl/sdl/X` 引用；再对 X 的 `$Functions.class` 只取 `CONSTANT_String`，因为
+`apiGetFunctionAddress(lib, "name")` 的名字是 String 常量，而属性名/方法名只是 Utf8——
+早先按全部 Utf8 数会虚高几百）：
+
+- 全量绑定面：**1,045** 个符号，来自 48 个 `*$Functions` 类。与上一节的 1,047 差 2，
+  差的就是那两个双前缀的 Windows-only 产物 `SDL_SDL_RegisterApp` / `SDL_SDL_UnregisterApp`
+  （单前缀版是 SDL2 的 Windows 函数，SDL3 里根本不存在）。
+- MC 引用了 41 个 `org.lwjgl.sdl.*` 类，其中带函数的 **18 类**，合计 **389** 个符号：
+  SDLVideo 114、SDLSurface 65、SDLStdinc 37、SDLKeyboard 24、SDLMouse 24、SDLProperties 21、
+  SDLEvents 20、SDLLog 18、SDLClipboard 11、SDLPixels 11、SDLInit 10、SDLTimer 10、SDLHints 8、
+  SDLVulkan 7、SDLError 5、SDLMessageBox 2、SDLMisc 1、SDLPlatform 1。
+- 对着我们自己编的 `libSDL3-arm64-v8a.so`（1,338 个动态导出，其中 1,269 个 `SDL_*`）比：
+  **389 个全在，缺 0**；对全量 1,045 也只缺上面那 2 个 Windows-only 名字。
+
+所以 shim 的账是这样的：389 超过「≤150 就直接上 shim」的门槛，但它的分布极不均匀——
+便宜的尾巴（SDLError 5 + SDLPlatform 1 + SDLMisc 1 + SDLInit 10 + SDLTimer 10 + SDLHints 8 +
+SDLMessageBox 2 + SDLVulkan 7 + SDLClipboard 11 ≈ **55**）几乎不碰窗口与输入，
+硬骨头（SDLVideo 114 + SDLSurface 65 + SDLStdinc 37 + 两类输入 48 + SDLProperties 21 +
+SDLEvents 20 ≈ **305**）才是窗口层本体。而 LWJGL 的绑定是**按 `$Functions` 类惰性取址、
+同一个类内全有或全无**，这正好给了接管粒度：一个类一个类地切，`org.lwjgl.sdl.libname`
+指向谁就替换谁，切错的类回退到上游那颗即可。
+
+结论定调（2026-12-31）：窗口层三档里，**S1（整包 vendor 官方 `org.libsdl.app` 胶水 +
+继承 `SDLActivity` + 桩 `main`）先跑通管线**，**S3（自研 SDL ABI shim）是主选演进线**而不是备选——
+理由不是我们想少写代码，是外部证据把它的性价比抬上来了：专门做这件事的
+`FlameLaunchers/FlameLauncher-SDL3` 自述 SDL3 移动端构建要 50 个补丁（**补丁内容我们没有读，
+避免 clean-room 污染**），而 shim 路线完全绕开 SDL3 的构建面，只需要实现 MC 真调的那批函数。
+S2（自建 Activity 转发 14 项契约）只在「不想引入上游那 6,152 行 Java」时才值得。
+
+## JVM 起来之后：LWJGL 属性层的三堵墙
+
+进程内 JVM 建好、`net.minecraft.client.main.Main` 被反射调起之后，MC 的第一件事是
+`NativeLibrariesBootstrap.loadLibraries()`——按 crash report 里那个 `Loading order` 字段，
+顺序是 `OpenAL, SDL, spvc, freetype, OpenGL, shaderc, STB`。真机在这条线上连撞三堵墙，
+三堵都不是「库文件缺失」，而是**LWJGL 在 bionic 上按桌面平台的默认值去找东西**。共同点是
+它们全都报着误导人的标题，所以每一堵都得回到上游源码定位。
+
+### 墙一：默认分配器指向一颗不存在的 `libjemalloc.so`（报成「Loading library STB」）
+
+真机现场是 `Description: Loading library STB` + `UnsatisfiedLinkError: Failed to locate
+library: libjemalloc.so`，栈顶在 `LibSTB.<clinit>`，看着像 stb 那颗的问题。往上追：
+
+- `MemoryManage.getInstance()` 的默认分配器顺序是 `mimalloc → rpmalloc → jemalloc`；
+- Mojang 的 `lwjgl-*-mojang.jar` 把三者的 Java 侧都带着，于是选中 jemalloc，去 dlopen
+  `libjemalloc.so`——上游 LWJGL 在 Maven Central 没有 android 分类器，Mojang 只发 glibc 版，
+  这颗在 bionic 上根本不存在；
+- `MemoryManage.getInstance` 里 `"system".equals(allocator)` 这条支路直接返回 `StdlibAllocator`，
+  用的是 `liblwjgl.so` 已经带上的 `MemoryAccessJNI.malloc/free`——**不需要任何额外原生库**。
+
+修法一条属性：`org.lwjgl.system.allocator=system`。它在
+`Configuration.java:193` 定义为 `new Configuration<>("org.lwjgl.system.allocator", StateInit.STRING)`，
+是**懒读**（第一次 `getInstance()` 才读），所以走 `sys_props` 的 `System.setProperty` 来得及，
+真机 test9 已确认这条生效：STB 那步过了。
+
+### 墙二：`user.dir` 只能走 JVM 创建参数
+
+log4j2.xml 里 `logs/latest.log` 是相对路径，真机进程的工作目录是 `/`，于是刷一屏
+`Could not create directory /logs` → `RollingRandomAccessFileAppender` 建不出来 →
+`Unable to locate appender "File"`。而 `System.setProperty("user.dir", …)` **改不动**：
+`java.io.UnixFileSystem` 把 `user.dir` 收在构造期读的 `private final String userDir`
+（取自 `StaticProperty.userDir()`），解析相对路径时看的是那个字段。这条在 Windows 的
+JDK 27 上也实测复现。所以它只能进 `ensure_jvm(java_home, extra_opts)` → `default_opts()`
+拼成 `-Duser.dir=<--gameDir 的值>`，取的是 MC 自己那对 `--gameDir`，和桌面端「启动器 cd 到
+游戏目录再 spawn」同语义。
+
+代价要说清楚：`ensure_jvm` 里 JVM 是 `OnceLock`，一进程只建一次。若这一轮之前用户点过
+「运行层自检」，JVM 已经由自检那条路径建好，这条 `-D` 就进不去，日志仍会往 `/logs` 去。
+这是自检路径的既有代价，不影响启动本身。
+
+### 墙三：没有 OpenGL 上下文管理 API（安卓的 `libEGL.so` 没有 `.1` 后缀）
+
+test9 的下一个现场是 `Description: Loading library OpenGL` +
+`IllegalStateException: There is no OpenGL context management API available.`
+（`org.lwjgl.opengl.GL.create(GL.java:116)` ← `GL.<clinit>(GL.java:79)`）。开 DebugLoader 之后
+`GL.create()` 的三条支路逐颗报 `not found`：
+
+```
+libGLX.so.0 / libGL.so.1 / libGL.so   ← OPENGL_LIBRARY_NAME_DEFAULTS()，桌面 GL，安卓没有
+libEGL.so.1                           ← EGL_LIBRARY_NAME_DEFAULTS()，安卓这颗叫 libEGL.so
+libOSMesa.so.8 / .6 / (无后缀)         ← 更没有
+```
+
+根因在 `Platform` 枚举：LWJGL 3.4.3 只有 `FREEBSD / LINUX / MACOSX / WINDOWS`，安卓被当成
+LINUX 处理，于是 `Configuration.EGL_LIBRARY_NAME_DEFAULTS()`（`Configuration.java:522`）给出的是
+桌面发行版的 `libEGL.so.1`；而 `libEGL.so` 是 NDK 公开库，bionic 按 soname 就能 dlopen 到。
+另外 `GL.create()` 的 `tryEGL` 只在 `contextAPI=="EGL"` 或（未设且 `isWayland()`）时才为真，
+而 `isWayland()` 那个 switch 只认 FREEBSD/LINUX 的 `XDG_SESSION_TYPE`——安卓上永远是 false，
+所以 EGL 排在了最后一档。两条属性：
+
+```
+org.lwjgl.opengl.contextAPI = EGL      # create() 第一档就走 loadEGL()，不白试三颗桌面 GL
+org.lwjgl.egl.libname       = libEGL.so
+```
+
+`org.lwjgl.egl.libname` 是 `Configuration.EGL_LIBRARY_NAME`（`Configuration.java:519`），
+`loadNative` 收到非绝对路径的名字时走 `loadNativeFromSystem` 的 dlopen 按名命中；这颗是系统的，
+不需要我们带文件，也不进组件包。两者都是懒读，走 `sys_props`。
+
+### 三条属性的下发通道对照
+
+| 属性 | 值 | 通道 | 为什么 |
+| --- | --- | --- | --- |
+| `org.lwjgl.system.allocator` | `system` | `sys_props`（`System.setProperty`） | 第一次 `MemoryManage.getInstance()` 才读，晚于 VM 创建 |
+| `org.lwjgl.opengl.contextAPI` | `EGL` | `sys_props` | `GL.<clinit>` 里才读 |
+| `org.lwjgl.egl.libname` | `libEGL.so` | `sys_props` | 同上 |
+| `user.dir` | `--gameDir` 的值 | **JVM 创建参数 `-D`** | `UnixFileSystem` 构造期读成 final 字段 |
+| `java.io.tmpdir` / `jna.tmpdir` | 实例目录 | `sys_props` + 目录当场建出来 | JNA 在 `Native.load` 时才读 |
+
+[本节结论全部来自真机 crash report 原文 + 上游 3.4.3 源码逐行定位，不含推测]
+
+## S1 窗口层落地：整包 vendor SDL 官方 Java 胶水
+
+上一节把「OpenGL 那颗找不到」修好之后，下一个必然的停步点是窗口与上下文——MC 26.4 用
+`org.lwjgl.sdl` 建窗口，而 `libSDL3.so` 的安卓后端是用**硬编码类名**回连 Java 的：它要
+`org/libsdl/app/SDLActivity` 这个类、要那 67 个 `static native` 方法的实现方、要反射
+`getNativeSurface()` 取 Surface。所以 S1 的全部内容是「把这层官方胶水原样搬进来 + 三个钩子」。
+
+### 搬了什么
+
+`src-tauri/gen/android/app/src/main/java/org/libsdl/app/` 下 12 个 `.java`、6,152 行，
+取自上游 tag `4efb4a0`（SDL 3.4.22）的 `android-project/app/src/main/java/org/libsdl/app/`，
+**逐字节照搬、一个文件都没裁**；zlib 许可原文与来源记在同目录的 `NOTICE.txt`。
+核对过三件事：与我们的 `.so` 的 JNI 契约 `decl=67 exp=67 missing=0 extra=0`；
+零 `R.layout` / `R.string` / `BuildConfig` 引用（所以不需要任何资源文件，直接可编）；
+只有 `SDLControllerManager.java` 用了 lambda，而 app 模块的
+`compileOptions` 是 `VERSION_1_8`，够用。
+
+### 三个钩子，和为什么不需要单独编一颗桩 `.so`
+
+`SdlMinecraftActivity : SDLActivity()` 只重写 `getLibraries()` 回
+`["SDL3", "aurora_launcher_lib"]`。链条是这样闭合的：
+
+- `SDLActivity.getMainSharedObject()`（SDLActivity.java:268）取的是
+  `nativeLibraryDir + "/lib" + getLibraries() 最后一颗 + ".so"`；
+- `getMainFunction()`（:283）回 `"SDL_main"`；
+- `SDL_android.c:851` 用 `dlsym(library_handle, function_name)` 拿到入口，`:903` 交给 `SDL_RunApp`。
+
+也就是说，只要把 `aurora_launcher_lib`（我们的 Tauri cdylib）放在 `getLibraries()` 末尾，
+SDL 就会自己去那颗里找 `SDL_main`——不必再编 `libaurora_sdlmain.so`，也省掉一条
+「桩函数 park 在信号量上等 Rust 通知」的跨库同步。Rust 侧对应
+`android_sdl.rs` 里 `#[no_mangle] pub extern "C" fn SDL_main(argc, argv)`，
+它是**导出**侧（不经名称改编），与上次那起因手写 `#[link]` 引用被 snake_case 掉而
+`System.loadLibrary` 当场死的坑不同方向；装机前仍照规矩跑 `check-native-deps.sh` 对着真机导出表核。
+
+### 线程模型：游戏跑在 SDLThread 上
+
+`SDLActivity.java:864` 起 `new Thread(new SDLMain(), "SDLThread")`，`SDL_main` 就跑在这条线程上，
+而 `boot_body`（建 URLClassLoader → 反射 `main`）是它的直接下家。于是：
+
+- MC 的 `SDL_CreateWindow` / `SDL_GL_CreateContext` / `SDL_GL_MakeCurrent` 与游戏渲染循环
+  **同线程**，和桌面端「main 跑在窗口线程上」的形状一致，不需要我们把 GL 上下文跨线程递出去；
+- 原来那条 `android_gl.rs` 自己 `eglMakeCurrent` 的 Surface 线程只留给 GLFW 那一代和
+  「渲染自测」的三帧，两条按 `WindowBackend` 分岔，不并存；
+- 起线程前 Java 侧已经卡好 `mSurface.mIsSurfaceReady && mHasFocus && mIsResumedCalled`
+  （:859），所以 `SDL_main` 被调到时 Surface 已在 SDL 手里，不存在「先建窗口 Surface 后到」的竞态。
+
+`SDL_main` 里的活儿跑完才返回；返回即 SDL 认为应用退出。一个槽位排队（`SDL_PENDING`），
+连着点两次「进程内启动」当场拒绝第二次，不静默顶掉前一次——和 `android_gl::PENDING` 同规则。
+
+### SDL3 只能有一份实例
+
+这是本轮改动里最容易踩空的一条，也是把 `org.lwjgl.sdl.libname` 从属性表里**删掉**、并且
+不再往实例 natives 目录复制 `libSDL3.so`（旧实例里已有的那颗要删）的原因：
+
+`org.lwjgl.sdl.SDL`（`SDL.java:12`）是
+`Library.loadNative(SDL.class, "org.lwjgl.sdl", Configuration.SDL_LIBRARY_NAME.get(
+Platform.mapLibraryNameBundled("SDL3")), true)`。`loadNative` 的搜索顺序是
+绝对路径 → classpath → `org.lwjgl.librarypath` 目录 → dlopen 按名。给了绝对路径或者
+实例目录里有同名文件，它就 dlopen **那一份**；而 bionic 只按 realpath 去重，实例目录那颗和
+APK 装的那颗是两个 inode。于是会出现两份 SDL3 全局状态：JNI 方法、JavaVM、Surface 全登记在
+`SDLActivity` 用 `System.loadLibrary("SDL3")` 装上那份上，而 MC 调 `SDL_CreateWindow` 走的是
+另一份——那份从没拿到过 Surface。test9 的 DebugLoader 原文
+`Loading library: …/natives/26.4.1/libSDL3.so` 就是这个状态。
+
+删掉之后 LWJGL 落到 `loadNativeFromSystem("libSDL3.so")`：按 soname 的 dlopen 走本进程
+命名空间的搜索路径，命中的正是 `System.loadLibrary` 已经装上那一份，天然同实例。
+预检也跟着改：九库闸门里 `libSDL3.so` 这一颗**按名验**而不是拼实例目录路径，
+报「按名命中」而不是字节数。
+
+### Manifest 与版本闸门
+
+SDL 的 `onCreate` 用 `nativeCheckSDLThreadCounter()` 判断「原生代码是不是第一次跑」，
+不为 0 且没开 `SDL_ANDROID_ALLOW_ACTIVITY_RECREATION` 时直接 `System.exit(0)`。
+在进程内起 JVM 的前提下这等于把启动器一起带走，所以 `.SdlMinecraftActivity` 的
+`configChanges` 按上游 android-project 的全集再补 `density|mcc|mnc|touchscreen|screenOrientation`，
+外加 `alwaysRetainTaskState="true"`、`launchMode="singleTask"`、`screenOrientation="sensorLandscape"`。
+
+另一道闸门是版本一致性：`SDLActivity.java:62-64` 的 `SDL_MAJOR/MINOR/MICRO_VERSION = 3.4.22`
+必须等于 `nativeGetVersion()` 报回来的值，不符就直接弹「SDL C/Java version mismatch」。
+我们的两档 `.so` 正是从同一个 tag 编的（`3.4.22` 串在二进制里核过），所以这条**只能靠同标签
+构建来保证**，一旦有人换了 SDL 源码树又忘了同步 Java 侧文件，症状是「点开游戏弹一个框」。
+
+### 本轮状态（真机版，`0.7.5.8-test10` / arm64-v8a / 26.4.1，2026-12-31）
+
+先说被证实的那半句：**S1 窗口层在真机上是对的**，而且证据是 SDL 自己写的日志——
+
+```
+V/SDL(10917): nativeInitSDLThread() 1 time
+V/SDL(10917): Running main function SDL_main from library
+      /data/app/~~0MECnQc8TxTJwbtyYuGsmA==/com.aurora.launcher-70jbl8tEipANdjDf1r9z0w==/lib/arm64/libaurora_launcher_lib.so
+I/RustStdoutStderr(10917): [aurora-boot] SDL_main：SDLThread 已接管，开始进程内启动
+```
+
+这一段把「整包 vendor + 继承 `SDLActivity` + 不编桩 `.so`」这个决定的三个前提一次全验掉了：
+`getLibraries() = ["SDL3", "aurora_launcher_lib"]` 让 `getMainSharedObject()` 拼出的路径正是
+APK 的 native 目录里那颗 Tauri cdylib；`SDL_android.c:851` 的 `dlsym` 拿到了 `SDL_main`；
+`SDL_main` 跑在 `SDLThread` 上，于是 `boot_body`（建 `URLClassLoader` → 反射 `main`）
+在这条线程上直接下家接上。`configChanges` 那一大串也没让 `nativeCheckSDLThreadCounter()`
+判成「第二次跑」而 `System.exit(0)`——`nativeInitSDLThread() 1 time` 里的 `1` 就是第一次。
+
+紧随其后是七颗库的加载记录，**`libSDL3.so` 这一颗是 LWJGL 自己按名命中的**，不是我们下发的路径：
+
+```
+[LWJGL] Loading library: libvulkan.so.1        → UnsatisfiedLinkError: Failed to locate library: libvulkan.so.1（唯一非致命的一条）
+[LWJGL] Loading library: …/natives/26.4.1/libshaderc.so
+[LWJGL] Loading library: libEGL.so
+[LWJGL] Loading library: …/natives/26.4.1/libspirv-cross.so
+[LWJGL] Loading library: SDL3
+[LWJGL] Loading library: …/natives/26.4.1/libopenal.so
+[LWJGL] Loading library: …/natives/26.4.1/libfreetype.so
+[11:05:03] [Render thread/INFO]: Backend library: LWJGL version 3.4.3+4
+```
+
+`Loading library: SDL3` 这条走的是 `loadNativeFromSystem("libSDL3.so")`，也就是上一节说的那半句：
+不给绝对路径，LWJGL 就命中 `System.loadLibrary` 早已装上的那一份，全局状态只有一份。
+`libEGL.so`（不带 `.1`）由 test9 那三条属性顶开，MC 一路走到 `Main.java:276` 的
+`new Minecraft()` 与 `RenderSystem.initBackendSystem(RenderSystem.java:208)`——
+比上一版的 `Description: Loading library OpenGL` 深了整整一层加载器阶段。
+
+**然后停在一个我们此前完全没算到的地方**：`Description: Initializing game`，
+`java.lang.InternalError` 套 `UnsatisfiedLinkError`：
+
+```
+java.lang.InternalError: java.lang.UnsatisfiedLinkError: 'short org.lwjgl.system.libffi.LibFFI.FFI_TYPE_DOUBLE()'
+	at com.mojang.blaze3d.platform.SdlDebug.<clinit>(SdlDebug.java:14)
+	at com.mojang.blaze3d.systems.RenderSystem.initBackendSystem(RenderSystem.java:208)
+	at net.minecraft.client.Minecraft.<init>(Minecraft.java:502)
+	at net.minecraft.client.main.Main.main(Main.java:276)
+Caused by: java.lang.UnsatisfiedLinkError: 'short org.lwjgl.system.libffi.LibFFI.FFI_TYPE_DOUBLE()'
+	at org.lwjgl.system.libffi.LibFFI.FFI_TYPE_DOUBLE(Native Method)
+	at org.lwjgl.system.libffi.LibFFI.<clinit>(LibFFI.java:32)
+	at org.lwjgl.sdl.SDL_LogOutputFunctionI.<clinit>(SDL_LogOutputFunctionI.java:23)
+```
+
+这条路的形状值得记下来：它不是 MC 主动调 SDL 回调，而是 blaze3d 的 `SdlDebug` 里一个 lambda
+→ `InnerClassLambdaMetafactory` 要 define 一个隐藏类 → 触发 `SDL_LogOutputFunctionI` 的 `<clinit>`
+→ 它建 `Callback.Descriptor` → `LibFFI.<clinit>` 直接调 native 的 `FFI_TYPE_DOUBLE()`。
+而 `scripts/lwjgl-core-pack.sh` 当时把 `generated/c/org_lwjgl_system_libffi_*.c` 整块剔了，
+上游又只 vendored libffi 的**头**、没有实现，于是这颗库天生缺一个类初始化的依赖。
+下一节是补法与证据。
+
+[本节引用上游 SDL 3.4.22 的 `SDLActivity.java` / `SDL_android.c` 行号与 LWJGL 3.4.3 的
+`SDL.java` / `Library.java` / `Configuration.java` / `LibFFI.java`；真机部分为
+`0.7.5.8-test10` 装机后的 logcat 原文（前缀 `I/RustStdoutStderr`，release 包不可 debug，
+stdout 是唯一通道），存档 `/c/aurora-android/shots/t10c.log`。]
+
+## libffi 之墙：回调机制在安卓上没有实现
+
+test10 那句 `'short org.lwjgl.system.libffi.LibFFI.FFI_TYPE_DOUBLE()'` 的成因很短：
+LWJGL 3.4.3 的 `modules/lwjgl/core/src/main/c/libffi/` 里只有 `ffi.h` 与各架构的
+`ffitarget.h`，**没有任何 .c**——上游的 `config/linux/build.xml` 是链一个外部
+`libffi.a` 进来的，而 Maven Central 上的 `lwjgl` 构件根本没有 android 分类器。
+所以 `generated/c/org_lwjgl_system_libffi_*.c` 这三颗（`LibFFI` / `FFICIF` / `FFIClosure`）
+编出来就是一批「声明了但没人实现」的 JNI 入口：`System.load` 成功、`RegisterNatives` 成功、
+一调就 `UnsatisfiedLinkError`。要么自己编 libffi，要么永远进不了 SDL 回调这条路。
+
+### 为什么必须静态接进 `liblwjgl.so`，而不是多装一颗 `libffi.so`
+
+`FFICIF.c` / `FFIClosure.c` 各自只导出一个方法，实测就是这两条：
+
+```
+Java_org_lwjgl_system_libffi_FFICIF_offsets
+Java_org_lwjgl_system_libffi_FFIClosure_offsets
+```
+
+它们把 `offsetof` / `alignof` / `sizeof(ffi_cif)`、`sizeof(ffi_closure)` 算成数组交给 Java，
+Java 侧照这个布局自己分配一块内存，再把它**指回** libffi 的原生函数里用。也就是说
+「谁分配」和「谁填写」之间没有类型系统兜底，只有头文件一致这一个保证。所以
+`scripts/libffi-pack.sh` 不做版本协商，直接让 libffi 与那三颗绑定**共用同一份头的字节**：
+`ffi.h` / `ffitarget.h` 原样复制 LWJGL vendored 的那一份。核对过这件事是安全的——
+把上游 3.8.3 的 `include/ffi.h.in` 按 android 取值展开后与之逐行 diff，差异只有
+TARGET 保护宏被注释、`HAVE_LONG_DOUBLE 0`、macOS 的 `FFI_EXEC_TRAMPOLINE_TABLE` 分支、
+版本号字符串四处，**结构体与常量布局一字不差**。
+静态接入还顺带少一次 dlopen 预检（九库闸门就是逐颗验的，多一颗多一个失败面）。
+
+### 编哪些、开哪些宏
+
+取的是 libffi 官方发布 tarball `3.8.3`（MIT；SHA-256
+`ec4eced49619165c5a18a66b00a0a501250e74eb1b0e7b6547c8beabf95a98e2` 与 release 页一致，
+脚本里钉死），不是别家启动器改过的成品。每个 ABI 八个编译单元：
+
+```
+src/prep_cif.c  src/types.c  src/raw_api.c  src/java_raw_api.c
+src/closures.c  src/tramp.c  src/<arch>/ffi.c  src/<arch>/sysv.S
+```
+
+`fficonfig.h` 由上游模板 `fficonfig.h.in` 生成，只把命中的 `#undef` 换成 `#define`，
+取值直接抄 libffi 自己 `configure.ac` 的 `*-linux-android*` 分支：`FFI_MMAP_EXEC_WRIT 1`
+（W^X 环境走「同一文件两次映射」那条路）、`FFI_EXEC_TRAMPOLINE_TABLE 0`（那是 Apple 专属）、
+`HAVE_MEMFD_CREATE` 不定义（NDK 在 API<30 不导出它，Termux 那边同样 `--disable`）。
+模板尾部那段 `FFI_HIDDEN` 推导（`HAVE_HIDDEN_VISIBILITY_ATTRIBUTE` + `LIBFFI_ASM` 两支）
+必须跟着走——自己手写配置头会漏掉它，后果是汇编侧的 `.hidden` 全丢、内部符号整批泄进导出表，
+更直接的后果是 `ffi_common.h` 里那些带 `FFI_HIDDEN` 的原型在 `expected ')' after type name` 处炸。
+
+编译开关与 `lwjgl-core-pack.sh` 的 `COMMON` **逐字对齐**，这不是形式主义：
+`-D_FILE_OFFSET_BITS=64` 在 armv7 上会把 `ftruncate`→`ftruncate64`、`mmap`→`mmap64`、
+`pwrite`→`pwrite64` 改名，两边不一致的话同一颗 `liblwjgl.so` 里就会出现两种 `off_t` ABI。
+另外 `long double` 是真事不是假设：NDK clang 实测 aarch64 上 `sizeof(long double)==16`、
+armv7 上是 `8`，而 LWJGL 那份共用头把 `HAVE_LONG_DOUBLE` 钉成 `0`，
+于是两档都是 `FFI_TYPE_LONGDOUBLE == FFI_TYPE_DOUBLE`，`types.c` 里那条分支不会分叉。
+
+### 运行时那一头：闭包内存要落在能执行的文件上
+
+`src/closures.c` 找临时目录的顺序是 `LIBFFI_TMPDIR` → `TMPDIR` → `/tmp` → `/var/tmp` →
+`/dev/shm` → `HOME` → 再拿 mtab 试。bionic 上 `/tmp` 不存在、`TMPDIR` 可能指着从没建过的
+Termux 目录（JNA 那关就是栽在同一件事上），`HOME` 是 `/`。所以 `android_boot.rs` 在
+`preflight_native_libs` **之前**下了一条：
+
+```rust
+crate::android_runtime::set_env("LIBFFI_TMPDIR", &plan.natives_dir);
+```
+
+选 natives 目录的理由不是「这里能写」，而是「这一轮已经证明这里能执行」——同一目录里的
+`.so` 刚刚被链接器映射成代码段，同一套挂载属性自然也能让 libffi 映射它的 trampoline。
+用 `setenv` 而不是 `-D` 是因为这条根本没有命令行：`closures.c` 读的是进程 `environ`，
+而进程内 JVM 的参数只有 `JavaVMInitArgs` 与 `setProperty` 那两条通道。
+
+### 装机前的三道静态闸门（两档实测）
+
+`libffi-pack.sh` 结尾自己编一遍那三颗绑定、和 libffi 的目标文件链成一个临时 `.so`，然后：
+
+1. **绑定层要的 `ffi_*` 一个不缺**——`ffi_*` 缺口 = 无；
+2. **GLOBAL 未定义符号必须在 NDK 的 API-24 stub 表里**（`sysroot/usr/lib/<triple>/24/` 下
+   `libc/libdl/liblog/libm` 四张表，arm64 1,457 项、arm 1,540 项）——解析不到 = 无；
+3. **WEAK 单独列出**：arm64 只有 `memfd_create`，来自 NDK 30 的
+   `libclang_rt.builtins-aarch64-android.a(aarch64.c.o)`。weak 不会在 API<30 上拦 `dlopen`，
+   NDK 26 那颗归档里根本没有这个引用；`closures.o` 自己也不引它（`llvm-nm -u` 单独验过）。
+
+这一环针对的就是 selftest10 变砖那一类事故：链接期允许未定义符号，真机上 `dlopen` 才当场报
+`cannot locate symbol`，而报的时候人已经在手机跟前了。产物落定后 `liblwjgl.so` 变成
+451,552 B / 358,876 B，`Java_org_lwjgl_*` 从 1,926 涨到 1,980（`+52` 条 `LibFFI`
+`+2` 条 `FFICIF_offsets` / `FFIClosure_offsets`），`DT_NEEDED` 仍是
+`libdl.so / liblog.so / libc.so` 三颗——没有 `libffi.so`，证明是静态接上的。
+`gate-0758.sh` 第 4 环就是拿这三条对着**包内**那颗再验一遍（`ffi_call` 已定义、绑定导出 54、
+仍未解析的 `ffi_*` 为 0），并把「包内符号集哈希 == 上游 staged 那颗」一起当装机前置条件。
+
+### 许可与来源
+
+libffi 是 MIT（`LICENSE` 在源码树里），与本项目 MIT 兼容，可以名正言顺地静态接进我们编的
+`liblwjgl.so`；LWJGL 本体是 BSD-3-Clause。两节的致谢在 [README](../../README.md) 的
+「安卓原生层的地基来自这些上游」。
+
+> 待补：以上都是源码级推演 + 静态闸门。`0.7.5.8-test11` 的装机结果见下一节——那一节里
+> libffi 这条已经**被真机证实**（MC 自己的 SDL 日志桥打出来了），但第一帧还没有，
+> 「这条路能用」这句话仍然没说出口。
+
+## test11 真机：libffi 过了，墙挪到 GL 后端
+
+包 `Aurora-Launcher-0.7.5.8-test11-arm64-release.apk`（19,536,587 B，SHA-256
+`3b724f556b3d78d3e6cfff5a8a2d0a63bebb7bfb0f68e449f7157af374a8e0fc`），装机后回读设备上那份
+`sha256sum` 与之完全一致；闸门七项全过，其中第 4 环读的是包内那颗
+`liblwjgl.so`：`ffi_call` 已定义、`Java_org_lwjgl_system_libffi_*` 54 个、仍未解析的 `ffi_*` 0 个，
+导出符号集哈希与 staged 那颗一致（`aca7cbc73b19a4ee3baa4d8b`，两边都 451,552 B）。
+启动结论行里原生层那一串也变成 `liblwjgl.so 451552`。
+
+**libffi 这一关的判据不是「没报错」，而是 MC 主动打了东西出来**：
+
+```
+[11:48:40] [Render thread/INFO]: SDL [SYSTEM]: App name: Minecraft
+[11:48:40] [Render thread/INFO]: SDL [SYSTEM]: App version: 26.4.1
+[11:48:40] [Render thread/INFO]: SDL [SYSTEM]: App ID: com.mojang.minecraft
+[11:48:40] [Render thread/INFO]: SDL [SYSTEM]: SDL revision: SDL-3.4.22-HEAD-HASH-NOTFOUND
+```
+
+这四行是 blaze3d 的 `SdlDebug` 装上 SDL 日志回调之后由回调送回来的——而注册那条回调走的正是
+test10 死掉的 `SDL_LogOutputFunctionI.<clinit>` → `Callback.Descriptor` → libffi 闭包。
+同一份 logcat 里 `FFI_TYPE_DOUBLE` 出现 0 次。窗口侧也照旧成立：
+
+```
+V/SDL: nativeInitSDLThread() 1 time
+V/SDL: Running main function SDL_main from library
+      /data/app/~~JwI9Znh6icB5c_40riaYnA==/com.aurora.launcher-doxFtlduCGs2aaFDEZGZ3A==/lib/arm64/libaurora_launcher_lib.so
+I/RustStdoutStderr: [aurora-boot] SDL_main：SDLThread 已接管，开始进程内启动
+```
+
+七颗 loader 的 DebugLoader 记录（`libvulkan.so.1` 是唯一非致命的那条）：
+
+```
+[LWJGL] Loading library: libvulkan.so.1   → UnsatisfiedLinkError: Failed to locate library: libvulkan.so.1
+[LWJGL] Loading library: SDL3             → 按名命中 APK 那一份（没有第二份实例）
+[LWJGL] Loading library: libEGL.so        → Loaded from system paths: /system/lib64/libEGL.so
+[LWJGL] Loading library: …/libfreetype.so / libshaderc.so / libspirv-cross.so / libopenal.so
+[11:48:40] [Render thread/INFO]: Backend library: LWJGL version 3.4.3+4
+[11:48:40] [Render thread/INFO]: Setting user: Player
+```
+
+MC 一路走到 `Minecraft.<init>` 里挑后端，两次都失败，顺序很关键：
+
+```
+[Render thread/ERROR]: Failed to create backend Vulkan
+  com.mojang.renderpearl.api.device.BackendCreationException: Vulkan loader library is missing
+	at com.mojang.renderpearl.backend.vulkan.VulkanBackend.loadLibrary(VulkanBackend.java:73)
+	at net.minecraft.client.Minecraft.<init>(Minecraft.java:522)
+[Render thread/ERROR]: Failed to create backend OpenGL
+  BackendCreationException: Failed to create window for OpenGL context: Couldn't find matching EGL config
+      (call to eglChooseConfig failed, reporting an error of EGL_BAD_ATTRIBUTE)
+	at com.mojang.renderpearl.backend.opengl.GlDevice.<init>(GlDevice.java:85)
+	at com.mojang.renderpearl.backend.opengl.GlBackend.createDevice(GlBackend.java:73)
+	at net.minecraft.client.Minecraft.<init>(Minecraft.java:525)
+```
+
+同一轮 WindowManager 里确实出现了这个进程的新窗口（`Window{6fd764e u0 Minecraft}`，pid 与
+`RustStdoutStderr` 同一个 18563），所以「SDL 建窗口」这一段是通的，卡的是**上下文**。
+
+### 那句 `EGL_BAD_ATTRIBUTE` 不是我们的构建缺陷
+
+`javap -c` 把 MC 要什么摆得清清楚楚。`GlDevice.<init>` 先调
+`GlBackend.createWindow("Minecraft - RenderPearl OpenGL Hidden Utility Window", 320, 480, …)`，
+而 `createWindow` 的前五条字节码全是 `SDL_GL_SetAttribute`：
+
+```
+17, 3   → SDL_GL_CONTEXT_MAJOR_VERSION = 3
+18, 3   → SDL_GL_CONTEXT_MINOR_VERSION = 3
+19, 2   → SDL_GL_CONTEXT_FLAGS         = SDL_GL_CONTEXT_FORWARD_COMPATIBLE_FLAG
+20, 1   → SDL_GL_CONTEXT_PROFILE_MASK  = SDL_GL_CONTEXT_PROFILE_CORE
+22, 1   → SDL_GL_CONTEXT_RELEASE_BEHAVIOR = FLUSH
+SDL_CreateWindow(..., 2L /* SDL_WINDOW_OPENGL */)
+```
+
+（编号按 `include/SDL3/SDL_video.h` 里 `SDL_GLAttr` 的声明顺序数，0 起。）
+也就是说 MC 26.4 的 OpenGL 后端要的是**桌面 OpenGL 3.3 core / forward-compatible**，
+不是 GLES。SDL 的 EGL 侧于是带着 `EGL_OPENGL_BIT` 去 `eglChooseConfig`，而安卓驱动只发布
+ES 那几位——按 EGL 规范，`EGL_RENDERABLE_TYPE` 里出现驱动不支持的位就是
+`EGL_BAD_ATTRIBUTE`（不是「返回 0 个配置」）。这条测试机也只有 OpenGL ES 3.2、没有桌面 GL，
+所以 **OpenGL 后端在纯平台驱动的安卓上必死**，跟我们的 `.so` 编得对不对无关。
+这也解释了启动结论里那句「没有能顶住 SDL 窗口层的渲染档位」：能顶住桌面 GL 的从来不是平台驱动，
+而是 ANGLE / Zink 这类「把桌面 GL 落到 Vulkan 上」的实现——那正是档位表存在的理由。
+
+### 所以第一帧走 Vulkan，只差一条属性
+
+`VulkanBackend.loadLibrary` 的字节码比 OpenGL 那条友好得多：
+
+```
+isVulkanLoaderAvailable()  → try { VK.getFunctionProvider() } catch { false }
+VK.getFunctionProvider().getPath()  → SDL_Vulkan_LoadLibrary(path)
+SDL_Vulkan_GetVkGetInstanceProcAddr()  → 与 provider 里的 vkGetInstanceProcAddr 比对
+```
+
+整条链只卡 LWJGL 能不能 dlopen 到 Vulkan loader。而 LWJGL 3.4.3 的 `VK`（`VK.java:71`）在
+LINUX 分支——它没有 ANDROID，把安卓当 LINUX——把默认名写死成 `libvulkan.so.1`，
+安卓的公开名恰恰没有 `.1`。真机上这两颗都在：
+
+```
+/system/lib64/libvulkan.so              274,896 B
+/vendor/lib64/hw/vulkan.adreno.so     4,461,504 B
+```
+
+我们编的 `libSDL3.so` 也带全 `SDL_Vulkan_{LoadLibrary,UnloadLibrary,GetVkGetInstanceProcAddr,
+GetInstanceExtensions,CreateSurface,DestroySurface,GetPresentationSupport}` 七颗。
+于是 test12 起多下发一条（只对 `is_file()` 且 `open_lib()` 真能 dlopen 到的才下发，
+理由同 `lwjgl_lib_props` 那条铁律）：
+
+```rust
+sys_props.push(("org.lwjgl.vulkan.libname".to_string(), "/system/lib64/libvulkan.so"));
+```
+
+### 第三条独立的墙：重打包的 JRE 里没有 cacerts
+
+同一份日志里还有一条与图形无关、但迟早要还的：
+
+```
+Caused by: java.security.InvalidAlgorithmParameterException: the trustAnchors parameter must be non-empty
+[Download-1/WARN]: Services are unavailable, unable to fetch uri for SESSION/getProfileById
+[Minecraft Services Discovery/WARN]: Failed to connect
+[Download-2/ERROR]: Failed to fetch user properties  (AuthenticationUnavailableException)
+```
+
+根因在我们自己的运行层包里：`aurora-android-jre-25-*.zip` 里有
+`java/conf/security/java.security`、`java/lib/security/blocked.certs`、
+`java/lib/security/public_suffix_list.dat`，**唯独没有 `cacerts`**——Termux 的 OpenJDK 包本来就不带它，
+信任库在 Termux 的 `ca-certificates` 包里（`$PREFIX/etc/tls/cacerts`）。HotSpot 找不到信任锚，
+任何 HTTPS 都在握手前就死，MC 的服务发现与正版资料拉取因此全废。
+这一条本轮**没修**，是故意的：test12 只动 Vulkan 那一条属性，两件事一起改就分不清是谁把路走通的。
+修法上也不该把 `cacerts` 塞进 APK 或仓库（本仓库不携带第三方二进制/产物），
+而是照 JNA aar 那套：运行时按镜像取 Termux 的 `ca-certificates`、校验 SHA-256、抽这一颗、
+再下发 `javax.net.ssl.trustStore` + `trustStoreType=PKCS12`。
+
+### 这一轮能说什么、不能说什么
+
+能说：libffi 静态接入在真机上生效（MC 的 SDL 日志回调跑起来了）；S1 窗口层在真机上成立
+（`SDL_main` 被 SDL 调起、`Minecraft` 窗口进了 WindowManager）；七个 loader 全过；
+MC 从「Loading library OpenGL」推进到了 `Minecraft.<init>` 里选后端。
+不能说：这条路能用——**GL 或 Vulkan 上下文一个都没建成，一帧都没上屏**，
+`screen_off_timeout` 之外这台机器此刻显示的还是启动器界面。第一帧的证据要等 test12。
+
+## 原生层组件包与九库预检
+
+MC 26.4.1 的 `NativeLibrariesBootstrap.loadLibraries()` 里七个 `loadXxx()` 只有
+`tryLoadingVulkan()` 自带 `catch (Throwable)`，其余六个 loader 任一失败都当场致命——
+而现场只有一句 `Failed to locate library: libopenal.so` 加一份 crash report。所以这一层
+被拆成三件事：**装什么、怎么装、装不上时怎么说**。
+
+**装什么。** `scripts/android-natives-pack.sh` 产出 `aurora-natives-<abi>.zip`，
+两档各一张 pin 表（同一版本的 32/64 位 `.deb` 内容不同，哈希不能共用）：
+
+| 文件 | arm64-v8a | armeabi-v7a | 来源 |
+| --- | --- | --- | --- |
+| libopenal.so | 1,652,224 | 1,169,180 | Termux `openal-soft 1.25.2-3`（LGPL-2.1，≥1.23 才有 AAudio 后端） |
+| libfreetype.so | 655,456 | 440,168 | Termux `freetype 2.15.0`（FTL） |
+| libshaderc.so | 124,944 | 67,332 | Termux `shaderc 2026.5-1`（Apache-2.0，改名自 `libshaderc_shared.so`） |
+| libspirv-cross.so | 3,323,392 | 2,209,548 | Termux `spirv-cross 1.4.370.0`（Apache-2.0，改名自 `libspirv-cross-c-shared.so`） |
+| libglslang.so / libSPIRV-Tools-shared.so / libSPIRV.so / libglslang-default-resource-limits.so | 8,057,608 / 1,890,368 / 3,968 / 27,280 | 5,497,296 / … | Termux `glslang 16.7.0`、`spirv-tools 1.4.370.0` |
+| libc++_shared.so | 1,423,696 | 994,772 | Termux `libc++ 30` |
+| libpng16.so / libz.so.1 / libbz2.so.1.0 / libbrotlidec.so / libbrotlicommon.so | 178,248 / 74,056 / 50,328 / 45,472 / 133,352 | 122,172 / 56,048 / 39,028 / 36,452 / 130,816 | Termux `libpng 1.6.59`、`zlib 1.4`、`libbz2 1.0.8-8`、`brotli 1.2.1` |
+
+合计 14 颗：arm64 未压缩 17,640,392 B / zip 6,449,513 B（sha256 `12b8e1ce…`），
+armv7 未压缩 12,157,336 B / zip 5,715,248 B（sha256 `6ab39fd4…`）。
+core / opengl / stb 三颗不在包里——它们由 `scripts/lwjgl-core-pack.sh` 自编并随 APK 装。
+版本铁律是自然满足的：Mojang 的坐标本身就是
+`org.lwjgl:lwjgl-freetype:3.4.3-mojang-2.15.0` 与 `org.lwjgl:lwjgl-shaderc:3.4.3-mojang-2026.5-rc1`，
+和 Termux 侧的 freetype 2.15.0 / shaderc 2026.5 正好对上。
+
+**打包闸门三道**，任一不过就 `exit`，不产出半成品：任何一颗的 `DT_NEEDED` 里出现 glibc soname；
+包内依赖不闭合（NEEDED 既不在系统库白名单里、也不在包内）；六个入口符号
+（`alcCreateContext` / `FT_Init_FreeType` / `shaderc_compiler_initialize` /
+`spvc_context_create` / `inflate` / `BZ2_bzDecompressInit`）缺任一。
+
+**怎么装。** `launch::prefetch_android_natives` 与 JNA 那颗同一套做法：先读
+`<natives>/.aurora-natives-<abi>.json` 这个 stamp，命中且文件都在就零下载返回；否则按
+`android_natives_candidates(abi)` 的三条源（分发站 → GitHub raw 的
+`aurora-launcher-android` 分支 → Gitee raw 同分支）依次取 zip，解开后**逐颗**验
+sha256 + size + `\x7fELF` 魔数再落盘，stamp 最后写、且直接写 zip 里那份 manifest 原文，
+所以中途失败下次会整包重来而不是留下半个。第三方产物不进仓库、不进 APK。
+
+**装不上时怎么说。** `android_boot.rs::preflight_native_libs` 在**创建 JVM 之前**跑，
+先按 `ANDROID_NATIVE_PRECHECK` 九颗（`libjnidispatch` / `libopenal` / `libSDL3` /
+`libspirv-cross` / `libfreetype` / `liblwjgl` / `libshaderc` / `liblwjgl_opengl` /
+`liblwjgl_stb`）逐个绝对路径 `dlopen`，缺文件或加载失败都直接终止并把 linker 原话带回界面：
+「包不完整：缺 libshaderc.so」或「包不完整：libopenal.so 加载失败（dlopen failed: …）」。
+同时 `lwjgl_lib_props()` 下发 `-Dorg.lwjgl.libname` 与各模块的
+`org.lwjgl.{openal,sdl,spvc,freetype,shaderc,shaderc.spirv_tools}.libname` 绝对路径加
+`-Dorg.lwjgl.util.DebugLoader=true`；因为 `Library.loadSystem` 的绝对路径分支是
+**成功即 return、不回退**，所以属性只对真实存在的文件写，缺的那颗宁可不写让 LWJGL 自己走
+`SharedLibraryLoader`。`org.lwjgl.shaderc.spirv_tools.libname` 必须显式给：Mojang 那颗
+glibc `libshaderc.so`（9,047,672 B）把 glslang 与 SPIRV-Tools 静态链在了一起，
+`ShadercLibrary` 后四个 `load` 拿 `Shaderc::getLibrary()` 兜底就够；Termux 是拆分产物、
+`libshaderc.so` 只导出 `shaderc_*`，不给这条属性的话 `SPV` 那 55 个符号会去
+`libshaderc.so` 里找。
+
+**真机踩到的那一脚：bionic 不看调用方旁边的目录。** 2026-12-31 装机第一轮，
+组件包本身是好的——logcat 原文「组件：原生层组件包已下载并校验 14 颗共 17640392 B → …/natives/26.4.1」——
+但预检当场报：
+
+```
+【进程内启动·原生层】包不完整：libopenal.so 加载失败
+（dlopen failed: library "libc++_shared.so" not found:
+  needed by /data/data/com.aurora.launcher/instances/…/natives/26.4.1/libopenal.so in namespace clns-10）
+```
+
+`libc++_shared.so` 就躺在同一个目录里，1,423,696 B，sha 也对。原因是 bionic 解析
+`DT_NEEDED` 时只看命名空间的搜索路径与「已经装进内存的库」，**不会去看调用方那颗 `.so`
+所在的目录**（这正是本文「Mesa 变量或 ld.so 搜不到兄弟依赖」那节的同一个坑，只是这次
+换成了我们自己下发的绝对路径）。修法不是给 Termux 的产物重打 `DT_RUNPATH`（那要改二进制，
+与「只解包不改字节」的原则冲突），而是**先把包内依赖装进全局组**：预检改成不动点迭代，
+一轮把目录里所有 `.so` 各试一次 `dlopen(RTLD_NOW|RTLD_GLOBAL)`，装不进的留下轮再试，
+直到某一轮零进展；这样 `libopenal.so` 被试到时装好的 `libc++_shared.so` 已在全局组里。
+依赖图不硬编码（两档 ABI 的包内容会变），报错也取**最后一轮**那条，因为第一轮那条往往只是
+「依赖还没进全局组」，最后一轮才是真根因。
 
 ## 纯自研线与衍生产品不混用
 

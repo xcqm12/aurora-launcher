@@ -3,6 +3,7 @@ mod android_boot;
 mod android_gl;
 mod android_renderer;
 mod android_runtime;
+mod android_sdl;
 mod auth;
 mod cache;
 mod changelog;
@@ -6504,6 +6505,53 @@ async fn android_launch_in_process(
     context: launch::LaunchContext,
 ) -> Result<String, String> {
     state.set_status(instance_id, "preparing");
+    // 资源索引先补上：MC 只读本地那份 `<assets>/indexes/<id>.json`，缺了就在 Bootstrap 里崩，
+    // 报出来的是「Unable to download assets」这种看不出根因的话。索引 1–3 MB，值得当场取。
+    match http_client(app) {
+        Ok(client) => {
+            let line = match launch::prefetch_asset_index(&context, &client).await {
+                Ok(text) => text,
+                Err(error) => format!("{error}（继续启动，缺资源会另报）"),
+            };
+            android_boot_log(app, state, instance_id, &format!("资源：{line}"));
+            // JNA 的 Android 原生层。MC 26.4 起 `NativeLibrariesBootstrap.loadLibraries` 第一个
+            // 动作就是无条件加载 JNA，而版本 JSON 只给 jna 留了 glibc 分类器——机上缺这颗
+            // bionic 的 `libjnidispatch.so`，MC 就只报一句 `library "libc.so.6" not found` 然后
+            // 写 crash report。位置要和 boot_android 里 `jna.boot.library.path` 指的那个目录一致，
+            // 所以先算一遍只读计划再落文件。
+            match launch::plan_android(&context) {
+                Ok(plan) => {
+                    let abi = crate::android_boot::abi_dir_for_this_process();
+                    let jna = match launch::prefetch_jna_native(&plan, &client, abi).await {
+                        Ok(text) => text,
+                        Err(error) => format!("{error}（继续启动，JNA 会退回 jar 里那颗 glibc 的）"),
+                    };
+                    android_boot_log(app, state, instance_id, &format!("JNA：{jna}"));
+                    // 四组实体库（OpenAL / FreeType / shaderc / SPIRV-Cross）加它们的传递依赖。
+                    // 这一步和 JNA 那颗同一套做法：启动前按 manifest 校验 sha256 取到实例 natives
+                    // 目录，不进 APK 也不碰 Mojang 的 jar 校验链。取不到也照样往下走，让下面的
+                    // 九库预检用 linker 的原话告诉我们缺哪颗。
+                    let natives = match launch::prefetch_android_natives(&plan, &client, abi).await {
+                        Ok(text) => text,
+                        Err(error) => format!("{error}（继续启动，缺的库会在预检里点名）"),
+                    };
+                    android_boot_log(app, state, instance_id, &format!("组件：{natives}"));
+                }
+                Err(error) => android_boot_log(
+                    app,
+                    state,
+                    instance_id,
+                    &format!("JNA：算启动计划失败，跳过预取：{error}"),
+                ),
+            }
+        }
+        Err(error) => android_boot_log(
+            app,
+            state,
+            instance_id,
+            &format!("资源：建下载客户端失败，跳过索引预取：{error}"),
+        ),
+    }
     let app_clone = app.clone();
     // 起 JVM 是几十到几百毫秒的 dlopen + 建堆，放到 blocking 线程池里，别占着异步 worker。
     let attempt = tauri::async_runtime::spawn_blocking(move || {
@@ -6517,6 +6565,16 @@ async fn android_launch_in_process(
         instance_id,
         &format!("【进程内启动·{}】{}", attempt.stage, attempt.message),
     );
+    // detail 里是「已放好 liblwjgl.so / 没有 / 失败原因」这类根因，只进界面日志的话
+    // release 包在 adb 侧就什么都读不到，上一次就是这么空过去的。
+    if !attempt.detail.trim().is_empty() {
+        android_boot_log(
+            app,
+            state,
+            instance_id,
+            &format!("细节：{}", attempt.detail.trim()),
+        );
+    }
     if let Some(plan) = attempt.plan.as_ref() {
         android_boot_log(
             app,

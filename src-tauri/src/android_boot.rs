@@ -46,7 +46,7 @@ fn set_result(text: &str, file: Option<&std::path::Path>) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = text.to_string();
     // release 包不可调试，logcat 是唯一能当场看到结论的地方；落盘那份是给下一次进程看的。
-    println!("[aurora-boot] Surface 线程结论：{text}");
+    println!("[aurora-boot] 游戏线程结论：{text}");
     if let Some(path) = file {
         let _ = std::fs::write(path, text.as_bytes());
     }
@@ -147,6 +147,10 @@ fn boot_android(
             .map(|path| path.as_str())
             .chain(plan.missing_natives.iter().map(|coord| coord.as_str())),
     );
+    // 26.4 起版本 JSON 用 `org.lwjgl:lwjgl-sdl` 顶掉了 glfw，窗口层只能交给 SDL：那条线程由
+    // 官方 Java 胶水起（见 `android_sdl` 模块头），游戏跑在 SDLThread 上，EGL 归 SDL 管。
+    // 老的 SurfaceView 自绘档只服务 GLFW 那一代（以及「渲染自测」那三帧），两条不能并存。
+    let uses_sdl = matches!(backend, crate::android_renderer::WindowBackend::Sdl);
     let renderer = match (crate::android_runtime::runtime_root(app), abi) {
         (Ok(root), Some(abi)) => {
             crate::android_renderer::select(&root.to_string_lossy(), Some(abi), backend)
@@ -182,6 +186,43 @@ fn boot_android(
         crate::android_renderer::library_path(&plan.natives_dir, &extra_dirs),
     ));
     sys_props.push(("org.lwjgl.util.Debug".to_string(), "true".to_string()));
+    // 内存分配器钉成 libc 那套。真机 26.4.1 上，MC 走到 `STBImage.<clinit>` → `LibSTB.<clinit>`
+    // 时要分配器，LWJGL 3.4.3 的默认顺序是 mimalloc → rpmalloc → jemalloc，三个 jar 都在
+    // classpath 上（Mojang 带着），于是选中 jemalloc 并去 dlopen `libjemalloc.so`——上游
+    // LWJGL 在 Maven Central 没有 android 分类器，Mojang 只发 glibc 版，这颗根本不存在，
+    // 报的是 `UnsatisfiedLinkError: Failed to locate library: libjemalloc.so`，栈顶写着
+    // 「Loading library STB」，看上去像 stb 那颗的问题。`MemoryManage.getInstance` 里
+    // `"system".equals(allocator)` 这条支路直接返回 `StdlibAllocator`，用的是 `liblwjgl.so`
+    // 已经带上的 `MemoryAccessJNI.malloc/free`，不需要任何额外原生库。
+    sys_props.push(("org.lwjgl.system.allocator".to_string(), "system".to_string()));
+    // OpenGL 的「上下文管理 API」要显式指到 EGL。真机 26.4.1 上 MC 走到
+    // `NativeLibrariesBootstrap.loadOpenGL` → `org.lwjgl.opengl.GL.<clinit>` → `GL.create()`，
+    // 三条支路全空，报 `IllegalStateException: There is no OpenGL context management API available.`；
+    // DebugLoader 打出来的是逐颗 `not found`：`libGLX.so.0`/`libGL.so.1`/`libGL.so`（桌面 GL，
+    // 安卓没有）、`libEGL.so.1`（**安卓这颗叫 `libEGL.so`，没有 `.1` 后缀**）、`libOSMesa.so.*`。
+    // 根因是 LWJGL 3.4.3 的 `Platform` 枚举只有 FREEBSD/LINUX/MACOSX/WINDOWS，安卓被当成 LINUX，
+    // 于是 `Configuration.EGL_LIBRARY_NAME_DEFAULTS()` 给的是桌面发行版的 `libEGL.so.1`。
+    // `contextAPI=EGL` 让 `create()` 第一步就走 `loadEGL()`（否则先白试三颗桌面 GL），
+    // `org.lwjgl.egl.libname` 给出真实名字；这颗是 NDK 公开库，`loadNativeFromSystem`
+    // 用 dlopen 按名字取，不需要我们带文件。两个属性都是懒读（`GL.<clinit>` 里才第一次
+    // `get()`），所以走 `sys_props` 的 `System.setProperty` 来得及，不必塞进 JVM 创建参数。
+    sys_props.push(("org.lwjgl.opengl.contextAPI".to_string(), "EGL".to_string()));
+    sys_props.push(("org.lwjgl.egl.libname".to_string(), "libEGL.so".to_string()));
+    // 工作目录只能走 JVM 创建参数。log4j2.xml 里那个 `logs/latest.log` 是相对路径，而 Linux 上
+    // `java.io.UnixFileSystem` 把 `user.dir` 收在构造期读到的 `private final String userDir`
+    // （`StaticProperty.userDir()`）里，起完 JVM 再 `System.setProperty("user.dir", …)` 改不动
+    // 解析结果——只有建 VM 时的 `-D` 压得住。真机上进程的工作目录是 `/`，所以刷了一屏
+    // `Could not create directory /logs` → RollingRandomAccessFileAppender 建不出来 →
+    // `Unable to locate appender "File"`。取 MC 自己那对 `--gameDir`，和桌面端「启动器 cd
+    // 到游戏目录再 spawn」是同一个语义。
+    // 注意 `ensure_jvm` 只建一次：若这一轮之前自检已经把 JVM 起起来了，这条 `-D` 就进不去，
+    // 日志还是会往 `/logs` 去——那是自检路径的既有代价，不影响启动本身。
+    let mut vm_opts: Vec<String> = Vec::new();
+    if let Some(idx) = plan.game_args.iter().position(|arg| arg == "--gameDir") {
+        if let Some(dir) = plan.game_args.get(idx + 1) {
+            vm_opts.push(format!("-Duser.dir={dir}"));
+        }
+    }
     // JNA 要把自带的 `libjnidispatch.so` 解到一个可写目录，取的是 `java.io.tmpdir`。那颗
     // Termux JVM 的默认值是 `/data/data/com.termux/files/usr/tmp`，机上没装 Termux 时这个
     // 目录不存在，真机原样报 `JNA temporary directory '…' does not exist`，MC 的 crash
@@ -192,6 +233,21 @@ fn boot_android(
     }
     sys_props.push(("java.io.tmpdir".to_string(), plan.tmp_dir.clone()));
     sys_props.push(("jna.tmpdir".to_string(), plan.tmp_dir.clone()));
+    // 但把 tmpdir 钉对只是让 JNA 能解文件，解出来的还是 glibc 那颗，dlopen 照样死。JNA 找
+    // 原生层的顺序是 `jna.boot.library.path`（逐目录 `System.load(绝对路径)`）→ 系统路径 →
+    // 从 classpath 抽 jar 里那份，所以把 natives 目录喂给第一条就能盖住后面两条：
+    // 预取那步已经往那儿放了一颗 JNA 官方 aar 里的 bionic `libjnidispatch.so`。走绝对路径
+    // 而不是 `System.loadLibrary` 也是必要的——JNA 的类挂在我们自己造的 URLClassLoader 上，
+    // 那个加载器没有 nativeLibraryDirectories，loadLibrary 只会去找 `/system/lib64`。
+    sys_props.push((
+        "jna.boot.library.path".to_string(),
+        plan.natives_dir.clone(),
+    ));
+    // 放不到就让它干脆地失败：`jna.noclasspath` 关掉「从 jar 抽内置 so」这条退路，
+    // 否则报出来的又是那句误导性的 `library "libc.so.6" not found`（抽的是 glibc 那颗）。
+    // `jna.debug_load` 把 JNA 逐目录查找的过程写进日志，真机上这是唯一能看清它去了哪的通道。
+    sys_props.push(("jna.noclasspath".to_string(), "true".to_string()));
+    sys_props.push(("jna.debug_load".to_string(), "true".to_string()));
     if let Some(res) = chosen {
         sys_props.extend(res.props.iter().cloned());
     }
@@ -209,9 +265,128 @@ fn boot_android(
             note = res.note
         );
     }
+    if let Err(error) = crate::launch::unpack_android_natives(&plan, &|_| {}) {
+        out.detail = format!("{} natives 解压失败：{error}", out.detail);
+    }
+    // LWJGL 核心那三颗 `liblwjgl.so` / `liblwjgl_opengl.so` / `liblwjgl_stb.so` 都是我们自己从
+    // 上游源码为 bionic 编的（LWJGL 3.4.3 是 BSD-3-Clause；编法与哈希见
+    // `scripts/lwjgl-core-pack.sh`），随 APK 一起装。LWJGL 找它们只看
+    // `org.lwjgl.librarypath` 和 `java.library.path`，这两条的头一项都是 natives 目录，
+    // 所以复制进 natives 目录就命中——真机原样报的是 `Failed to locate library: liblwjgl.so`，
+    // 栈顶在 `org.lwjgl.system.Library.loadSystem`。放在 natives 解压之后：解压会往同一个目录
+    // 写同名文件，我们这颗要压它一头。两条来路（真目录 / 还在 APK 里）都走，结果无论成败都写进
+    // detail，不再静默跳过——上一次真机就是因为 `!/` 那条路径 `is_file()` 为假而什么都没做。
+    // 上一版只取 maps 里第一条 `.apk` 映射，结果在这台 HyperOS 上撞进了 WebView 的包——
+    // 内核打的是 fd 对应的文件，本进程那颗 `.so` 在 maps 里就是裸 `base.apk`，没有 `!/lib/…` 尾巴。
+    // 所以来路按本包名排到最前，逐个试到真的解出这一颗为止，并把试过的数量写进 detail。
+    //
+    // `libSDL3.so` 从这份复制清单里拿掉了，而且**旧实例里的那颗要删掉**：窗口层换到 SDL 之后，
+    // 那颗只能有「随 APK 装的这一份」，实例目录里留一份同名文件，LWJGL 就会 dlopen 出第二个
+    // SDL3 实例（详见 `launch.rs` 的 `LWJGL_LIB_PROPS`）。test9 的实例目录里已经躺了一颗。
+    let stale_sdl = std::path::Path::new(&plan.natives_dir).join("libSDL3.so");
+    if stale_sdl.is_file() {
+        out.detail = match std::fs::remove_file(&stale_sdl) {
+            Ok(()) => format!("{} 已删掉实例目录里旧的 libSDL3.so（窗口层用 APK 那一份）", out.detail),
+            Err(error) => format!("{} 实例目录里的旧 libSDL3.so 删不掉：{error}", out.detail),
+        };
+    }
+    match bundled_sources() {
+        Err(reason) => out.detail = format!("{reason}；{detail}", reason = reason, detail = out.detail),
+        Ok(sources) => {
+            for name in ["liblwjgl.so", "liblwjgl_opengl.so", "liblwjgl_stb.so"] {
+                let mut placed = None;
+                let mut trouble = String::new();
+                for source in &sources {
+                    match install_bundled_library(source, std::path::Path::new(&plan.natives_dir), name)
+                    {
+                        Ok(Some(path)) => {
+                            placed = Some(path);
+                            break;
+                        }
+                        Ok(None) => {}
+                        Err(error) => trouble = format!("{trouble} {error}"),
+                    }
+                }
+                out.detail = match placed {
+                    Some(path) => format!("{} 已放好 {path}", out.detail),
+                    None => format!(
+                        "{} 试了 {} 个来路都没能放下 {name}{trouble}",
+                        out.detail,
+                        sources.len(),
+                        trouble = if trouble.is_empty() {
+                            String::new()
+                        } else {
+                            format!("：{trouble}")
+                        }
+                    ),
+                };
+            }
+        }
+    }
+    // JNA 那颗就位没有，是要留在日志里的结论：缺了它，MC 在 `NativeLibrariesBootstrap`
+    // 第一步就判死，报出来的只是 `dlopen failed: library "libc.so.6" not found`。
+    let jna_so = std::path::Path::new(&plan.natives_dir).join("libjnidispatch.so");
+    out.detail = match std::fs::metadata(&jna_so) {
+        Ok(meta) => format!(
+            "{} JNA 原生层就位 {} B → {jna_so}",
+            out.detail,
+            meta.len(),
+            jna_so = jna_so.display()
+        ),
+        Err(_) => format!(
+            "{} natives 目录里没有 libjnidispatch.so，MC 会在加载 JNA 那步判死（下不到 jna 的 Android aar）",
+            out.detail
+        ),
+    };
+    // 六颗实体库的绝对路径属性。放在这里而不是上面的属性块里：那条只讲「去哪找」，这几条讲的是
+    // 「已经落到了哪」，必须等 natives 解压、APK 里那几颗复制好、组件包取完之后再算，
+    // 而且要跳过磁盘上不存在的那些——`Library.loadSystem` 的 METHOD 1 收到绝对路径就只认绝对
+    // 路径，指向不存在的文件比不下发更难查。`org.lwjgl.util.DebugLoader=true` 是同一条规则里
+    // 要求一起给的：真机上它是唯一能看到 LWJGL 逐条 loader 决策的通道。
+    sys_props.extend(crate::launch::lwjgl_lib_props(&plan.natives_dir));
+    // Vulkan 这条属性不在 `lwjgl_lib_props` 里：那一张表讲的是「natives 目录里我们自己的那颗」，
+    // 而 vulkan 要用的是**系统**那颗 loader。为什么值得单列：MC 26.4 的 renderpearl 先试 Vulkan
+    // （`Minecraft.java:522`）再试 OpenGL（`:525`），而 OpenGL 那半在真机上必死——
+    // `GlBackend.createWindow` 逐条 `SDL_GL_SetAttribute` 要的是 17/18 = 3/3（桌面 GL 3.3）、
+    // 20 = 1（`SDL_GL_CONTEXT_PROFILE_CORE`）、19 = 2（FORWARD_COMPATIBLE），SDL 的 EGL 侧因此
+    // 带着 `EGL_OPENGL_BIT` 去 `eglChooseConfig`，安卓驱动只发布 ES 那几位，当场
+    // `EGL_BAD_ATTRIBUTE`（test11 真机原文）。所以第一帧只能走 Vulkan。
+    // `VulkanBackend.loadLibrary` 的字节码是：`VK.getFunctionProvider()` 不抛 →
+    // 把 `provider.getPath()` 原样交给 `SDL_Vulkan_LoadLibrary` → 再比对
+    // `SDL_Vulkan_GetVkGetInstanceProcAddr`。整条链只卡一件事：LWJGL 能不能 dlopen 到 loader。
+    // LWJGL 3.4.3 的 `VK` 在 LINUX 分支（它没有 ANDROID，把安卓当 LINUX）默认名写死成
+    // `libvulkan.so.1`，而安卓的公开名没有 `.1`，所以给绝对路径。仍然遵守「只对能加载的文件下发」：
+    // `Library.loadSystem` 的绝对路径分支不回退，指一颗开不了的比不下发更难查。
+    for cand in ["/system/lib64/libvulkan.so", "/system/lib/libvulkan.so"] {
+        let path = std::path::Path::new(cand);
+        if path.is_file() && crate::android_runtime::open_lib(path).is_ok() {
+            sys_props.push(("org.lwjgl.vulkan.libname".to_string(), cand.to_string()));
+            break;
+        }
+    }
+    // 九颗库逐个 dlopen，缺哪颗当场说哪颗。这一步必须在起 JVM 之前：MC 的七个 loader 里六个
+    // 致命（只有 tryLoadingVulkan 自己 catch Throwable），少一颗的现场是一份看不懂的游戏崩溃报告，
+    // 而原因其实是启动器给的包不完整。绝对路径 dlopen **不会**带上同目录的兄弟依赖：bionic
+    // 解析 DT_NEEDED 只看命名空间的搜索路径和「已经装上的库」，所以 `preflight_native_libs`
+    // 先把整目录按不动点过一遍挂进全局组，再逐颗验那九颗。
+    // libffi 的闭包内存必须落在「能 mmap 出 PROT_EXEC 的文件」上：`src/closures.c` 的查找顺序是
+    // `LIBFFI_TMPDIR` → `TMPDIR` → /tmp → /var/tmp → /dev/shm → HOME，而 bionic 上 /tmp 不存在、
+    // TMPDIR 又可能指着没建过的 Termux 目录（JNA 那步就是栽在同一件事上，见上面的 tmpdir）。
+    // 钉到 natives 目录的理由不是「这里能写」，而是「这一轮已经证明这里能执行」——同一批文件里
+    // 的 .so 刚刚被链接器映射成代码段（`preflight_native_libs` 逐个 dlopen 过），
+    // 同一套挂载属性自然也能让 libffi 映射它的 trampoline。
+    crate::android_runtime::set_env("LIBFFI_TMPDIR", &plan.natives_dir);
+    match preflight_native_libs(&plan.natives_dir) {
+        Ok(note) => out.detail = format!("{} {note}", out.detail),
+        Err(error) => {
+            out.stage = "原生层".into();
+            out.message = error;
+            return out;
+        }
+    }
     // JVM 只能有一个：自检起过就直接复用，没起过就在这条线程建好，
     // Surface 线程只负责 attach 之后跑 Java。
-    let vm = match crate::android_runtime::ensure_jvm(&java_home, &[]) {
+    let vm = match crate::android_runtime::ensure_jvm(&java_home, &vm_opts) {
         Ok(vm) => vm,
         Err(error) => {
             out.stage = "JVM".into();
@@ -220,29 +395,6 @@ fn boot_android(
         }
     };
     out.running_java = crate::android_runtime::property(vm, "java.version");
-    if let Err(error) = crate::launch::unpack_android_natives(&plan, &|_| {}) {
-        out.detail = format!("{} natives 解压失败：{error}", out.detail);
-    }
-    // LWJGL 核心那颗 `liblwjgl.so` 与 SDL 那颗 `libSDL3.so` 都是我们自己从上游源码为 bionic
-    // 编的（LWJGL 3.4.3 是 BSD-3-Clause、SDL 3.4.x 是 zlib-LICENSE，两者都与 MIT 线兼容；
-    // 编法与哈希见 `scripts/lwjgl-core-pack.sh`），随 APK 一起装。LWJGL 找它们只看
-    // `org.lwjgl.librarypath` 和 `java.library.path`，这两条的头一项都是 natives 目录，
-    // 所以复制进 natives 目录就命中——真机原样报的是 `Failed to locate library: liblwjgl.so`，
-    // 栈顶在 `org.lwjgl.system.Library.loadSystem`。放在 natives 解压之后：解压会往同一个目录
-    // 写同名文件，我们这颗要压它一头。armv7 目前没有 libSDL3.so，那一条只会写成「没有」。
-    if let Some(dir) = own_native_dir() {
-        for name in ["liblwjgl.so", "libSDL3.so"] {
-            match install_bundled_library(&dir, std::path::Path::new(&plan.natives_dir), name) {
-                Ok(Some(path)) => out.detail = format!("{} 已放好 {path}", out.detail),
-                Ok(None) => out.detail = format!(
-                    "{} APK 的 native 目录 {} 里没有 {name}",
-                    out.detail,
-                    dir.display()
-                ),
-                Err(error) => out.detail = format!("{} {error}", out.detail),
-            }
-        }
-    }
     // 版本要求对运行时：这一步就能预感到结果，比事后猜强。看的是**实际在跑的那个 JVM**，
     // 不是磁盘上选中的目录——一个进程只能有一个 JVM，先前点过「自检」的话这里复用的就是它。
     let java_note = match crate::android_runtime::java_major_of(&out.running_java) {
@@ -259,26 +411,34 @@ fn boot_android(
     let result_path = result_file(app);
     out.stage = "已排队".into();
     out.message = format!(
-        "已排队：classpath {} 条（缺 {} 个库）、游戏参数 {} 个、mainClass {}{}{}。Surface 就绪后自动执行，分阶段结论几秒后写进这个实例的日志。",
+        "已排队：classpath {} 条（缺 {} 个库）、游戏参数 {} 个、mainClass {}{}{}。{}就绪后自动执行，分阶段结论几秒后写进这个实例的日志。",
         classpath.len(),
         plan.missing.len(),
         args.len(),
         main_class,
         java_note,
-        renderer_note
+        renderer_note,
+        if uses_sdl { "SDL 窗口 " } else { "Surface " }
     );
-    match crate::android_gl::boot_on_surface(move || {
+    let job = move || {
         let text = boot_body(vm, &classpath, &main_class, &args, &sys_props);
         set_result(&text, result_path.as_deref());
         text
-    }) {
+    };
+    // 两条窗口层各走各的线程：SDL 那档排在 SDLThread 上，GLFW 那档排在自绘 EGL 的 Surface 线程上。
+    let queued = if uses_sdl {
+        crate::android_sdl::boot_on_sdl(job)
+    } else {
+        crate::android_gl::boot_on_surface(job)
+    };
+    match queued {
         Ok(text) => {
             out.ok = true;
             out.detail = format!("{} {text}", out.detail);
         }
         Err(error) => {
-            out.stage = "Surface".into();
-            out.message = format!("起不来 Surface 页：{error}");
+            out.stage = if uses_sdl { "SDL" } else { "Surface" }.into();
+            out.message = format!("起不来{}页：{error}", if uses_sdl { " SDL 窗口 " } else { " Surface " });
         }
     }
     out
@@ -645,45 +805,319 @@ fn throwable_frames(env: &mut jni::JNIEnv, throwable: &jni::objects::JObject) ->
     out.join(" · ")
 }
 
-/// APK 解出来的 native 库目录。装一次变一次（`/data/app/~~随机=com.aurora.launcher-随机/lib/arm64`），
-/// 从包名拼不出来；最稳的事实是 `libaurora_launcher_lib.so` 一定已经映射进本进程，
-/// 于是从 `/proc/self/maps` 读它所在的那个目录，省掉一次 JNI 往返。
+/// 随 APK 装的那两颗原生库（`liblwjgl.so` / `libSDL3.so`）从哪儿取。
+///
+/// 装一次路径变一次（`/data/app/~~随机=com.aurora.launcher-随机/…`），从包名拼不出来；最稳的
+/// 事实是 `libaurora_launcher_lib.so` 一定已经映射进本进程，于是从 `/proc/self/maps` 读它的路径。
+/// 但 AGP 8 默认 `extractNativeLibs=false`——包里 `.so` 是 STORED 的，maps 里写的是
+/// `<base.apk>!/lib/<abi>/xxx.so`，`/data/app/…/lib/arm64` 下只有指向这个内嵌路径的符号链接，
+/// 而 `!/` 只有 linker 认识，`Path::is_file()` 对它恒为 false。真机上 LWJGL 报
+/// `liblwjgl.so not found in org.lwjgl.librarypath=…` 就是这么来的：复制那一步静默没做。
+/// 所以这种形态要回到 APK 这份 zip 里把 `.so` 解出来。
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+enum BundledSource {
+    /// 传统形态（`extractNativeLibs=true`）：真目录，直接复制。
+    Dir(std::path::PathBuf),
+    /// 库还在 APK 里：按 zip 条目 `lib/<abi_dir>/<name>` 解出来。
+    Apk {
+        path: std::path::PathBuf,
+        abi_dir: String,
+    },
+}
+
+impl BundledSource {
+    /// 写进日志的来路，一句话说清「从哪个文件的哪个目录取的」。
+    fn label(&self) -> String {
+        match self {
+            BundledSource::Dir(dir) => dir.display().to_string(),
+            BundledSource::Apk { path, abi_dir } => format!("{}!/{abi_dir}", path.display()),
+        }
+    }
+}
+
+/// 取 maps 一行的路径字段。格式是 `起-止 权限 偏移 设备 inode 路径`，路径本身可能含空格，
+/// 所以按前五个字段切、剩下的整段当路径；文件被换掉过（覆盖安装后老进程还在跑）会多一个
+/// ` (deleted)` 尾巴。匿名映射没有第六段，返回 None。
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn map_path(line: &str) -> Option<&str> {
+    let rest = line.splitn(6, char::is_whitespace).nth(5)?;
+    let rest = rest.trim().trim_end_matches(" (deleted)").trim_end();
+    (!rest.is_empty() && rest.starts_with('/')).then_some(rest)
+}
+
+/// 本进程自己的 `.so` 在 maps 里的映射路径。`read_to_string` 会因为一个非 UTF-8 字节整体失败，
+/// `/proc` 又什么都可能混进来，所以按字节读再 lossy；读不到就把 OS 错误原样带出去，不再静默 None。
 #[cfg(target_os = "android")]
-fn own_native_dir() -> Option<std::path::PathBuf> {
-    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
-    maps.lines().find_map(|line| {
-        let path = line.split_whitespace().last()?;
-        path.ends_with("/libaurora_launcher_lib.so")
-            .then(|| std::path::Path::new(path).parent().map(std::path::Path::to_path_buf))?
+fn self_maps() -> Result<String, String> {
+    use std::io::Read;
+    let mut file =
+        std::fs::File::open("/proc/self/maps").map_err(|e| format!("打开 /proc/self/maps 失败：{e}"))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|e| format!("读 /proc/self/maps 失败：{e}"))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// 起 JVM 之前把九颗库逐个 dlopen 一遍。成功返回一句可以写进日志的结论，失败返回的就是要显示给
+/// 用户的那句话——「包不完整：缺 libshaderc.so」，带 linker 原话。
+///
+/// 为什么值得自己先 dlopen 一次：MC 那边七个 loader 有六个致命，缺库的现场是一份只有
+/// `Failed to locate library: libopenal.so` 的 crash report，看不出是我们没给还是给了但 linker 不收。
+/// 而 `open_lib` 走的是绝对路径，linker 会顺带把传递依赖一起解析——但只解析「已经在内存里或
+/// 在命名空间搜索路径上」的那些，所以「libfreetype 在但 libpng16 没落位」这种也算在这一步里
+/// 露出来，代价是要先把包内的依赖顺序自己解决（见下）。
+///
+/// 拿到的句柄故意不 dlclose：这些库 JVM 起来之后本来就要用，同一个进程里同一颗再开一次是
+/// refcount +1；反过来若真去 close，反而可能把已经映射的符号表拆了。
+#[cfg(target_os = "android")]
+fn preflight_native_libs(natives_dir: &str) -> Result<String, String> {
+    let dir = std::path::Path::new(natives_dir);
+    // 先把整包过一遍，让被依赖的那颗先进全局组。bionic 解析 DT_NEEDED 时只看命名空间的
+    // 搜索路径和「已经装上的库」，不会去看调用方那颗 `.so` 旁边的目录，所以真机上第一轮
+    // 报的就是 `libopenal.so … library "libc++_shared.so" not found`——两颗明明在同一目录。
+    // 依赖图不硬编码（各 ABI 的包内容会变），改成不动点迭代：一轮装不进的，下一轮可能就进了。
+    let mut pending: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .map_err(|e| format!("读不了 {natives_dir}：{e}"))?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains(".so")))
+        .collect();
+    pending.sort();
+    let mut loaded = 0usize;
+    let mut errs: Vec<(String, String)> = Vec::new();
+    loop {
+        let mut still = Vec::new();
+        let mut progress = false;
+        for path in pending.drain(..) {
+            match crate::android_runtime::open_lib(&path) {
+                Ok(_) => {
+                    loaded += 1;
+                    progress = true;
+                }
+                Err(detail) => {
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("?")
+                        .to_string();
+                    errs.push((name, detail));
+                    still.push(path);
+                }
+            }
+        }
+        pending = still;
+        if pending.is_empty() || !progress {
+            break;
+        }
+    }
+    let mut sizes = Vec::new();
+    for name in crate::launch::ANDROID_NATIVE_PRECHECK {
+        // SDL 那颗按 soname 验，不拼实例目录：它只随 APK 装在 nativeLibraryDir，由
+        // `SDLActivity` 用 `System.loadLibrary` 装上，LWJGL 那边也必须落到同一份实例上
+        // （理由见 `launch.rs` 里 `LWJGL_LIB_PROPS` 的注释）。这里能按名字 dlopen 到，
+        // 就说明本进程命名空间的搜索路径里有它，MC 那条 `loadNativeFromSystem("libSDL3.so")`
+        // 走的是同一条路。
+        let by_name = *name == "libSDL3.so";
+        let path = if by_name {
+            std::path::PathBuf::from(name)
+        } else {
+            dir.join(name)
+        };
+        if !by_name && !path.is_file() {
+            return Err(format!("包不完整：缺 {name}（{natives_dir} 里没有这颗）"));
+        }
+        if let Err(detail) = crate::android_runtime::open_lib(&path) {
+            // 报最后一轮的错：第一轮那条常常只是「依赖还没进全局组」，最后一轮才是真根因。
+            let root = errs
+                .iter()
+                .rev()
+                .find(|(n, _)| n == name)
+                .map(|(_, d)| d.clone())
+                .unwrap_or(detail);
+            return Err(format!("包不完整：{name} 加载失败（{root}）"));
+        }
+        sizes.push(format!(
+            "{name} {}",
+            if by_name {
+                "按名命中".to_string()
+            } else {
+                path.metadata().map(|m| m.len()).unwrap_or(0).to_string()
+            }
+        ));
+    }
+    Ok(format!(
+        "原生层装入 {loaded} 颗、九颗致命库可加载：{}",
+        sizes.join(" ")
+    ))
+}
+
+/// 从 maps 里列出随包原生库的可能来路，按可信度排序，交给调用方逐个试。
+///
+/// maps 里这一行的写法不止一种：linker 认 `!/lib/<abi>/xxx.so`，但内核打的是 fd 对应的文件，
+/// 这台 HyperOS 只给裸 `/data/app/~~…/base.apk`。裸形态下没法从路径区分是哪一颗 `.so`，
+/// 所以只能按「本进程的包名」排优先级——maps 里第一条 `.apk` 很可能是 WebView 的包。
+#[cfg(target_os = "android")]
+fn bundled_sources() -> Result<Vec<BundledSource>, String> {
+    let maps = self_maps()?;
+    let lines = maps.lines().count();
+    let pkg = process_package();
+    let mut ours: Vec<BundledSource> = Vec::new();
+    let mut others: Vec<BundledSource> = Vec::new();
+    let mut sample = String::new();
+    for line in maps.lines() {
+        // 一条都没认出来时，真机上最想知道的就是我们那颗到底怎么写在 maps 里。
+        if sample.is_empty() && line.contains("aurora") {
+            sample = line.trim().chars().take(180).collect();
+        }
+        let Some(path) = map_path(line) else { continue };
+        let (apk, entry) = match path.split_once("!/") {
+            Some((apk, entry)) => (apk, Some(entry)),
+            // extractNativeLibs=true 的老形态：maps 里就是真目录下的 `.so`，直接拿它的父目录。
+            None if path.ends_with(".so") && path.contains("aurora_launcher_lib") => {
+                let dir = std::path::Path::new(path)
+                    .parent()
+                    .filter(|p| p.file_name().is_some())
+                    .map(|p| BundledSource::Dir(p.to_path_buf()));
+                match dir {
+                    Some(source) => push_candidate(source, &pkg, &mut ours, &mut others),
+                    None => continue,
+                };
+                continue;
+            }
+            None if path.ends_with(".apk") && path.starts_with("/data/app/") => (path, None),
+            _ => continue,
+        };
+        let source = match entry {
+            Some(entry) => apk_source(apk, entry),
+            None => Some(BundledSource::Apk {
+                path: std::path::PathBuf::from(apk),
+                abi_dir: abi_dir_for_this_process().to_string(),
+            }),
+        };
+        if let Some(source) = source {
+            push_candidate(source, &pkg, &mut ours, &mut others);
+        }
+    }
+    let mut out = std::mem::take(&mut ours);
+    out.append(&mut others);
+    out.truncate(4);
+    if out.is_empty() {
+        return Err(format!(
+            "{lines} 行 maps 里既没有 `!/lib/…` 内嵌映射，也没有 /data/app 下的 .apk 映射（样例「{}」）",
+            if sample.is_empty() { "无" } else { sample.as_str() }
+        ));
+    }
+    Ok(out)
+}
+
+/// 按「本包优先、其余兜底」把一条来路放进对应桶，同一条只留一次。
+#[cfg(target_os = "android")]
+fn push_candidate(
+    source: BundledSource,
+    pkg: &str,
+    ours: &mut Vec<BundledSource>,
+    others: &mut Vec<BundledSource>,
+) {
+    let label = source.label();
+    // 本进程那颗的映射一定来自本包目录；包名对得上的排前面，其余留作兜底。
+    let ours_hit = label.contains("aurora_launcher_lib") || (!pkg.is_empty() && label.contains(pkg));
+    let bucket = if ours_hit { ours } else { others };
+    if !bucket.iter().any(|seen| seen.label() == label) {
+        bucket.push(source);
+    }
+}
+
+/// 本进程包名，用来在 maps 的裸 `base.apk` 里认出我们自己那份。带 `:service` 后缀的进程名要切掉。
+#[cfg(target_os = "android")]
+fn process_package() -> String {
+    let raw = match std::fs::read("/proc/self/cmdline") {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(_) => return String::new(),
+    };
+    raw.split('\0')
+        .next()
+        .unwrap_or_default()
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// 这一档 APK 用的原生库目录名，跟指针宽度一致（32 位那条线是 armeabi-v7a）。APK 里读 `!/lib/…`
+/// 和 JNA aar 里的 `jni/…` 用的是同一套 ABI 名，所以预取那步在主机上也要能编，不加 cfg。
+pub(crate) fn abi_dir_for_this_process() -> &'static str {
+    if cfg!(target_pointer_width = "64") {
+        "arm64-v8a"
+    } else {
+        "armeabi-v7a"
+    }
+}
+
+/// `base.apk` + `lib/arm64-v8a/xxx.so` 这样一段内嵌路径拆成 APK 与 ABI 目录。条目不是
+/// `lib/<abi>/` 形态（比如 resources.arsc 那种直接映射）就不算来路。
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn apk_source(apk: &str, entry: &str) -> Option<BundledSource> {
+    let mut parts = entry.split('/');
+    if parts.next() != Some("lib") {
+        return None;
+    }
+    let abi_dir = parts.next().filter(|abi| !abi.is_empty() && parts.next().is_some())?;
+    Some(BundledSource::Apk {
+        path: std::path::PathBuf::from(apk),
+        abi_dir: abi_dir.to_string(),
     })
 }
 
-/// 把随 APK 装的原生库复制进 natives 目录。源不在返回 `Ok(None)`（那一档没编，不是错误）；
+/// 把随 APK 装的原生库放进 natives 目录。源里没有这一颗返回 `Ok(None)`（那一档没编，不是错误）；
 /// 大小一致就不重写，避免每次启动都刷一遍。
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 fn install_bundled_library(
-    lib_dir: &std::path::Path,
+    source: &BundledSource,
     natives_dir: &std::path::Path,
     name: &str,
 ) -> Result<Option<String>, String> {
-    let src = lib_dir.join(name);
-    if !src.is_file() {
-        return Ok(None);
-    }
     std::fs::create_dir_all(natives_dir).map_err(|e| format!("创建 natives 目录失败：{e}"))?;
     let dst = natives_dir.join(name);
-    let len = std::fs::metadata(&src).map_err(|e| e.to_string())?.len();
-    if std::fs::metadata(&dst).map(|m| m.len() == len).unwrap_or(false) {
-        return Ok(Some(dst.display().to_string()));
+    match source {
+        BundledSource::Dir(dir) => {
+            let src = dir.join(name);
+            if !src.is_file() {
+                return Ok(None);
+            }
+            let len = std::fs::metadata(&src).map_err(|e| e.to_string())?.len();
+            if std::fs::metadata(&dst).map(|m| m.len() == len).unwrap_or(false) {
+                return Ok(Some(dst.display().to_string()));
+            }
+            std::fs::copy(&src, &dst).map_err(|e| format!("复制 {name} 失败：{e}"))?;
+            Ok(Some(dst.display().to_string()))
+        }
+        BundledSource::Apk { path, abi_dir } => {
+            let file = std::fs::File::open(path)
+                .map_err(|e| format!("打开 APK {} 失败：{e}", path.display()))?;
+            let mut archive =
+                zip::ZipArchive::new(file).map_err(|e| format!("APK 读成 zip 失败：{e}"))?;
+            let entry = format!("lib/{abi_dir}/{name}");
+            let mut src = match archive.by_name(&entry) {
+                Ok(item) => item,
+                Err(zip::result::ZipError::FileNotFound) => return Ok(None),
+                Err(error) => return Err(format!("读 {entry} 失败：{error}")),
+            };
+            let len = src.size();
+            if std::fs::metadata(&dst).map(|m| m.len() == len).unwrap_or(false) {
+                return Ok(Some(dst.display().to_string()));
+            }
+            let mut out = std::fs::File::create(&dst)
+                .map_err(|e| format!("建 {} 失败：{e}", dst.display()))?;
+            std::io::copy(&mut src, &mut out).map_err(|e| format!("解出 {name} 失败：{e}"))?;
+            Ok(Some(dst.display().to_string()))
+        }
     }
-    std::fs::copy(&src, &dst).map_err(|e| format!("复制 {name} 失败：{e}"))?;
-    Ok(Some(dst.display().to_string()))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::install_bundled_library;
+    use super::{apk_source, install_bundled_library, map_path, BundledSource};
     use std::fs;
+    use std::io::Write;
     use std::path::Path;
 
     fn temp(name: &str) -> std::path::PathBuf {
@@ -700,20 +1134,103 @@ mod tests {
         let natives = root.join("natives").join("26.4.1");
         fs::create_dir_all(&lib).unwrap();
         fs::write(lib.join("liblwjgl.so"), b"ELF").unwrap();
+        let source = BundledSource::Dir(lib.clone());
 
-        let dst = install_bundled_library(&lib, &natives, "liblwjgl.so")
+        let dst = install_bundled_library(&source, &natives, "liblwjgl.so")
             .unwrap()
             .expect("源在就该给出落点");
         assert!(Path::new(&dst).is_file());
         assert!(dst.ends_with("liblwjgl.so"));
         // 换过一颗之后必须重刷，不能让旧的那颗留在机上继续顶着头一项搜索路径。
         fs::write(lib.join("liblwjgl.so"), b"ELF-longer").unwrap();
-        install_bundled_library(&lib, &natives, "liblwjgl.so").unwrap();
+        install_bundled_library(&source, &natives, "liblwjgl.so").unwrap();
         assert_eq!(fs::read(&dst).unwrap(), b"ELF-longer");
         // 这一档没编时是 None，不是错误。
-        assert!(install_bundled_library(&lib, &natives, "libSDL3.so")
+        assert!(install_bundled_library(&source, &natives, "libSDL3.so")
             .unwrap()
             .is_none());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// `extractNativeLibs=false` 的形态：库只在 APK 这份 zip 里，`lib/<abi>/` 下是死链。
+    /// 真机走的就是这一条，所以它必须自己能把 `.so` 解出来。
+    #[test]
+    fn bundled_library_is_unpacked_from_the_apk_when_not_extracted() {
+        let root = temp("bundled-apk");
+        let apk = root.join("base.apk");
+        let natives = root.join("natives").join("26.4.1");
+        {
+            let mut zip = zip::ZipWriter::new(fs::File::create(&apk).unwrap());
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for (name, body) in [
+                ("lib/arm64-v8a/liblwjgl.so", b"ELF-lwjgl".as_slice()),
+                ("lib/arm64-v8a/libSDL3.so", b"ELF-sdl".as_slice()),
+                ("lib/armeabi-v7a/liblwjgl.so", b"ELF-v7".as_slice()),
+            ] {
+                zip.start_file(name, options).unwrap();
+                zip.write_all(body).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        let source = BundledSource::Apk {
+            path: apk.clone(),
+            abi_dir: "arm64-v8a".to_string(),
+        };
+        let dst = install_bundled_library(&source, &natives, "liblwjgl.so")
+            .unwrap()
+            .expect("APK 里有就该解出来");
+        assert_eq!(fs::read(&dst).unwrap(), b"ELF-lwjgl");
+        assert!(install_bundled_library(&source, &natives, "libSDL3.so")
+            .unwrap()
+            .is_some());
+        // 只有别的 ABI 有这颗时仍然是 None，不是错误。
+        assert!(install_bundled_library(
+            &BundledSource::Apk {
+                path: apk,
+                abi_dir: "x86_64".to_string(),
+            },
+            &natives,
+            "liblwjgl.so"
+        )
+        .unwrap()
+        .is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// maps 那一行的路径字段不能按「最后一个空白段」取：` (deleted)` 会把尾巴换成
+    /// `deleted)`，含空格的路径会被切两半，这两种写法真机都出现过。
+    #[test]
+    fn map_path_takes_the_sixth_field_whole() {
+        let apk = "/data/app/~~n8QfQ=com.aurora.launcher-Ka9x=/base.apk";
+        assert_eq!(
+            map_path(&format!(
+                "7800000000-7800100000 r--p 00000000 fe:12 12345 {apk}!/lib/arm64-v8a/libaurora_launcher_lib.so"
+            )),
+            Some(&format!("{apk}!/lib/arm64-v8a/libaurora_launcher_lib.so")[..])
+        );
+        // 覆盖安装之后老映射带 (deleted)。
+        assert_eq!(
+            map_path(&format!(
+                "7800000000-7800100000 r--p 00000000 fe:12 12345 {apk}!/lib/arm64-v8a/libaurora_launcher_lib.so (deleted)"
+            )),
+            Some(&format!("{apk}!/lib/arm64-v8a/libaurora_launcher_lib.so")[..])
+        );
+        // 匿名映射没有路径段，别把 inode 当成路径。
+        assert_eq!(map_path("7800000000-7800100000 ---p 00000000 fe:12 12345"), None);
+        assert_eq!(
+            map_path("7c00000000-7c00100000 r-xp 00000000 fe:12 9 /data/app/x-y/lib/arm64/libaurora_launcher_lib.so"),
+            Some("/data/app/x-y/lib/arm64/libaurora_launcher_lib.so")
+        );
+    }
+
+    /// 内嵌条目只有 `lib/<abi>/<name>` 这一种形态算来路，`resources.arsc` 那种直接映射不算。
+    #[test]
+    fn apk_source_needs_a_lib_shaped_entry() {
+        let source = apk_source("/data/app/x/base.apk", "lib/arm64-v8a/libaurora_launcher_lib.so")
+            .expect("lib/<abi>/<name> 是来路");
+        assert_eq!(source.label(), "/data/app/x/base.apk!/arm64-v8a");
+        assert!(apk_source("/data/app/x/base.apk", "resources.arsc").is_none());
+        assert!(apk_source("/data/app/x/base.apk", "lib/libaurora_launcher_lib.so").is_none());
     }
 }

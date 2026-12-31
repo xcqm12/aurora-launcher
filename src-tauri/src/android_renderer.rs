@@ -11,7 +11,10 @@
 //! 最重要的一条天花板（也是三家共同的停步点）：MC **26.4 起把 `org.lwjgl:lwjgl-glfw` 换成了
 //! `org.lwjgl:lwjgl-sdl`**（26.3-snapshot-3 及以前还是 glfw，实测版本 JSON 对比）。上游的窗口层是
 //! 各自重写的 `org.lwjgl.glfw` Java 实现（GPL，我们不能搬），所以他们的「最高 26.3」不是 GPU 或
-//! Java 的限制，是**窗口后端换家**。我们用 `-Dorg.lwjgl.sdl.libname` 指向一个 bionic SDL 来解决；
+//! Java 的限制，是**窗口后端换家**。我们的解法是随 APK 带一颗自己为 bionic 编的 `libSDL3.so`，
+//! 由 SDL 官方 Java 胶水（`android_sdl` 模块 + `SdlMinecraftActivity`）先 `System.loadLibrary`
+//! 装上，LWJGL 再按 soname dlopen 命中同一份实例——**不下发 `org.lwjgl.sdl.libname`、也不往实例
+//! 目录复制那颗文件**，否则会出现两份 SDL3 全局状态（见 `launch.rs` 的 `LWJGL_LIB_PROPS`）。
 //! 拿不到 SDL 时这一档直接报「不可用 + 缺什么」，而不是摆一个按下去没反应的假开关。
 
 use std::path::{Path, PathBuf};

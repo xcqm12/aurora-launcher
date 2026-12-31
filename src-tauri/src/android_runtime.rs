@@ -593,7 +593,7 @@ fn dlerror_text() -> String {
 /// 按绝对路径 dlopen；找不到时把 dlerror 原文带回去，真机上一句话就能定位是
 /// 权限、格式还是缺依赖。
 #[cfg(target_os = "android")]
-fn open_lib(path: &Path) -> Result<*mut std::os::raw::c_void, String> {
+pub(crate) fn open_lib(path: &Path) -> Result<*mut std::os::raw::c_void, String> {
     use std::ffi::CString;
     let c_path =
         CString::new(path.to_string_lossy().as_ref()).map_err(|_| "路径里有 NUL".to_string())?;

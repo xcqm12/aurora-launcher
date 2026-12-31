@@ -44,3 +44,6 @@ target-verify/dist-migrate/
 
 # Generated wiki site (source: .qoder/repowiki + docs/wiki, built by scripts/export-wiki.py)
 server/distribution-site/wiki/
+
+# TypeScript incremental build cache
+tsconfig.tsbuildinfo

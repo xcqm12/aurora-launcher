@@ -1,0 +1,41 @@
+SDL 3 Java 胶水（本目录 12 个 .java 文件）
+=========================================
+
+来源：Simple DirectMedia Layer（SDL）3.4.22，标签提交 4efb4a0，目录
+  android-project/app/src/main/java/org/libsdl/app/
+文件：HIDDevice.java、HIDDeviceBLESteamController.java、HIDDeviceManager.java、
+  HIDDeviceUSB.java、SDL.java、SDLActivity.java、SDLAudioManager.java、
+  SDLControllerManager.java、SDLDummyEdit.java、SDLInputConnection.java、
+  SDLSensorManager.java、SDLSurface.java —— 合计 6,152 行，**逐字节照搬，一个文件都没裁、
+  一行都没改**（本仓库 `com.aurora.launcher.SdlMinecraftActivity` 只做继承与重写三个钩子）。
+
+为什么整包照搬：SDL 的原生层用硬编码类名回连 Java——`libSDL3.so` 导出的 67 个
+`Java_org_libsdl_app_*` 符号对应这批文件里声明的 67 个 `static native` 方法，Surface 也按
+`org/libsdl/app/SDLActivity` 反射取。包名与签名不能动，所以这里保持上游原样。
+
+同一份源码标签还编出了随 APK 装的 `libSDL3.so`（见 `C:\aurora-android\sdl\FINDINGS.md` 与
+`scripts/` 下的构建记录）。Java 侧 `SDLActivity` 里的 `SDL_MAJOR/MINOR/MICRO_VERSION = 3.4.22`
+必须与那颗 `.so` 报出的版本一致，不一致时 `onCreate` 会直接弹「SDL C/Java version mismatch」。
+
+许可证（zlib，来自上游仓库根目录 LICENSE.txt，原文照录）：
+
+  Copyright (C) 1997-2026 Sam Lantinga <slouken@libsdl.org>
+
+  This software is provided 'as-is', without any express or implied
+  warranty.  In no event will the authors be held liable for any damages
+  arising from the use of this software.
+
+  Permission is granted to anyone to use this software for any purpose,
+  including commercial applications, and to alter it and redistribute it
+  freely, subject to the following restrictions:
+
+  1. The origin of this software must not be misrepresented; you must not
+     claim that you wrote the original software. If you use this software
+     in a product, an acknowledgment in the product documentation would be
+     appreciated but is not required.
+  2. Altered source versions must be plainly marked as such, and must not be
+     misrepresented as being the original software.
+  3. This notice may not be removed or altered from any source distribution.
+
+本仓库（Aurora Launcher）整体为 MIT，与本文件所载的 zlib 许可并存分发；上游 SDL 的版权与
+许可声明按上面第 3 条保留在此处。

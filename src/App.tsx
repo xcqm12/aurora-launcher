@@ -1803,8 +1803,9 @@ function RuntimeGuide({ onNotice }: { onNotice: (text: string) => void }) {
         进程内起 JVM 与渲染 Surface 已在两台真机各自跑通——32 位 Redmi 9A（PowerVR Rogue GE8320）与纯 64 位的
         25102RKBEC（Adreno 840），都是 OpenGL ES 3.2、三帧全部上屏。
         实例上的「进程内启动」把 <b>真 classpath → URLClassLoader → Minecraft 的 main</b> 这条链接上了，
-        分阶段结论写进该实例的日志；卡点不在 Rust 侧，而是 LWJGL 没有安卓原生库、也没有桌面 GL 3.3，
-        所以现在真要玩游戏仍要把 <b>.mrpack</b> 交给手机上的运行层。
+        分阶段结论写进该实例的日志；卡点不在 Rust 侧，而在原生库那一层——Mojang 只发 glibc 的
+        <code>.so</code>，所以启动器自带 bionic 组件包并在建 JVM 之前逐颗预检，加上测试机只有 OpenGL ES
+        而无桌面 GL 3.3，所以现在真要玩游戏仍要把 <b>.mrpack</b> 交给手机上的运行层。
         <br />
         <b>FCL</b> —— 界面最接近桌面端，GPL，有 32 位包，Redmi 9A 这类机器可用。
         <br />

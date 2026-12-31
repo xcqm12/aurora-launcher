@@ -30,23 +30,45 @@ pub(crate) struct BootAttempt {
 #[cfg(target_os = "android")]
 static RESULT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
+/// 结论落盘的位置。`main` 跑起来之后游戏一退出，`System.exit` 会把整个启动器进程一起带走
+/// ——这是进程内起 JVM 的固有代价——内存里那条 RESULT 也就跟着没了，下次打开启动器只能显示
+/// 「没有结论」。所以除了内存，还写进运行层目录，重开进程后读得回来。
 #[cfg(target_os = "android")]
-fn set_result(text: &str) {
+fn result_file(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
+    crate::android_runtime::runtime_root(app)
+        .ok()
+        .map(|root| root.join("boot-result.txt"))
+}
+
+#[cfg(target_os = "android")]
+fn set_result(text: &str, file: Option<&std::path::Path>) {
     *RESULT
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = text.to_string();
+    // release 包不可调试，logcat 是唯一能当场看到结论的地方；落盘那份是给下一次进程看的。
+    println!("[aurora-boot] Surface 线程结论：{text}");
+    if let Some(path) = file {
+        let _ = std::fs::write(path, text.as_bytes());
+    }
 }
 
 #[cfg(target_os = "android")]
-pub(crate) fn last_result() -> String {
-    RESULT
+pub(crate) fn last_result(app: &tauri::AppHandle) -> String {
+    let mem = RESULT
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone()
+        .clone();
+    if !mem.is_empty() {
+        return mem;
+    }
+    match result_file(app) {
+        Some(path) => std::fs::read_to_string(path).unwrap_or_default(),
+        None => String::new(),
+    }
 }
 
 #[cfg(not(target_os = "android"))]
-pub(crate) fn last_result() -> String {
+pub(crate) fn last_result(_app: &tauri::AppHandle) -> String {
     String::new()
 }
 
@@ -59,7 +81,7 @@ pub(crate) fn attempt(
 ) -> BootAttempt {
     let mut out = BootAttempt::default();
     #[cfg(target_os = "android")]
-    set_result("");
+    set_result("", result_file(app).as_deref());
     out.stage = "计划".into();
     let plan = match crate::launch::plan_android(ctx) {
         Ok(plan) => plan,
@@ -204,6 +226,7 @@ fn boot_android(
     };
     let main_class = plan.main_class.clone();
     let args = plan.game_args.clone();
+    let result_path = result_file(app);
     out.stage = "已排队".into();
     out.message = format!(
         "已排队：classpath {} 条（缺 {} 个库）、游戏参数 {} 个、mainClass {}{}{}。Surface 就绪后自动执行，分阶段结论几秒后写进这个实例的日志。",
@@ -216,7 +239,7 @@ fn boot_android(
     );
     match crate::android_gl::boot_on_surface(move || {
         let text = boot_body(vm, &classpath, &main_class, &args, &sys_props);
-        set_result(&text);
+        set_result(&text, result_path.as_deref());
         text
     }) {
         Ok(text) => {

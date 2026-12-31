@@ -298,6 +298,21 @@ pub fn resolve(profile: &Profile, roots: &[PathBuf], abi: &str) -> Resolution {
             None => missing.push(name),
         }
     }
+    // 音频与 GL 档位正交：MC 只认 `org.lwjgl.openal.libname` 这一处，bionic 那份目前只有
+    // Termux 的 openal-soft 提供（实测 soname `libopenal.so`，DT_NEEDED 里还挂着
+    // `libc++_shared.so`，缺它 dlopen 直接失败）。找到就下发，找不到就不写这个属性——
+    // 让 LWJGL 回落到自己的加载器，至少报错信息是它原本的，不是我们指的一条死路。
+    // 它不进 `missing`：没声音是可用的降级，不该把整档判成不可用。
+    if let Some(h) = locate("lib/libopenal.so", roots, abi).1 {
+        if hit_root.is_none() {
+            hit_root = Some(h.root.clone());
+        }
+        found.push(("libopenal.so".to_string(), h.path.to_string_lossy().to_string()));
+        props.push((
+            "org.lwjgl.openal.libname".to_string(),
+            h.path.to_string_lossy().to_string(),
+        ));
+    }
     let root = hit_root
         .or_else(|| roots.first().cloned())
         .unwrap_or_else(|| PathBuf::from("/"));
@@ -469,6 +484,43 @@ mod tests {
                 .any(|m| m.ends_with("libEGL_mesa.so") && !m.contains("libGL.so")),
             "缺的应该是 mesa 那几项，实际 {:?}",
             out.missing
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// 音频与 GL 档位正交：有 bionic openal 就下发 `org.lwjgl.openal.libname`，
+    /// 没有时既不写属性、也不把它算进「缺项」——没声音是可用的降级，不该拖垮整档。
+    #[test]
+    fn openal_is_wired_when_present_and_never_blocks_a_tier() {
+        let root = temp("renderer-openal");
+        fake_prefix(
+            &root,
+            &[
+                "lib/libGL.so",
+                "lib/libGLdispatch.so",
+                "lib/libGLX.so",
+                "lib/libEGL.so",
+                "lib/libEGL_mesa.so",
+                "lib/dri/zink_dri.so",
+                "share/glvnd/egl_vendor.d/50_mesa.json",
+            ],
+        );
+        let profile = PROFILES.iter().find(|p| p.id == "zink").unwrap();
+        let out = resolve(profile, &[root.clone()], "aarch64");
+        assert!(out.usable, "满配 zink 不该被音频缺项拖垮：{:?}", out.missing);
+        assert!(
+            !out.props.iter().any(|(k, _)| k == "org.lwjgl.openal.libname"),
+            "没有 libopenal.so 时不能凭空指一条路径"
+        );
+
+        fake_prefix(&root, &["lib/libopenal.so"]);
+        let out = resolve(profile, &[root.clone()], "aarch64");
+        assert_eq!(
+            out.props
+                .iter()
+                .find(|(k, _)| k == "org.lwjgl.openal.libname")
+                .map(|(_, v)| v.as_str()),
+            Some(joined(&root, "lib/libopenal.so").as_str()),
         );
         std::fs::remove_dir_all(&root).ok();
     }

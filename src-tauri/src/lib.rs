@@ -6553,7 +6553,7 @@ async fn android_launch_in_process(
     }
     let mut chain = String::new();
     for _ in 0..30 {
-        chain = android_boot::last_result();
+        chain = android_boot::last_result(app);
         if !chain.is_empty() {
             break;
         }

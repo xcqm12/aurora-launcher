@@ -65,6 +65,10 @@ const MRPACK_MIMES: [&str; 3] = [
 #[cfg(target_os = "android")]
 const SHARED_SUBDIR: &str = "Download/Aurora/";
 
+/// 写共享目录时的分块大小：够摊薄 JNI 往返，又不会让一次交接占住几百 MB 堆。
+#[cfg(target_os = "android")]
+const WRITE_CHUNK: usize = 512 * 1024;
+
 /// 交接的两条出路：系统里有人认领，或者根本没有运行层。
 ///
 /// `note` 带的是探测本身失败的原因——探测不出来时我们照样弹选择器（不能反过来弄丢交接），
@@ -417,17 +421,21 @@ fn save_to_downloads(
         return Err("openOutputStream 返回空流".into());
     }
 
-    let bytes = std::fs::read(path).map_err(|e| format!("读整合包失败：{e}"))?;
-    let mut written = 0usize;
-    while written < bytes.len() {
-        let end = (written + 512 * 1024).min(bytes.len());
-        let chunk = j!(env, env.byte_array_from_slice(&bytes[written..end]), "构造写入块");
+    // 分块读，不把整包读进内存：几百 MB 的整合包在 8 GB 内存的手机上，`fs::read` 一把梭
+    // 会在 GC 之前先把 Java 堆和 RSS 一起顶爆，表现为点完「交给手机运行层」直接没反应。
+    let mut file = std::fs::File::open(path).map_err(|e| format!("打开整合包失败：{e}"))?;
+    let mut slab = vec![0u8; WRITE_CHUNK];
+    loop {
+        let n = std::io::Read::read(&mut file, &mut slab).map_err(|e| format!("读整合包失败：{e}"))?;
+        if n == 0 {
+            break;
+        }
+        let chunk = j!(env, env.byte_array_from_slice(&slab[..n]), "构造写入块");
         j!(
             env,
             env.call_method(&out, "write", "([B)V", &[JValue::Object(chunk.as_ref())]),
-            "FileOutputStream.write"
+            "OutputStream.write"
         );
-        written = end;
     }
     j!(env, env.call_method(&out, "close", "()V", &[]), "关闭输出流");
     Ok(())

@@ -822,7 +822,7 @@ graph LR
 | Redmi 9A | armeabi-v7a | PowerVR Rogue GE8320 | 三帧全部上屏，OpenGL ES 3.2 |
 | 25102RKBEC（Android 17，`abilist32` 为空） | arm64-v8a | Adreno (TM) 840 | `EGL 1.5 · OpenGL ES 3.2 V@0842.44.1 (GIT@c68cddd35e, I5623c5269d, 1785403797) (Date:07/30/26) · Adreno (TM) 840 · 输出 2608x1200 · 扩展 128 个 · 已上屏 3/3 帧` |
 
-64 位那次装机先按 `md5sum` 核对设备上的 `base.apk` 与本地出货包逐字节相同（`93e524ca678c7ba73732ca6c62637b0b`），
+64 位那次装机先按 `md5sum` 核对设备上的 `base.apk` 与本地出货包逐字节相同（`c208d59b61d30ea4db21d0ad655e81d2`），
 不是只比 `versionCode`——APK 一直是 `versionCode=7005` / `versionName=0.7.5`，四段小版本进不了 Tauri 的 semver，
 所以认包只能认哈希。HyperOS 还有一道闸门：`adb install -r -t` 会回
 `INSTALL_FAILED_USER_RESTRICTED: Install canceled by user`，光开「USB 安装」不够，
@@ -860,6 +860,108 @@ LGPL 边界按「独立组件、动态取用、可替换」执行，不链进 `l
 原版安装入口的缺失也是这台 64 位机测出来的：「安装包 → Minecraft」档只有「创建原版实例」，没有任何下载入口，
 所以进程内启动一定停在版本 JSON 预检。补法见
 [安装管线总览与公共能力](../加载器自动安装/安装管线总览与公共能力.md) 的 `loader == "vanilla"` 一节。
+
+## 窗口层自研设计（SDL 路线的量与不量）
+
+「赌 SDL」这个判断要成立，得先承认它的前提是错的。这一轮把前提逐条量了一遍：
+
+**「Mojang 自带 bionic SDL」不成立。** MC 26.4.1 的版本 JSON 里 `lwjgl-glfw` 出现 0 次、
+`org.lwjgl:lwjgl-sdl:3.4.3-mojang` 出现 6 次——窗口后端确实换家了。但它的 natives 只有
+`linux` / `macos` / `macos-arm64` / `windows` / `windows-arm64` 五个 classifier；
+`libraries.minecraft.net` 上 `lwjgl-sdl-3.4.3-mojang-natives-android-arm64-v8a.jar` 回 **404**，
+Maven Central 的 `org.lwjgl:lwjgl-sdl` 最早只到 **3.4.0**（没有 3.3.0），同样没有 android 分类器；
+26.4.1 客户端 jar 的 35,199 个条目里 `android` 命名的有 0 个，内嵌 `version.json`（427 B）也不提 android。
+所以窗口层不是 Mojang 已经替我们填好的坑，**它仍然是我们的活**。
+
+**「Termux 有现成 bionic SDL」也不成立。** termux-main 索引（3,087 条）里既没有 sdl 也没有 glfw；
+termux-x11 仓库（1,208 条）有 `sdl2 2.32.10` / `sdl3 3.4.22` / `glfw 3.5.1-4`，但那是给 X11/Wayland 用的：
+索引里这三个包的 `Depends` 直接挂着 libx11、libxcursor、libwayland、libdecor、libxkbcommon、libxss、pulseaudio；
+它的 `libSDL2.so` 里 `Java_org_libsdl_app*` 导出 0 个，DT_NEEDED 同样满是 libX11、libwayland-*、libdecor、
+libxkbcommon、libiconv——**Android video backend 根本没编进去**。
+
+**自建是通的，而且已经通了。** SDL 3.4.22 用本机 NDK + cmake 3.22.1 + Ninja 一次编过
+（`-DCMAKE_ANDROID_ARCH_ABI=arm64-v8a -DANDROID_PLATFORM=android-24`），它自报
+`Video drivers: android dummy offscreen`——android 后端在里面。产物 soname `libSDL3.so`，
+DT_NEEDED 全是 bionic/系统库。对着 MC 实际带的那份 `lwjgl-sdl-3.4.3-mojang.jar` 里
+48 个 `*$Functions.class` 提取出的 **1,047 个 dlsym 名**（去重，`_REAL` 结尾 0 个）比一遍：
+命中 99.81%，缺的只有 `SDL_RegisterApp` / `SDL_UnregisterApp`——那是 SDL2 的 Windows 专有函数，
+**任何 SDL3 都没有**。也就是说符号闭包实际是满的，`CreateWindow` / `GL_CreateContext` /
+`GL_SwapWindow` / `PollEvent` 这些逐个确认在闭包内。
+
+**JNI 绑定不是名字解析，是 `RegisterNatives`。** 这一点最容易搞错：SDL3 的
+`src/dynapi/SDL_dynapi.sym:1275` 是 `local: *;`，全文没有 `Java_`，所以编出来的 `.so` 里
+`Java_org_libsdl_app_*` 导出是 0——**但这不妨碍绑定**。真正的入口是
+`src/core/android/SDL_android.c:578 JNI_OnLoad`，它对五个类调 `register_methods()` →
+`RegisterNatives`：`SDLActivity`、`SDLInputConnection`、`SDLAudioManager`、`SDLControllerManager`、
+`HIDDeviceManager`。两个直接后果：
+
+1. `JNI_OnLoad` 必须由 ART 调起来。Rust 侧裸 `dlopen` **不会**触发它，所以 libSDL3 要么从 Java
+   侧 `System.loadLibrary` 加载，要么 dlopen 之后自己 `dlsym("JNI_OnLoad")` 调一次（它是导出的）。
+2. `register_methods` 的类名是写死的字符串 `"org/libsdl/app/SDLActivity"`，而 `SDL_JAVA_PREFIX`
+   （`SDL_android.c:49`）是个不可从构建系统覆盖的普通 `#define`。所以我们的 Java 胶水要么就留在
+   `org.libsdl.app` 包名，要么改这两处——改自己构建的 SDL 是 zlib 允许的，但必须记进
+   `THIRD-PARTY-NOTICES.md`。
+
+**Surface 是「拉」模型，不是「塞」。** `SDL_android.c:1705 Android_JNI_GetNativeWindow()` →
+`:1711 CallStaticObjectMethod(mActivityClass, midGetNativeSurface)` → `:1713 ANativeWindow_fromSurface`；
+`mActivityClass` 在 `nativeSetupJNI`（`:619`）里 `:660 NewGlobalRef(cls)` 赋值、`:669` 绑上
+`getNativeSurface`。全库只有这一个 getter，调用点在 `SDL_androidwindow.c:72` 与 `SDL_android.c:1269`，
+而 `Android_VideoInit`（`SDL_androidvideo.c:163`）不碰 surface。注意 `nativeInit` / `nativeSetSurface`
+这两个名字在 SDL3 源码里各 0 命中——那是 SDL2 的接口，别照 SDL2 的教程做。
+所以要给 SDL 的是**一个带静态 `getNativeSurface()` 的 Activity 类**，不是往它里面塞 window 指针。
+
+**输入桥为什么跟着一起解决。** `MinecraftActivity.kt` 现在只交了 Surface，`onTouchEvent` 一个字都没有。
+走 SDL 之后这块不用自己写：`org.libsdl.app` 的胶水负责把 touch / key / IME 灌进 SDL 事件队列，
+LWJGL 的 `org.lwjgl.sdl` 再翻成 MC 认的鼠标键盘事件。这是选 SDL 而不是自制 bionic `libglfw.so`
+的真正理由——不是为了少编一个库，是为了把输入桥一起拿掉。
+
+**但胶水不是三行，量出来的数是 67 + 41 + 6,152。** 这一节要给的是决策依据，所以把 SDL 3.4.22 源码里
+的契约数清楚：`register_methods` 要注册的原生方法共 **67 个**（`SDLActivity` 44、`SDLControllerManager` 10、
+`HIDDeviceManager` 8 —— 那张表在 `src/hidapi/android/hid.h:33` 声明为 `HIDDeviceManager_tab[8]` ——
+`SDLInputConnection` 2、`SDLAudioManager` 3），这正好等于我们之前给 `SDL_dynapi.sym` 补导出时数到的
+67 个 `Java_org_libsdl_app_*`，两头对得上。另一半更容易被低估：`nativeSetupJNI` 拿到
+`mActivityClass` 之后要 `GetStaticMethodID` **41 个静态方法**——`clipboardGetText`、`getContext`、
+`getNativeSurface`、`initTouch`、`setOrientation`、`showTextInput`、`openFileDescriptor` 等等，
+缺一个就是拿到 `null` mid，等到运行时才炸。承载这些东西的是上游那 12 个 `.java`，**6,152 行**
+（`SDLActivity.java` 一个文件 2,240 行，`SDLControllerManager.java` 1,045 行）。
+`register_methods`（`:568`）在 `FindClass` 失败时只打日志然后 `return`，`JNI_OnLoad` 照样回
+`JNI_VERSION_1_4`，所以**少类不会当场报错**——它把坑推到后面，这也是别指望「先塞个空 Activity 试试」的原因。
+结论：走 SDL 的净账是「我们编的一个 `.so` + 上游 zlib 的整个 `org.libsdl.app` 包」，
+而 `MinecraftActivity` 得变成 SDL 那个 Activity（`mSurface` 由它建），不是继续在我们自己的 SurfaceView 旁边加垫片。
+
+**音频是独立的小活，已经量完。** Termux `openal-soft 1.25.2-3`（aarch64，728,624 B）实测 soname
+`libopenal.so`，DT_NEEDED 里挂着 `libc++_shared.so`——**不给它 libc++_shared 就 dlopen 失败**，
+这是最容易漏的一项。`resolve()` 现在会在找得到 `lib/libopenal.so` 时下发
+`-Dorg.lwjgl.openal.libname=<绝对路径>`，找不到就不写这个属性，也不把它算进档位的「缺项」：
+没声音是可用的降级，不该把整档判成不可用（用例 `openal_is_wired_when_present_and_never_blocks_a_tier`）。
+
+**生命周期：结论必须活过进程。** 真机读数：`[aurora-boot]` 报「已排队…运行时满足版本要求的 Java 25」之后
+1.5 秒，`ActivityManager: Process com.aurora.launcher (pid 5680) has died: fg TOP`，
+`isCrashing=false`、无 `Fatal signal`——是 `main` 跑完（或游戏自己 exit）把整个进程带走，不是崩溃。
+`RESULT` 是进程内静态量，进程一没，下次打开启动器只能显示「没有结论」。所以 `set_result` 现在
+除了写内存，还打一行 stdout（release 包不可调试，logcat 是唯一现场）并把结论落进
+`<运行层目录>/boot-result.txt`，`last_result(app)` 内存为空时回读文件。
+
+## 纯自研线与衍生产品不混用
+
+界线按**产物来源**判，不按「许可证名字」判，一句话：**上游项目自己改过或重打包的东西一律不进自研线**。
+
+- 自研线（`aurora-launcher-android`，MIT）只用三类东西：① 我们自己从 SDL 官方源码构建的
+  `libSDL3.so`（zlib，改动逐条记档）；② SDL 官方 `android-project` 里那份原始
+  `org.libsdl.app` Java 胶水（文件头就是 `Licensed under the zlib license`，署名即可）；
+  ③ 作为**运行时组件包**按需下载的 bionic 上游包（mesa / libglvnd / openal-soft / Vulkan ICD），
+  它们不链进 `libaurora_launcher_lib.so`，用户可随时替换或删除。
+- 衍生线（`aurora-launcher-android-gpl3`）承接别人做好的成品：Amethyst 的 `SDL-release.aar`
+  （实测含 arm64 `libSDL3.so` 2,040,128 B、armv7 1,310,804 B，只导出 `JNI_OnLoad`、
+  `Java_org_libsdl_app*` 为 0）、`lwjgl-3.4.1-natives-release.aar`、`openal-soft-release.aar`、
+  `angle-release.aar`、`kopper-zink-release.aar`，以及 FCL 的窗口层
+  （`org/lwjgl/glfw/CallbackBridge.java` 22,652 B、`native_hooks/sdl_hook.c`）。
+- 一个必须看清的坑：Amethyst 树里 `org/libsdl/app/SDLSurface.java` 的文件头写着 zlib，
+  内容却 `import static org.lwjgl.glfw.CallbackBridge.windowWidth`——**它已经被改成耦合自己的
+  GPL 窗口层了**。看文件头判断许可会误判，得看内容。自研线要这份胶水就只能取 SDL 上游原始版本。
+
+顺带一句：`gl4es` 是 GPL，所以档位表里那一格在自研线上永远只能显示「需要外部提供」，
+不能因为我们能下载它就说它是自研能力。
 
 ## 结论
 

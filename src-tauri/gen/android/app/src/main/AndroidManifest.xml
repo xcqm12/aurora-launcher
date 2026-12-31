@@ -48,10 +48,14 @@
         </activity>
 
         <!-- 进程内渲染探测页：只由本 App 自己 startActivity，不对外暴露。
-             configChanges 里带 orientation/screenSize，转屏不会重建 Surface。 -->
+             configChanges 里带 orientation/screenSize，转屏不会重建 Surface。
+             launchMode=singleTask：渲染线程与进程内 JVM 都是全局单例，连点两次「进程内启动」
+             若叠出第二个实例，第二个 Surface 会抢不到任务槽（PENDING 只有一个槽），
+             游戏线程还留在第一个实例上——所以这里只允许一个页面存在。 -->
         <activity
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode"
             android:exported="false"
+            android:launchMode="singleTask"
             android:name=".MinecraftActivity"
             android:screenOrientation="sensorLandscape" />
 

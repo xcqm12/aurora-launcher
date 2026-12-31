@@ -401,7 +401,10 @@ pub(crate) fn installed_java_home(
     }
     .or_else(|| list.last());
     let Some((_major, java_home)) = picked else {
-        return Err("还没装自带运行层，先在 ANDROID RUNTIME 卡片点「安装运行层」".to_string());
+        // 按钮在实例管理页的手机兼容档里，不在实例卡片上——写错位置等于把人支走。
+        return Err(
+            "还没装自带运行层，先到该实例的「实例管理 → 手机兼容」点「安装运行层」".to_string(),
+        );
     };
     // 不够用时也返回最大那份，不硬拦：拿 Java 21 试 26.4.1 报出来的
     // UnsupportedClassVersionError 是有效信息，比在这一步就退出更容易定位。

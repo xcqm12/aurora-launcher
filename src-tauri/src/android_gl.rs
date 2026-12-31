@@ -669,7 +669,17 @@ pub(crate) fn boot_on_surface<F>(job: F) -> Result<String, String>
 where
     F: FnOnce() -> String + Send + 'static,
 {
-    *PENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Box::new(job));
+    // 队列只有一个槽：连着点两次「进程内启动」时，后一次会静默顶掉前一次，
+    // 用户看到的却是「已打开」——所以宁可当场说清楚，也别让活儿凭空消失。
+    let mut slot = PENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if slot.is_some() {
+        return Err(
+            "上一次进程内启动还排在 Surface 线程上没跑完，先等它出结论（或回渲染页点「渲染自测」清队列）"
+                .to_string(),
+        );
+    }
+    *slot = Some(Box::new(job));
+    drop(slot);
     if let Err(error) = launch_activity() {
         clear_pending();
         return Err(error);

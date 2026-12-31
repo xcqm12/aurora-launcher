@@ -363,12 +363,93 @@ unsafe extern "C" fn witness(sig: c_int, info: *const libc::siginfo_t, uctx: *mu
     chain(sig, info, uctx);
 }
 
+/// 寄存器结构按架构不同：aarch64 的 `uc_mcontext` 是 `mcontext_t`（`regs[31] / sp / pc / pstate`），
+/// armv7 的是 `sigcontext`（`arm_r0..arm_r10 / arm_fp / arm_ip / arm_sp / arm_lr / arm_pc / arm_cpsr`）。
+/// 两种字长读的是不同结构体的不同字段，所以只有「取寄存器」这一层分架构写，
+/// 后面的 maps 还原、指令窗口、栈扫描全都共用——那部分才是这条通道的主要价值。
+#[cfg(target_arch = "aarch64")]
+type Mc = libc::mcontext_t;
+#[cfg(target_arch = "arm")]
+type Mc = libc::sigcontext;
+
+/// pc / lr / sp / fp / 状态寄存器，按顺序返回。
+#[cfg(target_arch = "aarch64")]
+unsafe fn snapshot(mc: &Mc) -> (u64, u64, u64, u64, u64) {
+    (
+        mc.pc as u64,
+        mc.regs[30] as u64,
+        mc.sp as u64,
+        mc.regs[29] as u64,
+        mc.pstate as u64,
+    )
+}
+#[cfg(target_arch = "arm")]
+unsafe fn snapshot(mc: &Mc) -> (u64, u64, u64, u64, u64) {
+    (
+        mc.arm_pc as u64,
+        mc.arm_lr as u64,
+        mc.arm_sp as u64,
+        mc.arm_fp as u64,
+        mc.arm_cpsr as u64,
+    )
+}
+
+/// 通用寄存器（含 fp/ip），外加它们的架构前缀，`b"x"` / `b"r"`。sp/lr/pc 已经单独成行，
+/// 这里不重复——aarch64 的 `regs[29]/[30]/[31]` 就是 fp/sp/lr，与下面取到的值同源。
+#[cfg(target_arch = "aarch64")]
+unsafe fn gprs(mc: &Mc) -> (&'static [u8], [u64; 29]) {
+    let mut out = [0u64; 29];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = mc.regs[i] as u64;
+    }
+    (b"x", out)
+}
+#[cfg(target_arch = "arm")]
+unsafe fn gprs(mc: &Mc) -> (&'static [u8], [u64; 13]) {
+    (
+        b"r",
+        [
+            mc.arm_r0 as u64,
+            mc.arm_r1 as u64,
+            mc.arm_r2 as u64,
+            mc.arm_r3 as u64,
+            mc.arm_r4 as u64,
+            mc.arm_r5 as u64,
+            mc.arm_r6 as u64,
+            mc.arm_r7 as u64,
+            mc.arm_r8 as u64,
+            mc.arm_r9 as u64,
+            mc.arm_r10 as u64,
+            mc.arm_fp as u64,
+            mc.arm_ip as u64,
+        ],
+    )
+}
+
+/// 一个指针占几字节、帧记录要求什么对齐。ARM 的 AAPCS 帧指针是 8 字节对齐、
+/// 帧记录是 `[前一个 fp, 返回地址]` 两个 4 字节字；aarch64 是 16 对齐、两个 8 字节字。
+#[cfg(target_arch = "aarch64")]
+const WORD: u64 = 8;
+#[cfg(target_arch = "arm")]
+const WORD: u64 = 4;
+#[cfg(target_arch = "aarch64")]
+const FP_ALIGN: u64 = 16;
+#[cfg(target_arch = "arm")]
+const FP_ALIGN: u64 = 8;
+
+/// 按架构取一个字宽的指针。
+#[cfg(target_arch = "aarch64")]
+unsafe fn read_word(addr: u64) -> Option<u64> {
+    read_u64(addr)
+}
+#[cfg(target_arch = "arm")]
+unsafe fn read_word(addr: u64) -> Option<u64> {
+    read_u32(addr)
+}
+
 unsafe fn report(b: &mut Buf, uc: *const libc::ucontext_t, si: u64) {
     let mc = &(*uc).uc_mcontext;
-    let pc = mc.pc as u64;
-    let lr = mc.regs[30] as u64;
-    let sp = mc.sp as u64;
-    let fp = mc.regs[29] as u64;
+    let (pc, lr, sp, fp, status) = snapshot(mc);
     b.t("[aurora-crash] 寄存器 pc=")
         .hex(pc)
         .t(" lr=")
@@ -377,8 +458,8 @@ unsafe fn report(b: &mut Buf, uc: *const libc::ucontext_t, si: u64) {
         .hex(sp)
         .t(" fp=")
         .hex(fp)
-        .t(" pstate=")
-        .hex(mc.pstate as u64);
+        .t(" 状态=")
+        .hex(status);
     b.emit();
     regs_all(b, mc);
     let (stored, parsed) = load_maps();
@@ -410,15 +491,18 @@ unsafe fn report(b: &mut Buf, uc: *const libc::ucontext_t, si: u64) {
     stack_scan(b, sp);
 }
 
-/// x0..x30 原样报一遍。`si_addr=0xc` 这种「空基址 + 小偏移」要看的就一件事：
-/// 哪个寄存器是 0——那条 `ldr x?, [x0, #12]` 的基址寄存器总在这三十个里。
-unsafe fn regs_all(b: &mut Buf, mc: &libc::mcontext_t) {
+/// 通用寄存器原样报一遍。`si_addr=0xc` 这种「空基址 + 小偏移」要看的就一件事：
+/// 哪个寄存器是 0——那条 `ldr x?, [x0, #12]`（armv7 上是 `ldr r?, [r0, #12]`）的基址寄存器
+/// 总在这批里。aarch64 报 x0..x28，armv7 报 r0..r10 + fp + ip。
+unsafe fn regs_all(b: &mut Buf, mc: &Mc) {
+    let (prefix, regs) = gprs(mc);
+    let n = regs.len();
     let mut i = 0usize;
-    while i < 31 {
-        let hi = (i + 8).min(31);
-        b.t("[aurora-crash] x").dec(i as u64).t("..x").dec((hi - 1) as u64).t(":");
+    while i < n {
+        let hi = (i + 8).min(n);
+        b.t("[aurora-crash] ").txt(prefix).dec(i as u64).t("..").txt(prefix).dec((hi - 1) as u64).t(":");
         for k in i..hi {
-            b.txt(b" ").hex(mc.regs[k] as u64);
+            b.txt(b" ").hex(regs[k]);
         }
         b.emit();
         i = hi;
@@ -426,7 +510,8 @@ unsafe fn regs_all(b: &mut Buf, mc: &libc::mcontext_t) {
 }
 
 /// pc 前后各 16 条指令的原始字。离线还原：
-/// `llvm-objdump -D -b binary -m aarch64 --adjust-vma=<首字地址> <dump>`。
+/// `llvm-objdump -D -b binary -m aarch64 --adjust-vma=<首字地址> <dump>`；
+/// armv7 上多数库是 Thumb 码，得换 `-m thumb --adjust-vma=<首字地址|1>` 才对得上。
 /// 只在这段窗口完整地落在同一条可执行映射里时才读，越界读就是处理函数里的二次崩溃。
 unsafe fn code_words(b: &mut Buf, pc: u64) {
     let half = (CODE_WORDS as u64 / 2) * 4;
@@ -513,20 +598,21 @@ fn map_name(m: &'static Map) -> &'static [u8] {
     }
 }
 
-/// x29 帧指针链。release 编出来的东西不一定留帧指针，走不动就停——宁可少报也不猜。
+/// 帧指针链。aarch64 靠 x29、armv7 靠 fp，帧记录都是 `[前一个帧指针, 返回地址]`，
+/// 只差一个词宽。release 编出来的东西不一定留帧指针，走不动就停——宁可少报也不猜。
 unsafe fn fp_chain(b: &mut Buf, mut fp: u64) {
     b.t("[aurora-crash] 帧指针链（没留帧指针就停在 #0）");
     b.emit();
     for k in 1..10u32 {
-        if fp & 15 != 0 || fp < 4096 {
+        if fp & (FP_ALIGN - 1) != 0 || fp < 4096 {
             return;
         }
-        // 帧记录要在可读映射里而且装得下两条 u64；踩到别人释放掉的栈就是二次崩溃。
+        // 帧记录要在可读映射里而且装得下两个字；踩到别人释放掉的栈就是二次崩溃。
         match lookup(fp) {
-            Some(m) if !m.exec && m.end - fp >= 16 => {}
+            Some(m) if !m.exec && m.end - fp >= 2 * WORD => {}
             _ => return,
         }
-        let ret = match read_u64(fp + 8) {
+        let ret = match read_word(fp + WORD) {
             Some(v) => v,
             None => return,
         };
@@ -536,7 +622,7 @@ unsafe fn fp_chain(b: &mut Buf, mut fp: u64) {
         }
         b.t("[aurora-crash] #").dec(u64::from(k)).t(" ");
         map_line(b, ret);
-        let next = match read_u64(fp) {
+        let next = match read_word(fp) {
             Some(v) => v,
             None => return,
         };
@@ -547,15 +633,17 @@ unsafe fn fp_chain(b: &mut Buf, mut fp: u64) {
     }
 }
 
-/// x0..x28 里凡是落在可执行映射里的值：帧链断了的时候，这是唯一还能指认调用者的寄存器证据。
-unsafe fn regs_in_code(b: &mut Buf, mc: &libc::mcontext_t) {
+/// 通用寄存器里凡是落在可执行映射里的值：帧链断了的时候，这是唯一还能指认调用者的寄存器证据。
+unsafe fn regs_in_code(b: &mut Buf, mc: &Mc) {
+    let (prefix, regs) = gprs(mc);
     let mut hits = 0u32;
-    b.t("[aurora-crash] 寄存器里的代码地址（x<n>=<段内偏移>@<库>）：");
-    for (i, r) in mc.regs.iter().enumerate().take(29) {
-        let v = *r as u64;
+    b.t("[aurora-crash] 寄存器里的代码地址（");
+    b.txt(prefix).t("<n>=<段内偏移>@<库>）：");
+    for (i, v) in regs.iter().enumerate() {
+        let v = *v;
         if let Some(m) = lookup(v) {
             if m.exec {
-                b.t(" x").dec(i as u64).t("=").hex(v - m.start).t("@");
+                b.t(" ").txt(prefix).dec(i as u64).t("=").hex(v - m.start).t("@");
                 b.txt(map_name(m));
                 hits += 1;
                 if hits >= 8 {
@@ -580,7 +668,7 @@ unsafe fn stack_scan(b: &mut Buf, sp: u64) {
             return;
         }
     };
-    let mut a = sp & !7;
+    let mut a = sp & !(WORD - 1);
     let stop = m.end.min(a + SCAN_BYTES);
     b.t("[aurora-crash] 栈扫描 ")
         .hex(a)
@@ -591,8 +679,8 @@ unsafe fn stack_scan(b: &mut Buf, sp: u64) {
         .t(" 个）");
     b.emit();
     let mut hits = 0u32;
-    while a + 8 <= stop && hits < SCAN_HITS {
-        if let Some(v) = read_u64(a) {
+    while a + WORD <= stop && hits < SCAN_HITS {
+        if let Some(v) = read_word(a) {
             let code = match lookup(v) {
                 Some(m) => m.exec,
                 None => false,
@@ -603,7 +691,7 @@ unsafe fn stack_scan(b: &mut Buf, sp: u64) {
                 hits += 1;
             }
         }
-        a += 8;
+        a += WORD;
     }
     if hits == 0 {
         b.t("[aurora-crash] 栈上没找到任何可执行地址");
@@ -612,12 +700,21 @@ unsafe fn stack_scan(b: &mut Buf, sp: u64) {
 }
 
 /// 直接指针读。调用方已经用 `lookup` 验过范围，这里只是把「要求对齐」这件事说清楚。
+#[cfg(target_arch = "aarch64")]
 #[inline]
 unsafe fn read_u64(addr: u64) -> Option<u64> {
     if addr & 7 != 0 {
         return None;
     }
     Some(*(addr as *const u64))
+}
+#[cfg(target_arch = "arm")]
+#[inline]
+unsafe fn read_u32(addr: u64) -> Option<u64> {
+    if addr & 3 != 0 {
+        return None;
+    }
+    Some(*(addr as *const u32) as u64)
 }
 
 /// 二分查映射。`/proc/self/maps` 本身就是按起始地址升序印的、区间互不相交，所以能二分；

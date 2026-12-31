@@ -25,7 +25,10 @@
 8. [性能与风险](#性能与风险)
 9. [故障排查指南](#故障排查指南)
 10. [真机证据与路线定调](#真机证据与路线定调)
-11. [结论](#结论)
+11. [64 位真机跑到的位置（2026-12-31）](#64-位真机跑到的位置2026-12-31)
+12. [窗口层自研设计（SDL 路线的量与不量）](#窗口层自研设计sdl-路线的量与不量)
+13. [纯自研线与衍生产品不混用](#纯自研线与衍生产品不混用)
+14. [结论](#结论)
 
 ## 引言
 
@@ -127,7 +130,7 @@ graph TB
 
 ### AndroidPlan 与进程内启动前提
 
-进程内启动的第一步不是直接起 JVM，而是算出本次启动需要的完整计划。计划包含客户端 jar、classpath、缺失库列表、原生包目录、主类名、所需最低 Java 版本和真实游戏参数。它同时充当“还没装完”和“能继续走”的分水岭：
+进程内启动的第一步不是直接起 JVM，而是算出本次启动需要的完整计划。计划包含客户端 jar、classpath、缺失库列表、原生包目录、JVM 临时目录（`tmp_dir`，见「64 位真机跑到的位置」）、主类名、所需最低 Java 版本和真实游戏参数。它同时充当“还没装完”和“能继续走”的分水岭：
 
 1. 计算 plan 失败时，`BootAttempt` 停在“计划”阶段。
 2. 把客户端 jar 放在 classpath 最前面，其余 jar 跟随其后。
@@ -822,13 +825,15 @@ graph LR
 | Redmi 9A | armeabi-v7a | PowerVR Rogue GE8320 | 三帧全部上屏，OpenGL ES 3.2 |
 | 25102RKBEC（Android 17，`abilist32` 为空） | arm64-v8a | Adreno (TM) 840 | `EGL 1.5 · OpenGL ES 3.2 V@0842.44.1 (GIT@c68cddd35e, I5623c5269d, 1785403797) (Date:07/30/26) · Adreno (TM) 840 · 输出 2608x1200 · 扩展 128 个 · 已上屏 3/3 帧` |
 
-64 位那次装机先按 `md5sum` 核对设备上的 `base.apk` 与本地出货包逐字节相同（`c208d59b61d30ea4db21d0ad655e81d2`），
+64 位那次装机先按 `md5sum` 核对设备上的 `base.apk` 与本地出货包逐字节相同（`a07e2bf11bcdd2c10b21d9e06444edeb`），
 不是只比 `versionCode`——APK 一直是 `versionCode=7005` / `versionName=0.7.5`，四段小版本进不了 Tauri 的 semver，
 所以认包只能认哈希。HyperOS 还有一道闸门：`adb install -r -t` 会回
 `INSTALL_FAILED_USER_RESTRICTED: Install canceled by user`，光开「USB 安装」不够，
 `com.miui.permcenter.install.AdbInstallActivity` 那个带倒计时的「USB安装提示」必须当场点掉「继续安装」。
 
-路线在这一轮定下来，安卓线不再自研窗口层垫片，改按「壳 + 运行时组件包」：
+路线在这一轮改成**两条线并行**，而不是把自研停下：窗口层的自研继续按下一节量出来的账推进，
+衍生形态（别人的运行层成品）只进 `aurora-launcher-android-gpl3` 与可替换的运行时组件包，
+两边不混用。「壳 + 运行时组件包」这条结构本身仍然成立，因为它量的不是口味而是硬约束：
 
 ```
 Android Activity
@@ -860,6 +865,85 @@ LGPL 边界按「独立组件、动态取用、可替换」执行，不链进 `l
 原版安装入口的缺失也是这台 64 位机测出来的：「安装包 → Minecraft」档只有「创建原版实例」，没有任何下载入口，
 所以进程内启动一定停在版本 JSON 预检。补法见
 [安装管线总览与公共能力](../加载器自动安装/安装管线总览与公共能力.md) 的 `loader == "vanilla"` 一节。
+
+## 64 位真机跑到的位置（2026-12-31）
+
+「进不了游戏」在这一轮从一句感觉变成了两条能分别修掉的栈。同一台 arm64 机（25102RKBEC / Android 17）、
+同一个实例 `------1798691796`，点「进程内启动」之后 logcat 原样读回来的排队结论：
+
+```
+[aurora-boot] 【进程内启动·已排队】已排队：classpath 68 条（缺 0 个库）、游戏参数 20 个、
+mainClass net.minecraft.client.main.Main；运行时满足版本要求的 Java 25；没有能顶住 SDL 窗口层的渲染档位；
+探了 6 档：system-gles缺0项、zink缺9项、turnip缺10项、llvmpipe缺10项、angle缺3项、gl4es缺4项。
+[aurora-boot] 计划：mainClass net.minecraft.client.main.Main · 要求 Java 25 · jar 68 条（缺 0）·
+natives 可解压 0 个（缺原生包 0）· 游戏参数 20 个 · 资源 未下载 ·
+natives 目录 /data/user/0/com.aurora.launcher/instances/------1798691796/game/natives/26.4.1
+	JVM: OpenJDK 64-Bit Server VM v25.0.5.1 by Termux
+```
+
+也就是说反射调用那条链是通的：JVM 真在我们的进程里起来了，`net.minecraft.client.main.Main` 真被调到了，
+连 Minecraft 自己的 logger 都在跑（`[06:11:15] [Thread-0/WARN]`）。挡在前面的两处，栈都是原样抄回来的。
+
+**其一：LWJGL 核心的 `liblwjgl.so` 没有。** 注意这跟「没有 bionic 的 GLFW/SDL」是两件事——
+核心那颗 .so 是所有 LWJGL 绑定的地基，它一缺，MC 连"自己是跑在什么平台上"都报不出来：
+
+```
+[LWJGL] Loading JNI library: lwjgl
+	liblwjgl.so not found in org.lwjgl.librarypath=/data/user/0/com.aurora.launcher/instances/
+	------1798691796/game/natives/26.4.1
+	linux/arm64/org/lwjgl/liblwjgl.so not found in java.library.path=/data/user/0/com.aurora.launcher/
+	instances/------1798691796/game/natives/26.4.1:/system/lib64:/vendor/lib64:/system/lib64/egl
+[LWJGL] Failed to load a library. Possible solutions:
+	a) Add the directory that contains the shared library to -Djava.library.path or -Dorg.lwjgl.librarypath.
+	b) Add the JAR that contains the shared library to the classpath.
+[06:11:15] [Thread-0/WARN]: Failed to get system info for SDL Platform
+java.lang.UnsatisfiedLinkError: Failed to locate library: liblwjgl.so
+	at org.lwjgl.system.Library.loadSystem(Library.java:177)
+	at org.lwjgl.system.Library.<clinit>(Library.java:55)
+	at org.lwjgl.sdl.SDL.<clinit>(SDL.java:12)
+	at org.lwjgl.sdl.SDLPlatform$Functions.<clinit>(SDLPlatform.java:25)
+	at com.mojang.blaze3d.platform.Window.getPlatform(Window.java:145)
+	at net.minecraft.SystemReport.setDetail(SystemReport.java:107)
+	at net.minecraft.client.main.Main.main(Main.java:146)
+```
+
+`org.lwjgl.sdl.SDLPlatform` 这个包名顺带把上一节的判断钉死了：MC 26.4.1 的窗口层绑定是 **lwjgl-sdl**，
+不是 glfw——所以自研要顶上去的是 SDL3，`libglfw.so` 那条退路对这个版本已经没有意义。
+`Platform available on classpath: linux/x64` 是 LWJGL 自己按 `SharedLibraryLoader` 的 os 表回来的，
+它说明 jar 里带的只有 glibc 那份，跟"版本 JSON 没给任何库留 android 原生包"那条提示是同一个事实的两种说法。
+
+**其二：JNA 的临时目录在机上不存在。** 这条与 LWJGL 无关，是纯工程问题，也是本轮唯一当场修掉的：
+
+```
+---- Minecraft Crash Report ----
+Description: Loading JNA
+java.lang.UnsatisfiedLinkError: Failed to create temporary file for /com/sun/jna/linux-aarch64/libjnidispatch.so
+library: JNA temporary directory '/data/data/com.termux/files/usr/tmp' does not exist
+	at com.sun.jna.Native.loadNativeDispatchLibraryFromClasspath(Native.java:1126)
+	at com.sun.jna.Native.<clinit>(Native.java:231)
+	at com.mojang.blaze3d.platform.NativeLibrariesBootstrap.loadJNA(NativeLibrariesBootstrap.java:127)
+	at com.mojang.blaze3d.platform.NativeLibrariesBootstrap.loadLibraries(NativeLibrariesBootstrap.java:65)
+	at net.minecraft.client.main.Main.main(Main.java:141)
+```
+
+原因不在权限，在那颗 JVM 的**默认值**：我们打包的运行层出自 Termux 的 OpenJDK 25，它把
+`java.io.tmpdir` 建在 `/data/data/com.termux/files/usr/tmp`，而启动器的私有数据目录是
+`/data/user/0/com.aurora.launcher`，那个路径压根没被创建过，`does not exist` 是字面意思。
+修法是把它指回实例自己的目录并当场建出来——`AndroidPlan` 多带一个 `tmp_dir` 字段
+（`<game>/tmp`），`android_boot` 在算属性清单时 `create_dir_all` 之后同时下发
+`java.io.tmpdir` 与 `jna.tmpdir`，后者钉住是防 JNA 按自己的探测再挑回那个不存在的路径。
+
+改动落在 [android_boot.rs](../../../src-tauri/src/android_boot.rs) 的属性清单那一段（`sys_props`），
+**不是**桌面用的 `prepare()`。这个区分是当场踩出来的：先前误把 `-D` 加进 `prepare()`，
+桌面启动会一并跟着改临时目录，而进程内那条链根本不读 `prepare()` 的参数——
+安卓侧的 `-D` 只能走 `sys_props`，因为进程内没有命令行，只有 `JavaVMInitArgs` 和 `setProperty`。
+现有用例也补了断言：`plan.tmp_dir` 必须以 `tmp` 结尾且落在 `ctx.game_dir` 之下。
+
+修完之后剩下的就是第一处，也就是纯自研线接下来要还的账：**编一颗 bionic 的 `liblwjgl.so`**。
+LWJGL 核心是 BSD-3-Clause，与 MIT 自研线兼容，性质和 SDL 的 zlib 一样——不是别家启动器改过的成品，
+而是我们自己从上游源码为 bionic 重编的一块地基。可核验的落点是让
+`<natives>/linux/arm64/org/lwjgl/liblwjgl.so` 这条 `java.library.path` 搜索路径命中，
+或者把同名条目塞进 classpath 里的一颗 jar（LWJGL 报错文案给的两条出路就是这两条）。
 
 ## 窗口层自研设计（SDL 路线的量与不量）
 

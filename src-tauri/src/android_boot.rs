@@ -182,6 +182,16 @@ fn boot_android(
         crate::android_renderer::library_path(&plan.natives_dir, &extra_dirs),
     ));
     sys_props.push(("org.lwjgl.util.Debug".to_string(), "true".to_string()));
+    // JNA 要把自带的 `libjnidispatch.so` 解到一个可写目录，取的是 `java.io.tmpdir`。那颗
+    // Termux JVM 的默认值是 `/data/data/com.termux/files/usr/tmp`，机上没装 Termux 时这个
+    // 目录不存在，真机原样报 `JNA temporary directory '…' does not exist`，MC 的 crash
+    // report 直接写「Description: Loading JNA」然后进程死。指回实例自己的目录并当场建出来，
+    // `jna.tmpdir` 一起钉住，免得 JNA 自己探测又挑回那个不存在的路径。
+    if let Err(error) = std::fs::create_dir_all(&plan.tmp_dir) {
+        out.detail = format!("{} JVM 临时目录建不出来：{error}", out.detail);
+    }
+    sys_props.push(("java.io.tmpdir".to_string(), plan.tmp_dir.clone()));
+    sys_props.push(("jna.tmpdir".to_string(), plan.tmp_dir.clone()));
     if let Some(res) = chosen {
         sys_props.extend(res.props.iter().cloned());
     }

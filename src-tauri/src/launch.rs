@@ -1394,6 +1394,10 @@ pub(crate) struct AndroidPlan {
     /// natives 用的 os 键：android / linux / none。
     pub natives_key: String,
     pub natives_dir: String,
+    /// 进程内 JVM 的临时目录（`<game>/tmp`）。那颗 Termux JVM 把 `java.io.tmpdir` 默认成
+    /// `/data/data/com.termux/files/usr/tmp`，机上没装 Termux 时那个目录不存在，JNA 解
+    /// `libjnidispatch.so` 就直接抛 UnsatisfiedLinkError。
+    pub tmp_dir: String,
     pub game_args: Vec<String>,
     pub asset_index: String,
     pub assets_ready: bool,
@@ -1454,6 +1458,7 @@ pub(crate) fn plan_android(ctx: &LaunchContext) -> Result<AndroidPlan, String> {
             .join(&ctx.version_id)
             .display()
             .to_string(),
+        tmp_dir: ctx.game_dir.join("tmp").display().to_string(),
         ..Default::default()
     };
 
@@ -2784,6 +2789,10 @@ mod tests {
             .notes
             .iter()
             .any(|note| note.contains("android 原生包") && note.contains("bionic")));
+        // JNA 解 native 的那个临时目录必须落在实例里——进程内 JVM 的默认值是
+        // `/data/data/com.termux/files/usr/tmp`，没装 Termux 的机上它不存在。
+        assert!(plan.tmp_dir.ends_with("tmp"));
+        assert!(Path::new(&plan.tmp_dir).starts_with(&ctx.game_dir));
         assert_eq!(unpack_android_natives(&plan, &|_| {}).unwrap(), 0);
         let _ = fs::remove_dir_all(&root);
     }

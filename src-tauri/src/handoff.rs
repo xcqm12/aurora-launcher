@@ -436,6 +436,9 @@ fn save_to_downloads(
             env.call_method(&out, "write", "([B)V", &[JValue::Object(chunk.as_ref())]),
             "OutputStream.write"
         );
+        // 每块一个 JNI 局部引用，函数返回前不会自动收；ART 的局部引用表上限是几百项，
+        // 几百 MB 的包上千次迭代不主动释放就是 local reference table overflow 直接 abort。
+        j!(env, env.delete_local_ref(chunk), "释放写入块");
     }
     j!(env, env.call_method(&out, "close", "()V", &[]), "关闭输出流");
     Ok(())

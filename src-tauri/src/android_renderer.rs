@@ -393,22 +393,21 @@ pub fn summary(chosen: Option<&Resolution>, list: &[Resolution], backend: Window
     }
 }
 
-/// 系统库目录：Android 15（SDK 36）起 linker 不再隐式把 `/system/lib64` 加进搜索路径，
-/// 得自己追加。这里是给 `java.library.path` 用的追加项（`LD_LIBRARY_PATH` 在运行期改了也没用，
-/// linker 早就缓存过了，见 `android_runtime` 模块头）。
+/// 系统库目录，给 `java.library.path` 当追加项（`LD_LIBRARY_PATH` 在运行期改了也没用，
+/// linker 早就缓存过了，见 `android_runtime` 模块头）。JVM 里 `System.loadLibrary` 只认
+/// `java.library.path`，而 Mesa / ANGLE 的 `DT_NEEDED` 会回落到系统那份 `libEGL.so` /
+/// `libGLESv2.so`，所以这几个目录得自己带上。
 ///
 /// 不按 SDK 分档：目录不存在时 linker 直接跳过，多带几条没有代价，而读不到
 /// `ro.build.version.sdk` 的机器反而是最需要这一条的。
 pub fn system_dirs(abi: &str) -> Vec<String> {
     // 32 位机器的系统库在 /system/lib，写 lib64 等于没加。
     let libdir = if abi == "aarch64" { "lib64" } else { "lib" };
-    let mut out = Vec::new();
-    if abi == "aarch64" {
-        out.push(format!("/system/{libdir}"));
-        out.push(format!("/vendor/{libdir}"));
-    }
-    out.push(format!("/system/{libdir}/egl"));
-    out
+    vec![
+        format!("/system/{libdir}"),
+        format!("/vendor/{libdir}"),
+        format!("/system/{libdir}/egl"),
+    ]
 }
 
 /// `java.library.path` 要**追加**而不是替换：Termux 的 `$PREFIX/lib` 和系统目录都得在里面，
@@ -606,7 +605,15 @@ mod tests {
         assert!(dirs.contains(&"/system/lib64/egl".to_string()));
         // 32 位的系统库在 /system/lib，追加 lib64 等于什么都没加。
         let arm = system_dirs("arm");
-        assert_eq!(arm, vec!["/system/lib/egl".to_string()]);
+        assert_eq!(
+            arm,
+            vec![
+                "/system/lib".to_string(),
+                "/vendor/lib".to_string(),
+                "/system/lib/egl".to_string()
+            ]
+        );
+        assert!(!arm.iter().any(|d| d.contains("lib64")));
     }
 
     #[test]

@@ -19,7 +19,10 @@ import zipfile
 BASE = "https://mirrors.tuna.tsinghua.edu.cn/termux/apt/termux-main/"
 WORK = os.environ.get("AURORA_JRE_WORK", r"C:\aurora-android\jre")
 OUT = os.path.join(WORK, "out")
-JDK = "openjdk-21"
+# Termux 的包名带大版本号（openjdk-17 / openjdk-21 / openjdk-25 同时在仓库里），
+# 换版本只改这里：AURORA_JDK=openjdk-25 python scripts/jre-pack.py aarch64
+JDK = os.environ.get("AURORA_JDK", "openjdk-21")
+JAVA_MAJOR = int(re.search(r"openjdk-(\d+)", JDK).group(1))
 DEPS = [
     "libiconv",
     "libjpeg-turbo",
@@ -57,7 +60,11 @@ def index_for(arch):
     text = gzip.decompress(open(path, "rb").read()).decode("utf-8", "replace")
     out = {}
     for block in text.split("\n\n"):
-        fields = dict(re.findall(r"^(Package|Filename|SHA256|Size|Depends):\s*(.+)$", block, re.M))
+        fields = dict(
+            re.findall(
+                r"^(Package|Version|Filename|SHA256|Size|Depends):\s*(.+)$", block, re.M
+            )
+        )
         name = fields.get("Package")
         if name:
             out.setdefault(name, fields)
@@ -229,6 +236,8 @@ def collect(arch, out_name):
     os.makedirs(OUT, exist_ok=True)
     index = index_for(arch)
     wanted = [(JDK, "java")] + [(dep, "libs") for dep in DEPS if dep in index]
+    # javaVersion 用 deb 版本号去掉 debian revision（21 那条就是这么标的：21.0.13.1）。
+    jdk_version = re.sub(r"-[^-]+$", "", index.get(JDK, {}).get("Version", ""))
     members = {}  # zip 内路径 -> bytes
     links = {}  # soname 别名 -> 实体文件名（跨包，最后统一解析）
     for pkg, bucket in wanted:
@@ -308,14 +317,22 @@ def collect(arch, out_name):
     digest = sha256_file(out_path)
     log(f"[{arch}] RUNPATH 改写 {patched} 个库")
     log(f"[{arch}] -> {out_path}  {size / 1048576:.1f} MiB  sha256={digest}  files={len(members)}")
-    return {"abi": arch, "zip": out_name, "bytes": size, "sha256": digest, "files": len(members)}
+    return {
+        "abi": arch,
+        "java": JAVA_MAJOR,
+        "javaVersion": jdk_version,
+        "zip": out_name,
+        "bytes": size,
+        "sha256": digest,
+        "files": len(members),
+    }
 
 
 def main():
     os.makedirs(WORK, exist_ok=True)
     records = []
     for arch in sys.argv[1:] or ["aarch64", "arm"]:
-        records.append(collect(arch, f"aurora-android-jre-21-{arch}.zip"))
+        records.append(collect(arch, f"aurora-android-jre-{JAVA_MAJOR}-{arch}.zip"))
     with open(os.path.join(OUT, "index-part.json"), "w", encoding="utf-8") as fh:
         json.dump(records, fh, ensure_ascii=False, indent=2)
     log(json.dumps(records, ensure_ascii=False))

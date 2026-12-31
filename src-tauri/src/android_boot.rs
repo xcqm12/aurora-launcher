@@ -107,13 +107,76 @@ fn boot_android(
     mut out: BootAttempt,
 ) -> BootAttempt {
     out.stage = "运行层".into();
-    let java_home = match crate::android_runtime::installed_java_home(app) {
+    // 版本要求决定用哪一份自带运行层：26.4.1 要 Java 25，老版本要 21，两份可以并存。
+    let java_home = match crate::android_runtime::installed_java_home(app, plan.required_java) {
         Ok(path) => path,
         Err(error) => {
             out.message = error;
             return out;
         }
     };
+    // 渲染档位。只碰文件系统，而且必须赶在起 JVM 之前——Mesa 那些变量是它自己初始化时才
+    // getenv 的，等 Java 侧跑起来再设就晚了。（`LD_LIBRARY_PATH` 更特殊：linker 在进程启动时
+    // 就缓存过了，运行期改了没用，所以库的位置只能走 `-D` 属性，见 android_runtime 模块头。）
+    let abi = crate::android_runtime::abi_key();
+    let backend = crate::android_renderer::WindowBackend::from_jars(
+        classpath
+            .iter()
+            .map(|path| path.as_str())
+            .chain(plan.missing_natives.iter().map(|coord| coord.as_str())),
+    );
+    let renderer = match (crate::android_runtime::runtime_root(app), abi) {
+        (Ok(root), Some(abi)) => {
+            crate::android_renderer::select(&root.to_string_lossy(), Some(abi), backend)
+        }
+        _ => None,
+    };
+    let chosen = renderer.as_ref().and_then(|item| item.chosen.as_ref());
+    let mut extra_dirs: Vec<String> = abi.map(crate::android_renderer::system_dirs).unwrap_or_default();
+    if let Some(res) = chosen {
+        for (key, value) in &res.env {
+            crate::android_runtime::set_env(key, value);
+        }
+        // 命中的 .so 所在目录（Termux 形状下的 `<prefix>/lib`）要进 java.library.path：
+        // Mesa 的兄弟依赖（libgallium-*.so 那一堆）是靠 linker 在同一个目录里找的。
+        for (_, path) in &res.found {
+            if let Some(dir) = std::path::Path::new(path).parent() {
+                extra_dirs.push(dir.to_string_lossy().to_string());
+            }
+        }
+    }
+    // ② 的属性清单在这里算好：纯字符串逻辑，主机上就能测；JNI 那侧只逐条 setProperty。
+    let mut sys_props: Vec<(String, String)> = Vec::new();
+    // MC 26.4.1 实际带的 lwjgl-3.4.3-mojang.jar 里 `SharedLibraryLoader` 和
+    // `org.lwjgl.librarypath` 都还在，所以搜索目录这条不能省；渲染档位给的是绝对路径的
+    // `org.lwjgl.*.libname`，它盖在搜索之上，两条一起下发才对得上「有 preset 用 preset、
+    // 没 preset 至少把找不到哪个符号报清楚」。
+    sys_props.push((
+        "org.lwjgl.librarypath".to_string(),
+        plan.natives_dir.clone(),
+    ));
+    sys_props.push((
+        "java.library.path".to_string(),
+        crate::android_renderer::library_path(&plan.natives_dir, &extra_dirs),
+    ));
+    sys_props.push(("org.lwjgl.util.Debug".to_string(), "true".to_string()));
+    if let Some(res) = chosen {
+        sys_props.extend(res.props.iter().cloned());
+    }
+    let renderer_note = match &renderer {
+        Some(item) => format!("；{}", item.line),
+        None => "；本机架构不是 aarch64/arm，没有对应的渲染预设".to_string(),
+    };
+    // 命中那一档的来路和缺项进 detail（实例日志），不挤进度卡片那行：上游用这档能到哪个版本、
+    // 这档在这台机器上差什么，是要留着回看的东西。
+    if let Some(res) = chosen {
+        out.detail = format!(
+            "{} 渲染档位 {label}：{note}",
+            out.detail,
+            label = res.label,
+            note = res.note
+        );
+    }
     // JVM 只能有一个：自检起过就直接复用，没起过就在这条线程建好，
     // Surface 线程只负责 attach 之后跑 Java。
     let vm = match crate::android_runtime::ensure_jvm(&java_home, &[]) {
@@ -128,10 +191,12 @@ fn boot_android(
     if let Err(error) = crate::launch::unpack_android_natives(&plan, &|_| {}) {
         out.detail = format!("{} natives 解压失败：{error}", out.detail);
     }
-    // 版本要求对运行时：这一步就能预感到结果，比事后猜强。
-    let java_note = match out.running_java.split('.').next().and_then(|v| v.parse::<u32>().ok()) {
+    // 版本要求对运行时：这一步就能预感到结果，比事后猜强。看的是**实际在跑的那个 JVM**，
+    // 不是磁盘上选中的目录——一个进程只能有一个 JVM，先前点过「自检」的话这里复用的就是它。
+    let java_note = match crate::android_runtime::java_major_of(&out.running_java) {
         Some(running) if running < plan.required_java => format!(
-            "；运行时 Java {running} 低于版本要求的 {plan_java}，主类大概率报 UnsupportedClassVersionError",
+            "；运行时 Java {running} 低于版本要求的 {plan_java}，主类大概率报 UnsupportedClassVersionError。\
+             已经装了 {plan_java} 也换不上：一个进程只能起一个 JVM，要把启动器从最近任务里划掉重开",
             plan_java = plan.required_java
         ),
         Some(_) => format!("；运行时满足版本要求的 Java {}", plan.required_java),
@@ -139,18 +204,18 @@ fn boot_android(
     };
     let main_class = plan.main_class.clone();
     let args = plan.game_args.clone();
-    let natives = plan.natives_dir.clone();
     out.stage = "已排队".into();
     out.message = format!(
-        "已排队：classpath {} 条（缺 {} 个库）、游戏参数 {} 个、mainClass {}{}。Surface 就绪后自动执行，分阶段结论几秒后写进这个实例的日志。",
+        "已排队：classpath {} 条（缺 {} 个库）、游戏参数 {} 个、mainClass {}{}{}。Surface 就绪后自动执行，分阶段结论几秒后写进这个实例的日志。",
         classpath.len(),
         plan.missing.len(),
         args.len(),
         main_class,
-        java_note
+        java_note,
+        renderer_note
     );
     match crate::android_gl::boot_on_surface(move || {
-        let text = boot_body(vm, &classpath, &main_class, &args, &natives);
+        let text = boot_body(vm, &classpath, &main_class, &args, &sys_props);
         set_result(&text);
         text
     }) {
@@ -173,7 +238,7 @@ fn boot_body(
     classpath: &[String],
     main_class: &str,
     args: &[String],
-    natives: &str,
+    sys_props: &[(String, String)],
 ) -> String {
     use jni::objects::{JObject, JValue};
 
@@ -185,14 +250,11 @@ fn boot_body(
     // 成功也要留一行：Surface 线程能 attach 是「main 跑在 EGL current 的线程上」这个前提本身。
     steps.push("①附加线程 ✓".to_string());
 
-    // ② 系统属性。LWJGL 找原生库只看 org.lwjgl.librarypath；java.library.path 是启动时
-    // 快照下来的，改它只为照顾自己读属性的库，dlopen 走的是前一条。
+    // ② 系统属性。清单在 boot_android 里算好（渲染档位、java.library.path 的追加项都在那边），
+    // 这里只逐条下发；`java.library.path` 是启动时快照下来的，改它只为照顾自己读属性的库，
+    // dlopen 走的是 linker 和 `org.lwjgl.*.libname`。
     let mut props = String::new();
-    for (key, value) in [
-        ("org.lwjgl.librarypath", natives),
-        ("java.library.path", natives),
-        ("org.lwjgl.util.Debug", "true"),
-    ] {
+    for (key, value) in sys_props {
         match set_property(&mut env, key, value) {
             Ok(()) => props.push_str(&format!("{key}✓ ")),
             Err(error) => props.push_str(&format!("{key}✗（{error}） ")),

@@ -1,6 +1,7 @@
 mod ai;
 mod android_boot;
 mod android_gl;
+mod android_renderer;
 mod android_runtime;
 mod auth;
 mod cache;

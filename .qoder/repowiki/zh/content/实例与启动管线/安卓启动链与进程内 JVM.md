@@ -1102,6 +1102,105 @@ LWJGL 的 `org.lwjgl.sdl` 再翻成 MC 认的鼠标键盘事件。这是选 SDL 
 顺带一句：`gl4es` 是 GPL，所以档位表里那一格在自研线上永远只能显示「需要外部提供」，
 不能因为我们能下载它就说它是自研能力。
 
+## 触屏注入层：MC 的事件契约、三条状态通道与可自定义映射
+
+> 代码：`src-tauri/src/android_input.rs`（1,589 行 / 15 个单元测试）与
+> `src-tauri/gen/android/app/src/main/java/com/aurora/launcher/AuroraInputOverlay.kt`（794 行）。
+> 状态：**已通过桌面测试、两档交叉编译与整包出包链路；尚未在真机上验证**（装机被
+> `INSTALL_FAILED_USER_RESTRICTED` 拦下）。按本页口径，没上屏验证过的事实一律标注状态。
+
+### 为什么只能合成鼠标 + 键盘
+
+MC 26.4 的 `SDLEventHandler.pollEvents()` 只认这几类事件（`javap -c` 数出来的分派表，不是猜的）：
+
+| SDL 事件 | 值 | 游戏里的用途 |
+| --- | --- | --- |
+| `KEY_DOWN` / `KEY_UP` | 768 / 769 | `InputConstants` 的按键表 |
+| `TEXT_EDITING` / `TEXT_INPUT` | 770 / 771 | 聊天框、命名框的打字 |
+| `KEYMAP_CHANGED` | 772 | 键盘布局切换 |
+| `MOTION` / `BUTTON_DOWN` / `BUTTON_UP` / `WHEEL` | 1024–1027 | 指针移动、点击、滚轮切快捷栏 |
+| `DROP_FILE` / `DROP_TEXT` / `DROP_BEGIN` | 4096 / 4098 / 4099 | 拖放 |
+
+**没有任何触屏 / 手指分支**。所以「点得动、挖得掉、打得了怪、能跑步游泳、能打字发指令」这件事，
+唯一的路径是把手指翻译成一个鼠标加一块键盘——这也意味着这一层不需要改游戏本体一个字节，
+不需要 mixin、不需要注字节码，与 `gl4es` / FCL 那类「改窗口层」的做法完全无关。
+
+### 三条状态通道，缺一条就是静默失败
+
+| 通道 | 原生 API | 谁在读 | 只喂别的通道的后果 |
+| --- | --- | --- | --- |
+| 事件队列 | `SDL_PushEvent` | `pollEvents()` 的分派表 | `InputConstants.isKeyDown` 不看队列 → 走路键时好时坏 |
+| 状态数组 | `SDL_GetKeyboardState` | `InputConstants.isKeyDown` 每帧轮询 | **`PushEvent` 不会更新这个数组** → 按住类动作（疾跑、潜行、持续挖方块）全部无效 |
+| 修饰键 | `SDL_SetModState` | 鼠标事件的按钮修饰位**现问这里** | 按键事件体里的 `mod` 字段不算数 → Shift+点击这类组合对不上 |
+
+鼠标还得**同时给绝对坐标与相对位移**：`MouseHandler.onMove(window, x, y, dx, dy)` 在指针抓取
+状态下用 `dx/dy`，未抓取时用 `x - xpos`。只给一种的表现是「转视角正常，但菜单里点偏」。
+`window == 0` 是被接受的，所以不需要真的拿到 SDL 的 `SDL_Window*`。
+
+文本必须走 `TEXT_INPUT`（771）而不是逐键 `KEY_DOWN`——那是输入法那条路。而且
+`SDL_AddEvent` **接管** `event.text.text` 并用 `SDL_free` 释放，所以字符串只能用 `SDL_malloc`
+分配、交出去之后绝不自己释放；只有 push 失败时才由我们 `SDL_free`。这条写错的表现是
+偶发崩溃或堆损坏，而不是「打字没反应」，最难查。
+
+### SDL3 ABI 事实（对着 tag `4efb4a0` 的头逐字段核对，并进了测试断言）
+
+- `sizeof(SDL_Event) == 128`（`static assert` 在测试里钉住）。
+- 字段偏移：`KeyboardEvent` kind@24 scancode@28 mod@32 down@34 repeat@36 padding@37；
+  `MotionEvent` state@24 x@28（绝对）… xrel@40（相对写回）；`ButtonEvent` button@24 down@25 x@28；
+  `WheelEvent` x@24 direction@32 integer_y@48；`TextInputEvent` text@24。
+- `SDL_Button` 与掩码：`SDL_BUTTON_LEFT=1 MIDDLE=2 RIGHT=3`，
+  `SDL_BUTTON_MASK(X) = 1u << ((X) - 1)` → 左 1 / 中 2 / 右 4；`state` 字段放的是掩码，不是按钮号。
+- 可打印键码就是 ASCII：字母**小写**、`RETURN=0x0d`、`ESC=0x1b`、`BACKSPACE=0x08`、`TAB=0x09`、
+  `SPACE=0x20`、`SLASH=0x2f`、`DELETE=0x7f`；不可打印的是 `SDLK_SCANCODE_MASK (1u<<30) | scancode`。
+  注意 `ZERO` 的 scancode 是 39 而不是 30（数字 1–9 = 30–38），所以 `'0'` 这个特例不能按算式推。
+- 用到的导出符号七个：`SDL_PushEvent`、`SDL_GetKeyboardFocus`、`SDL_GetKeyboardState`、
+  `SDL_GetModState`、`SDL_SetModState`、`SDL_GetWindowSize`、`SDL_malloc`（`exports.txt` 共 1,269 个 `SDL_*@@SDL3`）。
+  解析时七个都在才认为注入层就绪，缺任何一个就退回「没有屏上控件」，绝不半接线。
+
+**scancode 是 HID 使用表顺序，不是键盘物理排布**：字母按 A=4…Z=29 字母序，所以
+Q=20、R=21、T=23，而不是按物理位置猜的 16/17/19；S=22、W=26、E=8、D=7、F=9、C=6、X=27；
+数字 1–9 = 30–38、0 = 39；`RETURN=40 ESC=41 BACKSPACE=42 TAB=43 SPACE=44 MINUS=45 EQUALS=46 SLASH=56`；
+`F1=58 F3=60 F5=62`；方向键 `RIGHT=79 LEFT=80 DOWN=81 UP=82`；修饰键
+`LCTRL=224 LSHIFT=225 LALT=226 LGUI=227 RCTRL=228 RSHIFT=229`。
+这一条本轮真踩过：猜值能编过、测试能过一半、真机上「聊天」键静默发到别的键。
+现在 `keymap_roundtrip` 与 `broken_keymap_entries_are_dropped_not_fatal` 两个测试都把
+`sc::Q == 20` 当断言写着，改错就红。
+
+### 动作目录与自定义映射：语义全在 Rust，Kotlin 只画几何
+
+`ACTIONS` 是 27 条 `ActionSpec{id,label,desc,group,hold,default}`，分 5 组
+（移动 / 姿态 / 交互 / 界面 / 快捷栏）。三条设计约束：
+
+1. **摇杆不绑 scancode，绑动作 id**。`STICK_IDS = ["forward","back","left","right"]`，
+   摇杆向量 → `stick_axes(vx, vy, dead_zone)` → 该按住哪些 id → 查当前映射 → 发键。
+   所以把「前进」改成方向键，摇杆真的跟着变；`stick_targets_are_action_ids_not_scancodes` 钉住这点。
+2. **存档只写与默认不同的条目**（`{"command":{"kind":"key","code":56}}`）。默认表将来改了，
+   旧存档不会把过时的键塞回来。解析时认不出的动作名 / kind / 越界 code 一律丢掉——
+   键位表是用户能改的，改坏了最多是「这个键没反应」，不该让整份映射失效。
+3. **`nativeSetBinding` 换键时先用旧绑定发一次抬起**。否则那个槽位正按着就换绑定，旧键永远
+   卡在下行状态（人物一直往前走的经典成因）。`nativeKeymapApply` 同理，先 `nativeReleaseAll`，
+   并打一行「换映射时松开了 N 个按住的槽位」。
+
+按住集合是**每次重算**而不是增量维护（`refresh_masks` 从 `held` 重新折算鼠标掩码与修饰键），
+这样任何一条路径漏发 UP 也不会漂移。「屏幕上显示可执行操作」的数据源就是这份目录
+（`catalog_json`：分组、动作、说明、当前绑定、34 个候选项、摇杆占的四条），
+Kotlin 侧渲染它，所以面板写着什么键，按下去发出去的就是什么键。
+
+### 验证口径
+
+```bash
+cd src-tauri
+cargo test --offline --lib android_input   # 15 个测试，桌面就能跑（事件布局 cfg 只在 64 位断言）
+cargo check --offline --target aarch64-linux-android --lib
+cargo check --offline --target armv7-linux-androideabi --lib   # 32 位那遍才是真门
+```
+
+把语义放在 Rust 正是为了让 `cargo test` 覆盖得到：桌面 `cargo check` 默认根本不编译
+`cfg(target_os = "android")`，所以事件构造、映射折算、目录 JSON 这些纯逻辑必须能在桌面上测。
+真机那一轮的判据也写死在这里：屏幕上有帧、按键有反应、挖得掉方块、打字进得去，
+并且 logcat 里 `aurora-input` 打出「窗口 ID / 窗口尺寸 / 光标 / 按住槽位 / 改过的键位数 / 灵敏度」
+那行诊断，才算这一层成立。
+
 ## 结论
 
 这套 Android 启动链路把原本容易混在一起的问题拆成了五层：
@@ -1111,6 +1210,8 @@ LWJGL 的 `org.lwjgl.sdl` 再翻成 MC 认的鼠标键盘事件。这是选 SDL 
 - **渲染档位层**回答“哪一组 `org.lwjgl.*.libname` + 环境变量能在这台机器上找到 Mesa / ANGLE / GL4ES”，并把命中项与缺项原样留在实例日志。
 - **图形层**用 EGL 候选退避证明 Surface 能画出画面，并提供 EGL current 的生命周期；GLES 3 入口点一律通过 `eglGetProcAddress` 动态取，GLES 2 上的扩展列表回退到 `GL_EXTENSIONS` 字符串统计。
 - **反射层**把进程内启动拆成六个可观测阶段，保留失败前面的每一步。
+- **输入层**回答「这块屏上没有鼠标键盘的设备，怎么被游戏当成有」：把手指翻译成 MC 本来就认的
+  鼠标 / 键盘事件，三条状态通道同时喂，映射与语义都在 Rust 里被桌面测试覆盖。
 
 对外交接则采取保守策略：不内嵌 GPL 运行层，只做 mrpack 导出、`content://` 转发和共享目录备份，把选择权完全留给用户已安装的应用。picker 在 Android 上的空结果也是同样的原则——宁可让上层显式处理，也不伪造本地路径。
 

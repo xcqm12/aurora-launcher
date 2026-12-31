@@ -3,6 +3,10 @@ mod android_boot;
 #[cfg(target_os = "android")]
 mod android_crash_witness;
 mod android_gl;
+/// 触屏 → SDL 鼠标/键盘事件的注入层。事件结构与映射在桌面上也编（`cargo test` 能钉住
+/// 字段偏移和摇杆算式），只有真正 dlopen SDL3 的那一段是 `#[cfg(target_os = "android")]`。
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+mod android_input;
 mod android_renderer;
 mod android_runtime;
 mod android_sdl;

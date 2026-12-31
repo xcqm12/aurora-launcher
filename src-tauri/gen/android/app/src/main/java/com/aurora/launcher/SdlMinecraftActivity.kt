@@ -1,6 +1,7 @@
 package com.aurora.launcher
 
 import android.content.pm.ActivityInfo
+import android.os.Bundle
 import android.util.Log
 import org.libsdl.app.SDLActivity
 
@@ -32,6 +33,8 @@ import org.libsdl.app.SDLActivity
  * `onCreate` 里比对 `nativeGetVersion()` 不符，会直接弹「SDL C/Java version mismatch」并停下。
  */
 class SdlMinecraftActivity : SDLActivity() {
+  private var overlay: AuroraInputOverlay? = null
+
   companion object {
     /**
      * 先把 Vulkan Surface 垫片装上，赶在任何 dlopen 之前。
@@ -49,10 +52,117 @@ class SdlMinecraftActivity : SDLActivity() {
         Log.w("aurora-sdl", "装上 libaurora_vk_surface.so 失败，Vulkan 走系统 loader：${e.message}")
       }
     }
+
+    /**
+     * 触屏注入层的 JNI 入口，实现在 `src-tauri/src/android_input.rs`。
+     *
+     * 名字必须严格是 `Java_com_aurora_launcher_SdlMinecraftActivity_nativeXxx`，所以这些声明只能待在本类里；
+     * `@JvmStatic` 是必需的——`MinecraftActivity.kt` 那份已经验证过这个写法能对上短名 JNI 符号。
+     * 全部方法都只往 SDL3 的事件队列与状态数组里写东西（`SDL_PushEvent` / `SDL_SetModState`），
+     * 不改 MC 一个字节，也不依赖任何 GPL 衍生实现的方案。
+     *
+     * 调用方是 [AuroraInputOverlay]，它在 `.so` 装载完成前会探测重试（SDL 装载晚于 `onCreate`），
+     * 所以现在这些函数在任何时刻被调都可能返回 false／null，调用方都不该当成错误。
+     */
+    @JvmStatic external fun nativeInputReady(): Boolean
+
+    /** 一行中文诊断：窗口 ID、窗口尺寸、光标、按住中的槽位、改过的键位数、灵敏度。 */
+    @JvmStatic external fun nativeInputState(): String?
+
+    /** `(宽 << 32) | 高`，取不到窗口时为 0。用来换算 View 像素 → 窗口像素。 */
+    @JvmStatic external fun nativeWindowSize(): Long
+
+    /** `(高位 float 位 x) | (低位 float 位 y)`，注入层当前认为的鼠标光标位置。 */
+    @JvmStatic external fun nativeCursorGet(): Long
+
+    /** 视角灵敏度 / 单次拖动上限 / 摇杆死区 / 上下反转（0 或 1）。 */
+    @JvmStatic external fun nativeSetTuning(
+      sensitivity: Float,
+      maxStep: Float,
+      deadZone: Float,
+      invertY: Int,
+    ): Boolean
+
+    /** 摇杆向量，分量已归一到 -1..1；内部折算成「前进/后退/左移/右移」四条绑定。 */
+    @JvmStatic external fun nativeStickMove(vecX: Float, vecY: Float): Boolean
+
+    /** 手指位移（View 像素）→ 鼠标绝对 + 相对 motion，转视角用。 */
+    @JvmStatic external fun nativeLook(rawDx: Float, rawDy: Float): Boolean
+
+    /** 指针模式：按位移挪光标，钳在窗口内。 */
+    @JvmStatic external fun nativeCursorMove(dx: Float, dy: Float): Boolean
+
+    @JvmStatic external fun nativeWheel(dx: Float, dy: Float): Boolean
+
+    /** 按动作 id（`attack`／`jump`／`slot_3`…）按下或松开，具体发什么键由映射表决定。 */
+    @JvmStatic external fun nativeAction(id: String, down: Boolean): Boolean
+
+    /** 松开全部按住项并清修饰键——退到后台、失焦、换键位前都要走一次。 */
+    @JvmStatic external fun nativeReleaseAll(): Boolean
+
+    /** 「屏幕上显示可执行操作」的数据源：分组、动作、说明、当前绑定、候选键位。 */
+    @JvmStatic external fun nativeActionCatalog(): String?
+
+    /** 改一条绑定。`kind` 0 = 键盘 scancode，1 = 鼠标键。未知 id 抛 IllegalArgumentException。 */
+    @JvmStatic external fun nativeSetBinding(id: String, kind: Int, code: Int): Boolean
+
+    /** 当前生效的覆盖表（只含与默认不同的条目），存 SharedPreferences 用。 */
+    @JvmStatic external fun nativeKeymapJson(): String?
+
+    /** 整份替换覆盖表；换之前先松开按住的东西，避免旧键卡在下行状态。 */
+    @JvmStatic external fun nativeKeymapApply(json: String): Boolean
+
+    /** 直接把一段文本发进 `TEXT_INPUT` 事件（打字走的是这条，不是逐键 KEY_DOWN）。 */
+    @JvmStatic external fun nativePushText(text: String): Boolean
   }
 
   override fun getLibraries(): Array<String> {
     return arrayOf("SDL3", "aurora_launcher_lib")
+  }
+
+  /**
+   * 在游戏画面之上盖一层自绘的虚拟按键／光标。
+   *
+   * MC 26.4 的 `SDLEventHandler.pollEvents()` 只认键盘、文本、鼠标、拖放这几类事件，没有触屏分支，
+   * 所以「能点、能挖、能打怪」只能靠合成鼠标 + 键盘事件——这就是这层存在的全部理由。
+   * 挂在 `mLayout`（父类 `onCreate` 里建好的那个 RelativeLayout）上，`elevation` 高于 `mSurface`；
+   * 收起状态下除了那颗「唤出」角标，触摸都返回 false 透传给 SDLSurface。
+   *
+   * 建不起来也不该拦住建页面：整个 attach 包在 try 里，失败就退回纯触屏无按键的原样行为。
+   */
+  override fun onCreate(savedInstanceState: Bundle?) {
+    super.onCreate(savedInstanceState)
+    try {
+      val layer = AuroraInputOverlay(this)
+      // 挂在 content 帧上，也就是 `setContentView(mLayout)` 的那个 FrameLayout，排在 mLayout 之后
+      // → 绘制与触摸都在 SDLSurface 之上。不去碰 `mLayout`／`mSurface` 那两个 protected static 字段：
+      // Kotlin 拿 Java 父类的静态成员本来就是坑，少一处依赖少一处坑。
+      val content = findViewById<android.view.ViewGroup>(android.R.id.content)
+      content.addView(
+        layer,
+        android.widget.FrameLayout.LayoutParams(
+          android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+          android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+        ),
+      )
+      overlay = layer
+      layer.attach()
+      Log.v("aurora-sdl", "屏上按键层已挂到 content 帧，子 View 数 ${content.childCount}")
+    } catch (e: Throwable) {
+      Log.w("aurora-sdl", "挂屏上按键层失败，本次没有虚拟按键：${e.message}")
+      overlay = null
+    }
+  }
+
+  override fun onWindowFocusChanged(hasFocus: Boolean) {
+    super.onWindowFocusChanged(hasFocus)
+    // 下拉通知栏、切后台、弹权限框时 MC 收不到 UP，按键会永远卡住；这里统一兜底松手。
+    if (!hasFocus) overlay?.releaseAll()
+  }
+
+  override fun onPause() {
+    overlay?.releaseAll()
+    super.onPause()
   }
 
   /**

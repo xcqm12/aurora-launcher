@@ -24,7 +24,8 @@
 7. [依赖关系分析](#依赖关系分析)
 8. [性能与风险](#性能与风险)
 9. [故障排查指南](#故障排查指南)
-10. [结论](#结论)
+10. [真机证据与路线定调](#真机证据与路线定调)
+11. [结论](#结论)
 
 ## 引言
 
@@ -811,6 +812,54 @@ graph LR
 **章节来源**
 
 - [android_gl.rs:480-620](../../src-tauri/src/android_gl.rs#L480-L620)
+
+## 真机证据与路线定调
+
+图形层与反射层各自在两台机器上量过，结论只到"这一步通了"，不外推：
+
+| 设备 | ABI | GPU | 「渲染自测」报告（原样） |
+| --- | --- | --- | --- |
+| Redmi 9A | armeabi-v7a | PowerVR Rogue GE8320 | 三帧全部上屏，OpenGL ES 3.2 |
+| 25102RKBEC（Android 17，`abilist32` 为空） | arm64-v8a | Adreno (TM) 840 | `EGL 1.5 · OpenGL ES 3.2 V@0842.44.1 (GIT@c68cddd35e, I5623c5269d, 1785403797) (Date:07/30/26) · Adreno (TM) 840 · 输出 2608x1200 · 扩展 128 个 · 已上屏 3/3 帧` |
+
+64 位那次装机先按 `md5sum` 核对设备上的 `base.apk` 与本地出货包逐字节相同（`93e524ca678c7ba73732ca6c62637b0b`），
+不是只比 `versionCode`——APK 一直是 `versionCode=7005` / `versionName=0.7.5`，四段小版本进不了 Tauri 的 semver，
+所以认包只能认哈希。HyperOS 还有一道闸门：`adb install -r -t` 会回
+`INSTALL_FAILED_USER_RESTRICTED: Install canceled by user`，光开「USB 安装」不够，
+`com.miui.permcenter.install.AdbInstallActivity` 那个带倒计时的「USB安装提示」必须当场点掉「继续安装」。
+
+路线在这一轮定下来，安卓线不再自研窗口层垫片，改按「壳 + 运行时组件包」：
+
+```
+Android Activity
+├─ 启动器界面：Tauri / React（WebView），现有 UI 直接复用
+├─ 进入游戏：全屏 SurfaceView + 进程内 JVM（JNI 挂 libjvm）——画面绝不走 WebView
+└─ 通信：Rust 只做编排（下载 / 安装 / 认证 / 属性下发）→ JNI 与事件桥 → WebView ↔ 原生
+```
+
+进程内起 JVM 是硬约束而不是偏好：GLFW / SDL 垫片要通过 JNI 拿**本进程**的 `Surface`，
+`Command::spawn` 出来的子进程拿不到 SurfaceFlinger 句柄，所以 Rust 侧只能是编排层。
+上面那两台机器的 3/3 帧与 `[aurora-boot]` 分阶段日志，正是这条约束已经成立的证据。
+
+运行层基线取维护中的 `AngelAuraMC/Amethyst-Android@b0c24f8b7646aeda6dba23bdbb1c71d778ef904f`
+（LGPL-3.0，默认分支 `v3_openjdk`，未归档）；原始 `PojavLauncherTeam/PojavLauncher` 已 `archived=true`、
+最后推送停在 2025-09-23，**不作基线**。Amethyst 的形态已经把这条路走通：`jre_lwjgl3glfw/` 是独立 Gradle 模块，
+打过补丁的 `lwjgl-glfw.jar` 与 `angle-release.aar` / `kopper-zink-release.aar` 都以可替换组件分发。
+LGPL 边界按「独立组件、动态取用、可替换」执行，不链进 `libaurora_launcher_lib.so`。
+
+许可分层要读整棵树才分得清，不能只看仓库级 license：
+
+- FCL 的 `FCL/src/main/jni/androidnsbypass/` 自带 **MIT（alexytomi, 2026）+ BSD-2-Clause（Billy Laws, 2021）**，
+  linker-namespace 绕过与 ELF soname 改写这块在 MIT 自研线按署名吸收即可。
+- 窗口层那批是 GPL：`FCL/src/main/java/org/lwjgl/glfw/CallbackBridge.java`（22,652 B）、
+  `FCL/libs/SDL-release.aar` / `NG-GL4ES-release.aar` / `kopper-zink-release.aar`、
+  `FCL/src/main/jni/native_hooks/sdl_hook.c`。它们只进衍生分支 `aurora-launcher-android-gpl3`
+  （整仓改按 GPL-3.0-only 发布，锚点 `SevenZeroMeowTeam/FoldCraftLauncher@abc34f20bee747b02a29a301f642217a74418698`）。
+- Zalith 的正确地址是 `ZalithLauncher/ZalithLauncher2`（GPL-3.0，未归档）；`zalith-dev/Zalith` 已 404。
+
+原版安装入口的缺失也是这台 64 位机测出来的：「安装包 → Minecraft」档只有「创建原版实例」，没有任何下载入口，
+所以进程内启动一定停在版本 JSON 预检。补法见
+[安装管线总览与公共能力](../加载器自动安装/安装管线总览与公共能力.md) 的 `loader == "vanilla"` 一节。
 
 ## 结论
 

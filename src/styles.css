@@ -1654,6 +1654,9 @@ button:disabled {
 .modal {
   width: 470px;
   max-height: calc(100vh - 70px);
+  /* 横屏手机（可视高约 1130px）上，100vh 把底部动作行顶出可视区，只能靠滚动够到。
+     Chromium 97 不认 dvh 也不报错，所以先 vh 再 dvh，认得的浏览器才覆盖。 */
+  max-height: calc(100dvh - 70px);
   overflow-y: auto;
   border: 1px solid var(--line);
   border-radius: 18px;
@@ -1684,6 +1687,15 @@ button:disabled {
   justify-content: flex-end;
   gap: 9px;
   margin-top: 18px;
+  /* 动作行是 .form-stack 的最后一个子节点，粘在滚动底部才不会在矮视口里被裁掉；
+     左右负边距抵掉 form-stack 的 20px 内边距，让分隔线铺满整行。 */
+  position: sticky;
+  bottom: 0;
+  margin-left: -20px;
+  margin-right: -20px;
+  padding: 12px 20px 16px;
+  background: var(--panel-2);
+  border-top: 1px solid var(--line);
 }
 
 .spin {

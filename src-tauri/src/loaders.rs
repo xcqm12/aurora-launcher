@@ -678,12 +678,90 @@ fn validate_fabric_profile(profile: &Value, minecraft: &str) -> Result<String, S
     Ok(id)
 }
 
+/// 把原版游戏本体装进实例：版本 JSON → client jar → 启动计划要读的那批库。
+/// 安卓 APK 起不了子进程、也没有官方安装器可跑，所以「安装包」页面的 Minecraft 档
+/// 此前只有一句「链路仍在开发中」，进程内启动必然卡在找不到版本 JSON。这里补的就是这一步。
+/// 库的取舍交给 `launch::vanilla_library_items`，与启动计划同一套规则，装完立刻能被读到。
+async fn install_vanilla(
+    app: tauri::AppHandle,
+    instance_id: String,
+    version: String,
+) -> Result<LoaderInstallResult, String> {
+    let instance = read_instances(&app)?
+        .into_iter()
+        .find(|item| item.id == instance_id)
+        .ok_or_else(|| "实例不存在".to_string())?;
+    let minecraft = instance.minecraft_version.clone();
+    let wanted = version.trim();
+    if !wanted.is_empty() && wanted != minecraft {
+        return Err(format!(
+            "实例「{}」是原版 {minecraft}，不能往里下 {wanted}；请先切到匹配的实例",
+            instance.name
+        ));
+    }
+    let game_dir = PathBuf::from(&instance.directory).join("game");
+    let client = http_client(&app)?;
+    let source =
+        crate::launch::resolve_download_source(&client, &crate::read_settings(&app).download_source)
+            .await;
+    ensure_vanilla(&app, &client, &game_dir, &minecraft, &source).await?;
+    let json_path = game_dir
+        .join("versions")
+        .join(&minecraft)
+        .join(format!("{minecraft}.json"));
+    let text = fs::read_to_string(&json_path).map_err(|e| e.to_string())?;
+    let items = crate::launch::vanilla_library_items(&text, &game_dir.join("libraries"))?;
+    let total = items.len() as u64;
+    let mut log = format!(
+        "版本清单：{}\n本体 jar：{}\n",
+        json_path.display(),
+        game_dir
+            .join("versions")
+            .join(&minecraft)
+            .join(format!("{minecraft}.jar"))
+            .display()
+    );
+    if total == 0 {
+        log.push_str("库已齐，无需下载。\n");
+    }
+    for (index, item) in items.iter().enumerate() {
+        let name = item
+            .path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("library")
+            .to_string();
+        emit_loader_progress(&app, "下载原版库", &name, index as u64 + 1, total);
+        download_to_progressing(
+            &app,
+            &client,
+            &crate::launch::candidates(&item.url, &source, &minecraft),
+            &item.path,
+            item.sha1.as_deref(),
+            item.size,
+            "下载原版库",
+            &name,
+        )
+        .await
+        .map_err(|e| format!("{name} 下载失败：{e}"))?;
+        log.push_str(&format!("已下载 {name}\n"));
+    }
+    Ok(LoaderInstallResult {
+        version_id: minecraft,
+        installer: json_path.display().to_string(),
+        log: tail_log(&log, 4000),
+    })
+}
+
 async fn install_inner(
     app: tauri::AppHandle,
     instance_id: String,
     loader: String,
     version: String,
 ) -> Result<LoaderInstallResult, String> {
+    if loader == "vanilla" {
+        return install_vanilla(app, instance_id, version).await;
+    }
     if loader == "optifine" {
         return install_optifine(app, instance_id, version).await;
     }

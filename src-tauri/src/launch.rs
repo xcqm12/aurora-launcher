@@ -510,6 +510,44 @@ fn resolve_existing(ctx: &LaunchContext, relative: &str) -> Option<PathBuf> {
     None
 }
 
+/// 原版安装还缺哪些库。用与 `plan_android`、桌面 classpath 完全相同的
+/// `rules_allow` + `library_artifact` 过一遍，所以装出来的集合就是启动计划会去看的那批，
+/// 不会装进一堆计划根本不读的 jar。
+///
+/// 只列 artifact、不列 natives：安卓上拿得到的只有 glibc 版 `.so`，bionic 在 ELF 类别
+/// 这一步就拒（实测 `is 64-bit instead of 32-bit`），下下来纯属占手机存储，
+/// 缺它们由 `missing_natives` 那条说明兜着。
+pub(crate) fn vanilla_library_items(
+    json_text: &str,
+    libraries_root: &Path,
+) -> Result<Vec<DownloadItem>, String> {
+    let parsed: VersionJson = serde_json::from_str(json_text).map_err(|e| e.to_string())?;
+    let features: HashMap<String, bool> = HashMap::new();
+    let mut items = Vec::new();
+    for library in parsed.libraries.clone().unwrap_or_default() {
+        if !rules_allow(&library.rules, &features) {
+            continue;
+        }
+        let Some(artifact) = library_artifact(&library, None) else {
+            continue;
+        };
+        let Some(relative) = artifact.path.clone().or_else(|| maven_path(&library.name)) else {
+            return Err(format!("无法解析库路径：{}", library.name));
+        };
+        let target = libraries_root.join(&relative);
+        if target.exists() {
+            continue;
+        }
+        items.push(DownloadItem {
+            url: artifact.url,
+            path: target,
+            sha1: artifact.sha1,
+            size: artifact.size.unwrap_or(0),
+        });
+    }
+    Ok(items)
+}
+
 fn existing_version_file(ctx: &LaunchContext, id: &str, name: &str) -> Option<PathBuf> {
     let instance = ctx.game_dir.join("versions").join(id).join(name);
     if instance.exists() {
@@ -2293,6 +2331,65 @@ mod tests {
             Some("org/lwjgl/lwjgl/3.3.1/lwjgl-3.3.1-natives-windows.jar".into())
         );
         assert_eq!(maven_path("broken"), None);
+    }
+
+    #[test]
+    fn vanilla_library_items_skip_present_and_denied() {
+        // 不断言 os.name 相关的取舍：host_os_name() 随构建机器变，写死 windows/linux
+        // 的断言会在另一种 runner 上假失败。这里只测与宿主无关的三条。
+        let root = std::env::temp_dir().join("aurora-vanilla-items");
+        let libs = root.join("libraries");
+        let _ = fs::remove_dir_all(&root);
+        let json = r#"{
+          "id":"1.21.1",
+          "libraries":[
+            {"name":"com.mojang:present:1.0","downloads":{"artifact":{"path":"com/mojang/present/1.0/present-1.0.jar","url":"https://libraries.minecraft.net/com/mojang/present/1.0/present-1.0.jar","sha1":"aa","size":7}}},
+            {"name":"org.lwjgl:lwjgl:3.4.3-mojang","downloads":{"artifact":{"path":"org/lwjgl/lwjgl/3.4.3-mojang/lwjgl-3.4.3-mojang.jar","url":"https://libraries.minecraft.net/org/lwjgl/lwjgl/3.4.3-mojang/lwjgl-3.4.3-mojang.jar","size":4096}}},
+            {"name":"net.java.dev.jna:jna-platform:5.13.0","rules":[{"action":"deny"}]},
+            {"name":"io.netty:netty-all:4.1.97.Final"}
+          ]
+        }"#;
+        let present = libs.join("com/mojang/present/1.0/present-1.0.jar");
+        fs::create_dir_all(present.parent().unwrap()).unwrap();
+        fs::write(&present, b"1234567").unwrap();
+        let items = vanilla_library_items(json, &libs).unwrap();
+        let names: Vec<String> = items
+            .iter()
+            .map(|item| {
+                item.path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert!(
+            !names.iter().any(|name| name == "present-1.0.jar"),
+            "磁盘上已有的库不该再下一次：{names:?}"
+        );
+        assert!(
+            !names.iter().any(|name| name.contains("jna-platform")),
+            "无 os 限定的 deny 规则要生效：{names:?}"
+        );
+        assert!(names.iter().any(|name| name == "lwjgl-3.4.3-mojang.jar"));
+        // 没有 downloads 的库退回 maven 坐标布局，仍然要能落对路径。
+        assert!(
+            names
+                .iter()
+                .any(|name| name == "netty-all-4.1.97.Final.jar"),
+            "缺 downloads 时应按 maven_path 组装：{names:?}"
+        );
+        let lwjgl = items
+            .iter()
+            .find(|item| {
+                item.path
+                    .file_name()
+                    .map(|value| value.to_string_lossy() == "lwjgl-3.4.3-mojang.jar")
+                    .unwrap_or(false)
+            })
+            .unwrap();
+        assert_eq!(lwjgl.size, 4096);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

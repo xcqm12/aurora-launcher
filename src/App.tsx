@@ -1800,7 +1800,8 @@ function RuntimeGuide({ onNotice }: { onNotice: (text: string) => void }) {
         <span className="pill mini compat-risky">需外部运行层</span>
       </div>
       <p className="security-note">
-        进程内起 JVM 与渲染 Surface 都已在真机跑通（PowerVR 上 OpenGL ES 3.2、三帧全部上屏）。
+        进程内起 JVM 与渲染 Surface 已在两台真机各自跑通——32 位 Redmi 9A（PowerVR Rogue GE8320）与纯 64 位的
+        25102RKBEC（Adreno 840），都是 OpenGL ES 3.2、三帧全部上屏。
         实例上的「进程内启动」把 <b>真 classpath → URLClassLoader → Minecraft 的 main</b> 这条链接上了，
         分阶段结论写进该实例的日志；卡点不在 Rust 侧，而是 LWJGL 没有安卓原生库、也没有桌面 GL 3.3，
         所以现在真要玩游戏仍要把 <b>.mrpack</b> 交给手机上的运行层。
@@ -4779,7 +4780,11 @@ function Loaders({
     try {
       const result = await api.installLoader(target.id, focus, version);
       await onRefresh();
-      onNotice(`加载器安装完成：${result.version_id}`);
+      onNotice(
+        focus === "vanilla"
+          ? `原版 ${result.version_id} 已装到实例（版本 JSON + 本体 + 库）`
+          : `加载器安装完成：${result.version_id}`
+      );
     } catch (error) {
       onNotice(String(error));
     } finally {
@@ -4815,16 +4820,62 @@ function Loaders({
       </div>
 
       {focus === "vanilla" ? (
-        <div className="empty-state">
-          <div className="empty-icon">
-            <Gamepad2 size={27} />
+        <section className="loader-panel">
+          <div className="loader-panel-head">
+            <label className="filter-field">
+              Minecraft 版本
+              <select value={effectiveVersion} onChange={(event) => setGameVersion(event.target.value)}>
+                {versions.length === 0 && <option value={effectiveVersion}>{effectiveVersion}</option>}
+                {versions.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.id}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="filter-field">
+              下载到实例
+              <select value={target?.id ?? ""} onChange={(event) => setTargetId(event.target.value)}>
+                <option value="">请选择实例</option>
+                {instances.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.name} · {item.minecraft_version}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button className="ghost-button" onClick={onCreate}>
+              <Plus size={15} /> 创建原版实例
+            </button>
           </div>
-          <h3>原版 Minecraft</h3>
-          <p>创建实例时选择原版即可获得独立目录；游戏本体下载与启动链路仍在开发中。</p>
-          <button className="primary-button" onClick={onCreate}>
-            <Plus size={17} /> 创建原版实例
-          </button>
-        </div>
+          <div className="inline-note">
+            按 Mojang 官方清单下版本 JSON、本体 jar 与启动计划要读的那批库。原生包只有 glibc 版
+            <code>.so</code>，bionic 加载不了，所以装完仍进不了游戏——这一步是为了把「卡在哪」变成能读的话。
+          </div>
+          <div className="loader-version-row">
+            <div>
+              <strong>{effectiveVersion}</strong>
+              <small>{target ? `${target.name} · ${target.minecraft_version}` : "未选择实例"}</small>
+            </div>
+            <div className="loader-version-actions">
+              <button
+                className="primary-button"
+                disabled={installing !== null || !target}
+                onClick={() => void installVersion(effectiveVersion)}
+              >
+                {installing !== null ? (
+                  <LoaderCircle className="spin" size={15} />
+                ) : (
+                  <Download size={15} />
+                )}
+                下载原版到实例
+              </button>
+              {installing !== null && loadersProgress && (
+                <LoaderProgressLine progress={loadersProgress} />
+              )}
+            </div>
+          </div>
+        </section>
       ) : (
         <section className="loader-panel">
           <div className="loader-panel-head">

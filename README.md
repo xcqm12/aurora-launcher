@@ -130,7 +130,7 @@ cd src-tauri\gen\android
 
 下面这些**没有可抄的上游**，是本项目一行行写出来的（全部 MIT）。数字来自当前工作树的实测：
 
-- **Rust 后端**：`src-tauri/src/` 29 个文件 / **36,527 行**，含 **236 个** `#[test]`（`cargo test` 全绿才出包，桌面与安卓两条启动管线都在其中）。
+- **Rust 后端**：`src-tauri/src/` 29 个文件 / **36,527 行**，**236 个测试**（桌面 `cargo test` 231 passed / 0 failed / 5 ignored，全绿才出包），桌面与安卓两条启动管线都在覆盖内。
   - 实例与继承版本 JSON 合并、Rust 原生下载管线（并行 + 流式 SHA-1 + Range 续传）、Forge / NeoForge / Fabric / OptiFine / LiteLoader / Cleanroom 的自动安装与升降级、微软设备码与 LittleSkin OAuth 登录、DPAPI 令牌存储、模组双源搜索与中文名路由、存档快照与崩档回退、EasyTier 联机、音乐舱与歌词、AI 伙伴服务、在线更新——全部自写。
 - **安卓启动链**：**6,019 行**，桌面端不存在对应物。
   | 文件 | 行数 | 自研点 |

@@ -42,9 +42,14 @@
 19. [test12 真机：Vulkan loader 认到了，最后一颗是 vma](#test12-真机vulkan-loader-认到了最后一颗是-vma)
 20. [test13 真机：十颗齐了，窗口开出来，进程死在 flite 上](#test13-真机十颗齐了窗口开出来进程死在-flite-上)
 21. [test14 真机：flite 桩命中，narrator 回到 Java 兜底，墙挪到资源重载](#test14-真机flite-桩命中narrator-回到-java-兜底墙挪到资源重载)
-22. [原生层组件包与十库预检](#原生层组件包与十库预检)
-23. [纯自研线与衍生产品不混用](#纯自研线与衍生产品不混用)
-24. [结论](#结论)
+22. [test15 真机：崩溃报告落不下来，HotSpot 的 handler 根本没装](#test15-真机崩溃报告落不下来hotspot-的-handler-根本没装)
+23. [test16 真机：目击者把现场打全了——死在匿名可执行页里，而 HotSpot 的 handler 认不下它](#test16-真机目击者把现场打全了死在匿名可执行页里而-hotspot-的-handler-认不下它)
+24. [test17 真机：一轮一条命令，现场反汇编把这段代码的语义读出来了](#test17-真机一轮一条命令现场反汇编把这段代码的语义读出来了)
+25. [test18 真机：解释模式一轮把崩溃整发消掉，墙挪到资源对象](#test18-真机解释模式一轮把崩溃整发消掉墙挪到资源对象)
+26. [test19 真机：第一帧上屏了](#test19-真机第一帧上屏了)
+27. [原生层组件包与十库预检](#原生层组件包与十库预检)
+28. [纯自研线与衍生产品不混用](#纯自研线与衍生产品不混用)
+29. [结论](#结论)
 
 ## 引言
 
@@ -2019,6 +2024,560 @@ I/Zygote  ( 3332): Process 6892 exited due to signal 11 (Segmentation fault)
 
 > 边界照旧：**还是零帧上屏**。test14 的 `t14-after.png` 是启动器界面，前台回到 `MainActivity`，
 > 没有 present、没有 `Sound engine started`、没有加载画面。「这条路能用」这句话仍然没说出口。
+
+## test15 真机：崩溃报告落不下来，HotSpot 的 handler 根本没装
+
+test15 只做诊断，不改任何行为，包是 `Aurora-Launcher-0.7.5.8-test15-arm64-release.apk`
+（`597886fb4c570274a20e71e8de8e934439faa1baff789bc601f20526d245cef0`，19,950,513 B，装机前后
+`gate-0758.sh` 与 `check-native-deps.sh` 全绿；先在包内的 `libaurora_launcher_lib.so` 里
+`grep` 到 `hs_err_pid`、`ErrorFile=`、`崩溃报告：` 三串，再读机上 `pm path` 那颗的 sha256 对齐）。
+一轮里点两次「进程内启动」，因为进程是 signal 11 死的、自己来不及读自己。
+
+### 两轮都崩在同一处，但那份报告一个都没落下来
+
+```
+I/RustStdoutStderr( 9371): [aurora-boot] 崩溃报告：/data/user/0/com.aurora.launcher/instances/
+      ------1798691796/game/tmp 下没有 hs_err_pid*.log（上一轮没崩，或 HotSpot 的处理器没跑）
+...
+I/RustStdoutStderr(12639): [13:09:24] [Render thread/ERROR]: Error while loading the narrator
+I/RustStdoutStderr(12639): [13:09:24] [Render thread/INFO]: Reloading ResourceManager: vanilla, vanilla
+E/libsigchain(12639): reverting to SIG_DFL handler for signal 11, ucontext 0x79523c1e20
+I/ActivityManager( 4782): Process com.aurora.launcher (pid 12639) has died: fg  TOP
+I/Zygote  ( 3332): Process 12639 exited due to signal 11 (Segmentation fault)
+```
+
+第二次点（pid 12639）的转储行同样说「没有」——也就是说**这一轮崩出来的那两份报告也没写出来**。
+不是目录不让写：`plan.tmp_dir` 是 `create_dir_all` 建过的，同一个目录里 JNA 与 libffi 的东西都落得下去；
+也不是 stderr 转发断了，同一个 pid 里 HotSpot 自己的警告是到了 logcat 的：
+
+```
+I/RustStdoutStderr( 9371): WARNING: A restricted method in java.lang.System has been called
+I/RustStdoutStderr( 9371): WARNING: sun.misc.Unsafe::objectFieldOffset has been called by
+      org.lwjgl.system.MemoryBackendUnsafeLegacy (…/lwjgl-3.4.3-mojang.jar)
+```
+
+结论只能落在中间那一档：**这套「在 Rust 线程里 `JNI_CreateJavaVM`」的配置下，HotSpot 的
+fatal-error handler 没装上**。最像的原因是 `set_signal_handlers()` 的 `is_first_thread_in_process()`
+闸门——安卓 app 进程的第一个线程是 Zygote fork 出来的 UI 线程（tid == pid），而我们建 VM 的线程不是它。
+把 VM 建到 UI 线程上（`run_on_main_thread` + 等结果）能验这个假设，但那是改行为、还会撞 ANR 边界，
+这一轮不动它。
+
+### 重读 libsigchain：`#03` 就是出错地址，而且它每轮都在变
+
+崩溃那段的帧要这样读：`LogStack` ← `SignalChain::Handler` ← `[vdso]`（信号返回桩）← **出错地址本身**。
+所以 `#03` 那一帧才是现场，而三轮的 `#03` 是三个不同的数：
+
+```
+test14 pid 6892   #03 pc 00286f2c   (+0)      ← 名字为空
+test15 pid 9371   #03 pc 001cc2a0   (+0)
+test15 pid 12639  #03 pc 00201ba8   (+0)
+```
+
+`(+0)` 加空名字是「这个地址不在链接器认识的 ELF 里」，而映射内偏移每轮都不同，说明它不是某颗 `.so`
+里的固定站点，而是**匿名可执行内存**里的地址——首选嫌疑是 HotSpot 自己的 code cache（adapter /
+stub / JIT），次选是 libffi 的 closure trampoline（JNA 与 LWJGL 回调都要它，而 bionic 是 W^X）。
+顺带修正一处上一轮的误读：日志里另一段 `E/libsigchain(<别的 pid>): Setting SIGSEGV to SIG_DFL`
+**不是崩溃**，那是 `ProcessImpl.forkAndExec` 生出的子进程在 exec 前按规矩把信号处置复位，
+libsigchain 对被调用的 `sigaction` 打的警告栈；真崩溃的标志是带 `ucontext` 的
+`reverting to SIG_DFL handler for signal 11`。
+
+### 下一轮换成自己的眼睛
+
+Java 侧的通道全部实测无效之后，唯一还能自己掌控的是在**原生侧**接住这一发信号。test16 =
+`src/android_crash_witness.rs`：`sigaltstack` + `sigaction(SIGSEGV|SIGBUS, SA_SIGINFO|SA_ONSTACK)`，
+处理函数里只用 `open`/`read`/`close` ＋手写 hex ＋ `__android_log_write`（不分配、不加锁、不用
+`dladdr`——它要拿 loader 锁，崩在 `dlopen` 里就会死锁），从现读的 `/proc/self/maps` 把出错地址翻译成
+「哪颗 `.so` / 还是匿名映射 ＋ 段内偏移 ＋ 文件偏移」，再报 `si_addr`、`pc/lr/sp/fp`、x29 帧链和栈上
+落在可执行映射里的字。装完之后把 `old=` 一起打出来，顺带就能看见 JVM 建好之后 signal 11 的原处置
+到底是什么。三条约束（不改行为、只用信号安全调用、封顶 8 次）写在模块头注释里。
+
+> 边界照旧：**还是零帧上屏**。test15 的两张收尾截图仍然是启动器界面，前台回到 `MainActivity`，
+> 没有 present、没有 `Sound engine started`。「这条路能用」这句话仍然没说出口。
+
+## test16 真机：目击者把现场打全了——死在匿名可执行页里，而 HotSpot 的 handler 认不下它
+
+包：`Aurora-Launcher-0.7.5.8-test16-arm64-release.apk`，19,966,897 B，
+sha256 `bd852f40821c7bc0b44df03bbb6eee6f3dd2c3b3efc02eb0d40cde88d6c990fa`，装在 25102RKBEC。
+装的是第二次构建的产物——判据是 `src/android_crash_witness.rs` 里那句 `首线程=` 只在第二次构建里存在，
+装机后 `grep -aoF 首线程` 在包里的 `.so` 上命中（第一次构建的 target 产物没有这个串）。
+
+整条链先走完再看崩溃：`资源索引 36 已在本地` → `JNA 原生层已在本地` → `十颗致命库可加载` →
+`已排队：classpath 68 条（缺 0 个库）… mainClass net.minecraft.client.main.Main` →
+`SDL_main：SDLThread 已接管，开始进程内启动`，下一行就是崩溃现场。
+
+### 现场原文（logcat 一条不落）
+
+```
+E/aurora-crash(14353): [aurora-crash] 第 1/8 次 signal 11 (SIGSEGV) tid=22145 comm=SDLThread si_addr=0xc
+E/aurora-crash(14353): [aurora-crash] 寄存器 pc=0x786bfbb628 lr=0x786bfbb88c sp=0x78c483d5c0 fp=0x7ac7f0358 pstate=0x60001000
+E/aurora-crash(14353): [aurora-crash] maps 载入 4096 条映射
+E/aurora-crash(14353): [aurora-crash] #0 0x786bfbb628 -> <无名映射> +0x0x1d628（文件偏移 0x0x1d628）
+E/aurora-crash(14353): [aurora-crash] lr 0x786bfbb88c -> <无名映射> +0x0x1d88c（文件偏移 0x0x1d88c）
+E/aurora-crash(14353): [aurora-crash] si_addr 0xc -> 未映射
+E/aurora-crash(14353): [aurora-crash] 帧指针链（没留帧指针就停在 #0）
+E/aurora-crash(14353): [aurora-crash] 寄存器里的代码地址（x<n>=<段内偏移>@<库>）： x17=0x33aec@/apex/com.android.runtime/lib64/bionic/libc.so
+E/aurora-crash(14353): [aurora-crash] sp+0x0x118 -> 0x786ba10a84 -> <无名映射> +0x0x4a84（文件偏移 0x0x4a84）
+E/aurora-crash(14353): [aurora-crash] sp+0x0x2b8 -> 0x786ba10818 -> <无名映射> +0x0x4818（文件偏移 0x0x4818）
+E/aurora-crash(14353): [aurora-crash] sp+0x0xb68 -> 0x787caef810 -> …/jre25-aarch64/java/lib/server/libjvm.so +0x0xb70810
+E/aurora-crash(14353): [aurora-crash] sp+0x0xc18 -> 0x787caeeddc -> …libjvm.so +0x0xb6fddc
+E/aurora-crash(14353): [aurora-crash] sp+0x0xd08 -> 0x787d2872c4 -> …libjvm.so +0x0x13082c4
+E/aurora-crash(14353): [aurora-crash] 已把 signal 11 恢复成默认动作，进程按原样被同一发信号终止
+```
+
+### 读得出来的三件事
+
+1. **处理函数装上了、也被真调到了。** 装的时候 `sig 11 rc=0 old=0x787d1d90f8(已有 handler)`、
+   `sig 7 rc=0 old=0x787d1d90f8(已有 handler)`——两个信号的原处置是同一个地址。而崩溃块里
+   libsigchain 的第一块 `LogStack` 是 `LogStack ← sigaction ← base.apk+0x590be4 ←
+   art::SignalChain::Handler+1160 ← [vdso] ← 0x1db64`：`sigaction` 那一帧就是我们 `chain()` 里
+   恢复默认动作的那一次调用，它被 libsigchain 的 `Handler` 夹在中间，说明我们注册进去的处理函数
+   确实是经 ART 的链被调起来的，`SA_ONSTACK` 也生效了（栈是备用栈，`sp` 落在 0x78c483d5c0 那段）。
+2. **HotSpot 的 handler 装了、进了、并且返回了。** test15 只能靠「目录里没有 hs_err」反推
+   「handler 没装」；这一轮 `old` 是个真地址（不是 `SIG_DFL`），而 `chain()` 是**先调用老 handler、
+   再**打印最后那行「已把 signal 11 恢复成默认动作」——那行打出来了，就是老 handler 走完 `ret`
+   回来的直接证据。它看了这发信号却没接管，于是问题不在「JVM 没装处理器」，而在
+   「**出错地址不在 HotSpot 认得的代码里**」：它的隐式空检查只对落在 nmethod / blob 区间内的
+   pc 生效，出了区间就原样放行。
+3. **出错点在匿名可执行页里，不在任何一颗 `.so` 上。** `pc`、`lr` 同一条匿名映射，段内偏移
+   `0x1d628` / `0x1d88c`，libsigchain 自己那帧是 `0x1db64`——三条相距一千多字节的地址落在同一片
+   无名可执行页里，这是一段被现编出来（或从别处跳进去）的代码，不是链接期就在那里的库代码。
+   `si_addr=0xc` 是「空基址 + 字段偏移 12」，即一条 `ldr x?, [x?, #12]` 取了空对象；
+   `#0` 之后帧链一步都走不动（release 没留帧指针），但栈上反复出现同一批偏移
+   `0x4818`/`0x4a84`/`0x76c0`/`0x8900`，中间夹着真 `libjvm.so` 的返回地址——这是「同一个小函数被
+   套了很多层」的形状，和 test13 那次 JNA 兜底搜索把宿主撞死是同一片嫌疑区（HotSpot 代码缓存 vs
+   libffi 闭包池，两者都是匿名可执行页，这一轮的证据还分不开）。
+   另外 `首线程=否`（`pid=14353 tid=22116`）也在现场里，test15 那个 `is_first_thread_in_process()`
+   假设的现场值就此对上：JVM 不是建在进程的第一个线程上。
+
+### 一处方法上的坑：libsigchain 报的不是 APK 文件偏移
+
+第一版判读把 `#02 pc 00590be4 /data/app/…/base.apk (+0)` 当成 APK 里的文件偏移，顺着它算到
+`libSDL3.so` 的 vaddr `0x17cbe4`，`llvm-objdump` 反汇编出来是 `SDL_SetSurfaceColorMod` 中段——
+一段普普通通的取色函数，绝不可能去调 `sigaction`。结论是：**从 APK 里映射出来的库，libsigchain 打的
+那一列是段内偏移（≈ELF vaddr），不是 APK 文件偏移**，拿它去 `unzip -o` 出来的 `lib/arm64-v8a/*.so`
+里按文件位置查会查到别人家代码。我们自己的 `libaurora_launcher_lib.so` 装机前被 `llvm-strip` 剥掉了
+符号表，所以 `addr2line` 对它只会回 `??`——这也是这两帧「看不出是谁」的真正原因，不是它们来自 SDL3。
+
+### 4096 正好等于上限，也就是表被写满了
+
+`maps 载入 4096 条映射` 这一行的数字恰好是 test16 的 `MAX_MAPS`。一个装着 JVM + WebView + SDL 的
+进程映射数远超于此，**被截掉的是最高址那批映射**——而匿名可执行页正落在最高址段。所以「未映射」
+和「无名映射」这两类结论在这一轮都不能全信，尤其 `si_addr 0xc -> 未映射` 只是「0xc 本来就不该被映射」，
+而 pc/lr 的邻居信息一条都没有。
+
+### 崩溃之后按钮就点不动了（这是可复现性问题，不是游戏问题）
+
+run 1 之后连点五轮「进程内启动」，logcat 里 `aurora-boot` 一行都不再出现，而触摸确实投给了窗口
+（`MIUIInput ... ViewRootImpl windowName 'com.aurora.launcher/com.aurora.launcher.MainActivity',
+{ action=ACTION_DOWN … PointF(930.0, 882.0) }`，随后 `ACTION_UP`、`moveCount:0`）。
+两张相隔 4 秒的截图做差，变化区只有 `(2118,54)-(2166,72)`——状态栏的时钟，页面内容一个像素都没动。
+也就是 **WebView 停在旧帧上，JS 不再响应点击**（这台 ROM 上崩溃后的老问题），拿它当触发口不可复现。
+坐标本身是对的：慢速拖动消掉惯性之后按网格量出来的按钮行仍在 (930, 882)。
+
+### 这一轮能说什么、不能说什么
+
+能说：崩溃点第一次有了可核对的原生现场；HotSpot 的 handler「装了且放弃接管」是硬结论；
+「死在匿名可执行页 + 空基址取字段」把嫌疑从「某颗 .so 里的固定位置」挪到了「运行时生成的代码」。
+不能说：具体是哪一家生成的这段代码（代码缓存还是闭包池）、Java 侧到底走到 MC 的哪一步
+（release 包里 MC 自己的 stdout 一行都没进 logcat），以及——**还是零帧上屏**。「这条路能用」
+这句话仍然没说出口。
+
+test17 = 目击者 v2，只加观察不加改动：`MAX_MAPS` 提到 12288 并报有没有截断、`pc` 命中的映射打印
+`start-end perms off size`、多打 x0..x30 与 `pc` 前后 16 条指令原字（离线用 capstone 反汇编裸字）、
+装的时候就把 `old` 那个地址翻译成「哪颗库 + 段内偏移」、`chain()` 里把「交回原 handler」和
+「已返回」分成两条 log。另外把触发口从「人点按钮」换成开机读 `debug.aurora.inproc`（属性读不到就退而
+读 app 自己外部目录里的 `aurora-auto-launch.txt`），走的仍是同一条 `launch_instance_inner`——
+上一节那个卡死的 WebView 已经不能当可复现输入了。
+
+## test17 真机：一轮一条命令，现场反汇编把这段代码的语义读出来了
+
+包：`Aurora-Launcher-0.7.5.8-test17-arm64-release.apk`，19,966,897 B，
+`sha256 18fba552d38d94940a822fbbb83ff6f7caf36503524a445daa4f0e5f23e2f92c`；三道装机闸门在
+`check17.log` 里都是 exit=0，装机后按 `pm path` 读回来的 `base.apk` 哈希与本地一致（路径是
+`/data/app/~~3etvaapRM4dbnnfDcAiaDQ==/com.aurora.launcher-RA1PNdV5YhPqb8SVQmJKCw==/base.apk`，
+每次重装都会换随机段，只能现读）。这一轮只做两件事：目击者升到 v2、触发口从手指换成属性。
+
+### 无头触发口：一轮真的只剩一条命令
+
+```
+$ bash t17-round.sh 1 45
+12-31 22:18:40.938 I/RustStdoutStderr( 1166): [aurora-boot] 自动触发标记：属性 debug.aurora.inproc=1 文件=<空/读不到> 取用=1
+12-31 22:18:40.975 I/RustStdoutStderr( 1166): [aurora-boot] 自动触发已排上：实例 ------1798691796（与点「进程内启动」同一条链）
+```
+
+`am force-stop` + `am start` 就是一次完整冷启，`setprop` 决定要不要自动跑，跑哪个实例。
+上一节那个崩溃之后冻在旧帧的 WebView 从此不是可复现性的瓶颈。两条口里只有属性可用：
+外部标记文件 `/storage/emulated/0/Android/data/com.aurora.launcher/files/aurora-auto-launch.txt`
+shell 写得进去、app 读不出来（`shell:ext_data_rw 660`），所以 `文件=<空/读不到>` 是实测结论，
+不是没实现。
+
+### 现场原文（v2 打出来的关键行）
+
+```
+12-31 22:18:45.084 I/RustStdoutStderr( 1166): [aurora-boot] 崩溃目击者：pid=1166 tid=2400 首线程=否 sigaltstack rc=0 size=65536 | sig 11 rc=0 old=0x7878c9f0f8(已有 handler@/data/data/com.aurora.launcher/android-runtime/jre25-aarch64/java/lib/server/libjvm.so+0x125a0f8 r-xp) | sig 7 rc=0 old=0x7878c9f0f8(已有 handler@…libjvm.so+0x125a0f8 r-xp)
+12-31 22:18:45.417 E/aurora-crash( 1166): [aurora-crash] 第 1/8 次 signal 11 (SIGSEGV) tid=2496 comm=SDLThread si_addr=0xc
+12-31 22:18:45.417 E/aurora-crash( 1166): [aurora-crash] 寄存器 pc=0x7867a82fec lr=0x7867a83258 sp=0x78919f25c0 fp=0x7ac7e9538 pstate=0x60001000
+12-31 22:18:45.417 E/aurora-crash( 1166): [aurora-crash] x8..x15: 0x3 0x78919f25c0 0x0 0x0 0x785114a958 0xef34d222 0x7ac7e9568 0x0
+12-31 22:18:45.417 E/aurora-crash( 1166): [aurora-crash] x16..x23: 0x7ac7e9538 0x2f0dd780 0x63 0x78919f2550 0x78919f25c0 0x787907d9b8 0x785114a93f 0xc
+12-31 22:18:45.420 E/aurora-crash( 1166): [aurora-crash] maps 载入 5424 条映射
+12-31 22:18:45.420 E/aurora-crash( 1166): [aurora-crash] #0 0x7867a82fec -> <无名映射> +0x0x1efec[0x7867a64000-0x7867cd4000 rwxp 2496Ki]
+12-31 22:18:45.420 E/aurora-crash( 1166): [aurora-crash] si_addr 0xc -> 未映射
+12-31 22:18:45.420 E/aurora-crash( 1166): [aurora-crash] 指令 @0x7867a82fcc = 0xaa1d03f0 0xb940260a 0xb9401e0b 0x4a40400d 0x6b0a017f 0x5400148c 0xb940160a 0xd37df14f 0xb9400dec 0x340024ec 0x5100058b 0xa0d016b 0x8b2bc9e2 0x34001e8c 0xb940104a 0xd37df14c
+12-31 22:18:45.420 E/aurora-crash( 1166): [aurora-crash] pc 所在映射的邻居（`*` 是命中那条；size 按 KiB）
+12-31 22:18:45.420 E/aurora-crash( 1166): [aurora-crash]   0x786020a000-0x78674d2000 ---p off=0x0x0 117536Ki <无名映射>
+12-31 22:18:45.420 E/aurora-crash( 1166): [aurora-crash]   0x78674d2000-0x7867742000 rwxp off=0x0x0 2496Ki <无名映射>
+12-31 22:18:45.420 E/aurora-crash( 1166): [aurora-crash]   0x7867742000-0x7867a64000 ---p off=0x0x0 3208Ki <无名映射>
+12-31 22:18:45.420 E/aurora-crash( 1166): [aurora-crash]  *0x7867a64000-0x7867cd4000 rwxp off=0x0x0 2496Ki <无名映射>
+12-31 22:18:45.420 E/aurora-crash( 1166): [aurora-crash]   0x7867cd4000-0x786ef9c000 ---p off=0x0x0 117536Ki <无名映射>
+12-31 22:18:45.420 E/aurora-crash( 1166): [aurora-crash]   0x786ef9c000-0x7877a45000 r--s off=0x0x0 141988Ki /data/data/com.aurora.launcher/android-runtime/jre25-aarch64/java/lib/modules
+12-31 22:18:45.420 E/aurora-crash( 1166): [aurora-crash]   0x7877a45000-0x7878f1c000 r-xp off=0x0x0 21340Ki /data/data/com.aurora.launcher/android-runtime/jre25-aarch64/java/lib/server/libjvm.so
+12-31 22:18:45.420 E/aurora-crash( 1166): [aurora-crash] sp+0x0x118 -> 0x78674d6a84 -> <无名映射> +0x0x4a84[0x78674d2000-0x7867742000 rwxp 2496Ki]
+12-31 22:18:45.420 E/aurora-crash( 1166): [aurora-crash] sp+0x0x2b8 -> 0x78674d6818 -> <无名映射> +0x0x4818[0x78674d2000-0x7867742000 rwxp 2496Ki]
+12-31 22:18:45.420 E/aurora-crash( 1166): [aurora-crash] sp+0x0xc18 -> 0x78785b4ddc -> …/libjvm.so +0x0xb6fddc（文件偏移 0x0xb6fddc）
+12-31 22:18:45.420 E/aurora-crash( 1166): [aurora-crash] sp+0x0xd08 -> 0x7878d4d2c4 -> …/libjvm.so +0x0x13082c4（文件偏移 0x0x13082c4）
+12-31 22:18:45.420 E/aurora-crash( 1166): [aurora-crash] 交回原 handler 0x0x7878c9f0f8，下面这条「已返回」没出现就是它自己吞下或死在里面
+12-31 22:18:45.420 E/aurora-crash( 1166): [aurora-crash] 原 handler 0x0x7878c9f0f8 已返回，没有接管这发信号
+12-31 22:18:45.425 E/aurora-crash( 1166): [aurora-crash] 已把 signal 11 恢复成默认动作，进程按原样被同一发信号终止
+12-31 22:18:45.467 I/Zygote  ( 3332): Process 1166 exited cleanly (139)
+```
+
+`maps 载入 5424 条映射` 说明上一轮 4096 那条上限确实是截断（真机映射比预想的多），
+提到 12288 之后既没打截断提示，也把命中映射的权限和邻居形状补齐了。
+
+### 把这 16 条字还原成指令
+
+`C:\aurora-android\decode-window.sh <首字地址> <pc> <字……>`（NDK 那颗 `llvm-objdump` 不认
+`-b binary`、又没有 `llvm-mc`，所以离线用 capstone 反汇编裸字）：
+
+```
+0x7867a82fcc  mov x16, x29
+0x7867a82fd0  ldr w10, [x16, #0x24]
+0x7867a82fd4  ldr w11, [x16, #0x1c]
+0x7867a82fd8  eor w13, w0, w0, lsr #16
+0x7867a82fdc  cmp w11, w10
+0x7867a82fe0  b.gt #0x7867a83270
+0x7867a82fe4  ldr w10, [x16, #0x14]
+0x7867a82fe8  lsl x15, x10, #3
+0x7867a82fec  ldr w12, [x15, #0xc]  <<< pc
+0x7867a82ff0  cbz w12, #0x7867a8348c
+0x7867a82ff4  sub w11, w12, #1
+0x7867a82ff8  and w11, w11, w13
+0x7867a82ffc  add x2, x15, w11, sxtw #2
+0x7867a83000  cbz w12, #0x7867a833d0
+0x7867a83004  ldr w10, [x2, #0x10]
+0x7867a83008  lsl x12, x10, #3
+```
+
+### 读得出来的四件事
+
+1. **`si_addr=0xc` 被指令本身解释了**：`ldr w10, [x16, #0x14]` 读出 0 → `lsl x15, x10, #3`
+   还是 0 → `ldr w12, [x15, #0xc]` 落在未映射的 `0xc`。这不是越界也不是野指针，是
+   **一个空引用按非空被取了一次字段**。寄存器里 x10=0、x15=0、x23=0xc 完全对得上。
+2. **这段代码按 HotSpot 压缩 oop 的语义在走对象**：`heapbase = 0` 时 HotSpot 解压缩指针就是
+   `oop = (julong)compressed << 3`，紧跟着 `sub #1 / and / add …, sxtw #2` 是
+   `idx = hash & (table.length-1)` 再按 4 字节（压缩槽）取表项，是 JIT 出来的哈希表探查形状。
+   而 `fp(x29) = 0x7ac7e9538` **不在这条线程的栈区**（sp=`0x78919f25c0`，差着 3 个数量级），
+   却小于 32 GiB、`>>3` 得 `0xf58fd2a7` 是个合法压缩指针——它更像一个堆对象而不是帧指针。
+3. **命中映射的形状对得上 HotSpot 的分段代码缓存**：两条 `rwxp 2496Ki` 被 `---p 117536Ki`
+   包着，尾巴上 3208 Ki 没提交。`2496 = 39 × 64`（`CodeCacheExpansionSize = 65536`）；
+   `117536 + 2496 = 120032 Ki ≈ NonProfiledCodeHeapSize = ProfiledCodeHeapSize = 122945536 B =
+   120064 Ki`；三段相加 `5760 + 120064 + 120064 = 245888 Ki = ReservedCodeCacheSize =
+   251789312 B`（数字取自本机 Liberica JDK 27 的 `-XX:+PrintFlagsFinal`，和机上那颗 JRE 25
+   不同版本，所以这是**形状与量级的比对**，不是逐位相同）。
+4. **HotSpot 的 handler 装了、进了、并且原样返回**：`old=0x7878c9f0f8` 被翻译成了
+   `libjvm.so+0x125a0f8 r-xp`（signal 11 和 7 是同一个地址），`交回原 handler` 与
+   `已返回，没有接管这发信号` 两条都在。test15 那句「根本没装」到此正式作废。
+
+于是矛盾收窄成一句话：**pc 落在代码缓存形状的页里，HotSpot 却查不到它**。能分开这件事的只有两种
+解释——要么 blob 表里查不到这一段（还没登记、或已经被 sweeper 刷掉），要么这段可执行页压根不是
+HotSpot 的。
+
+### 阶段：两轮同一点，而且比想象的早
+
+test16 `21:40:19.884 SDL_main：SDLThread 已接管` → `21:40:20.147` 崩，263 ms；
+test17 `22:18:45.110` → `22:18:45.417`，307 ms。两轮 `[LWJGL]`、`Setting user`、
+`Created window` 一条都没有，caller 偏移却完全相同（`+0x158 / +0x4818 / +0x4a84 / +0x76c0`，
+都在**另一条** `rwxp 2496Ki` 里）：同一个生成点，发生在 MC 打印任何东西之前，而且栈里还留着
+`libjvm.so+0xb6fddc`、`+0x13082c4` 两条原生返回地址。
+
+上一节写的「release 包里 MC 自己的 stdout 一行都没进 logcat」要纠正：**通道是通的**——同一台机
+的 `t9all.log` 里 `[LWJGL] Version: 3.4.3+4`、`[LWJGL] Loading library: libvulkan.so.1`
+成串出现，最后 `Zygote: Process 27731 exited cleanly (253)`。这一轮没有 Java 输出，只说明它
+**还没走到打印那一步**，不能当成「看不见 Java 侧」的证据。
+
+### 这一轮能说什么、不能说什么
+
+能说：崩溃点的语义（空 oop 按非空取字段 + 压缩指针 `<<3` 解码 + 4 字节槽的哈希表探查）、
+命中映射的权限与形状、HotSpot handler 的位置与行为、以及「同一次崩溃在两轮里可复现且可单命令触发」。
+不能说：这段生成代码具体是 nmethod 还是 stub（没有符号，`find_blob` 的结论只能靠 `-Xint` 反推）、
+`x29` 是 oop 还是被污染后的帧指针（现场里 x6 与 x28 都是 `0xb400007996ee2170`，那是 bionic Scudo
+打了 MTE 标签的原生指针，不像 HotSpot 的 method/oop 寄存器组）、以及**还是零帧上屏**——
+「这条路能用」这句话仍然没说出口。
+
+还有一处自己的账：`libc::raise(sig)` 之后那条「补发之后进程还活着（libsigchain 接管了这一发）」
+是 rustc 读完源码之后才写进 `android_crash_witness.rs` 的，装的这个包里没有；同一件事由
+`Zygote: Process 1166 exited cleanly (139)` 顶上了，不影响结论，下次构建会带上。
+
+test18 的单变量是 **`-Xint`**：`src-tauri/src/android_boot.rs` 里加了 `debug.aurora.jvmopts`
+属性口，建 VM 之前把参数逐个塞进 `JavaVMOption`。第一轮跑
+`bash t18-round.sh '-Xint -XX:+PrintCommandLineFlags'`——必须带 `PrintCommandLineFlags`，
+因为 `ensure_jvm` 传的是 `ignore_unrecognized = 1`，认不下的参数是**静默丢弃**的，
+光看崩没崩区分不出「没注上」和「注上了但没用」。判据：崩溃消失 = 问题在生成代码这一侧；
+崩溃照旧 = 不是 JIT，转去查「SDLThread 算不算 HotSpot 认的 JavaThread」这条线。
+
+## test18 真机：解释模式一轮把崩溃整发消掉，墙挪到资源对象
+
+装的是新构建的 `Aurora-Launcher-0.7.5.8-test18-arm64-release.apk`（19,966,897 B，
+sha256 `e18d0c9c9a980f9e…`；`pm path` 每次装出来的路径都是随机的，认包只认哈希）。跟 test17
+那颗（`18fba552…`）只差两处：`android_boot.rs` 里新增的 `debug.aurora.jvmopts` 属性口——建 VM 之前
+把值按空白切开逐个塞进 `JavaVMOption`，于是 `-Xint` 这类参数不用再重新出包就能试；
+以及上一节欠的那句「`raise` 之后进程还活着」的申报行。
+
+### 第一轮是空跑，脚本的回执把它抓住了
+
+`t18-round.sh '-Xint -XX:+PrintCommandLineFlags'` 第一轮跑出来 41,300 行日志、50 行
+`aurora-crash`——看着像「`-Xint` 没用」，其实**什么都没注入**。原因是 adb 会把参数拼成一条
+命令交给远端 `sh`，本地引号在传递过程中就没了，设备侧 `setprop` 收到 4 个参数直接吐
+`usage: setprop NAME VALUE`。修法是把引号打在设备侧（`adb shell "setprop k '$OPTS'"`），
+并且回读 `getprop` 打印出来。脚本里那行「属性回读」就是这一轮的判活口——没有它，
+一次什么都没改的轮次会被当成结论记下来。
+
+### 判据：崩溃没了
+
+第二轮（属性回读确认 `jvmopts=-Xint -XX:+PrintCommandLineFlags`）25,224 行日志，
+`aurora-crash` **0 行**——test15/16/17 三轮都能稳定复现的那发 SIGSEGV，只换了 `-Xint`
+就整发不见。游戏侧的回执把参数确实生效这件事钉死了，不需要 `PrintCommandLineFlags` 自己说话：
+
+```
+Java VM Version: OpenJDK 64-Bit Server VM (interpreted mode), Termux
+JVM Flags: 6 total; -Xmx1536m -Xss1m -XX:ActiveProcessorCount=8 -XX:ErrorFile=…/game/tmp/hs_err_pid%p.log -Xint -XX:+PrintCommandLineFlags
+```
+
+`interpreted mode` + 命令行里那条 `-Xint` 同时出现，等于「注上了、hotspot 认了、真的在解释执行」。
+上一节留的岔路到此分完：**问题在生成代码这一侧**，不是「SDLThread 算不算 HotSpot 认的 JavaThread」——
+解释执行一样要走那条线程、一样要有线程态登记，若根因在那儿，`-Xint` 救不回来。
+
+### 走到哪一步：窗口和 Vulkan 都拿到了
+
+```
+[14:35:10] [Render thread/INFO]: Setting user: Player
+[14:35:11] [Render thread/INFO]: Backend library: LWJGL version 3.4.3+4
+[14:35:11] [Render thread/INFO]: Using graphics backend Vulkan, using drivers: 1.4.295 Qualcomm Technologies Inc. Adreno Vulkan Driver
+[14:35:11] [Render thread/INFO]: Using graphics device: Adreno (TM) 840 (QUALCOMM)
+[14:35:11] [Render thread/INFO]: Created window using SDL video driver: android
+[14:35:12] [Render thread/INFO]: Reloading ResourceManager: vanilla, vanilla
+```
+
+这是这条线到目前为止最远的一次：SDL 的 android 视频驱动开出窗口，LWJGL 认到
+`/system/lib64/libvulkan.so`，Vulkan 1.4.295 选到 Adreno 840，然后进第一次资源重载。
+同一份日志里第二次尝试（pid 6720）走的是一模一样的路径，可复现。
+
+### 死法换成了一句话：资源对象没下
+
+```
+[Render thread/ERROR]: Couldn't set icon
+java.nio.file.NoSuchFileException: /data/user/0/com.aurora.launcher/instances/------1798691796/game/assets/objects/80/8030dd9dc315c0381d52c…
+	at net.minecraft.server.packs.linkfs.LinkFSProvider.newByteChannel(LinkFSProvider.java:71)
+	at com.mojang.blaze3d.platform.Window.createIconSurface(Window.java:286)
+
+[Render thread/ERROR]: Unreported exception thrown!
+java.util.concurrent.CompletionException: java.io.UncheckedIOException: java.nio.file.NoSuchFileException: …/game/assets/objects/47/479543f53a23f5efc73f0e5791fc21611a90095b
+	at net.minecraft.client.renderer.texture.TextureManager$Entry.lambda$scheduleLoad$0(TextureManager.java:164)
+Caused by: java.nio.file.NoSuchFileException: …/assets/objects/47/479543f53a23f5efc73f0e5791fc21611a90095b
+	at net.minecraft.client.renderer.texture.CubemapTextureProvider.prepareState(CubemapTextureProvider.java:25)
+```
+
+图标那颗是非致命的（`Couldn't set icon` 之后继续跑），cubemap 那颗直接把 reload 打断。
+根因是启动器自己的账没记全：MC 26.x 用 `LinkFSProvider` 把 `<assets>/objects/xx/<sha1>`
+挂成虚拟文件树，**这个挂载只读，游戏一颗都不会自己下**。而 `prefetch_asset_index` 只取了索引，
+注释里写的「剩下的资源对象这一版仍交给游戏自己」在安卓上是错的——桌面版能走到对象下载，
+是因为那边由 `download_assets` 管线负责，不是游戏。
+
+索引 36 的账（`piston-meta` 直接下回来数过，626,816 B）：
+
+| 前缀 | 文件数 | 体积 |
+| --- | --- | --- |
+| `minecraft/sounds` | 5231 | 366.4 MiB |
+| `minecraft/lang` | 144 | 89.4 MiB |
+| `minecraft/textures` | 7 | 3.3 MiB |
+| 其余（font/icons/resourcepacks/realms/`sounds.json`/`pack.mcmeta`） | 22 | 少量 |
+| 合计 | **5404**（哈希无重复） | **485,408,223 B** |
+
+纹理只有 7 颗这件事值得记一笔：26.x 的绝大多数纹理在客户端 jar 里的 `vanilla.zip`，
+进对象仓的只有 cubemap 这类需要单独寻址的，所以崩溃点落在纹理而不是声音之前。
+
+顺带两处还没账的，都不影响本轮结论：
+
+- `[LWJGL] [ERROR] Incompatible Java and native library versions detected.` 只发生在
+  `Loading JNI library: lwjgl_opengl` 那一步；core 那颗（我们自编的 3.4.3+4）是干净的，
+  说明 `liblwjgl_opengl.so` 和 core 不是同一个 commit 编的。GL 路径这轮没用上（走的是 Vulkan），
+  但它会在「Vulkan 档位不可用要回落」时咬人。
+- `Services are unavailable, unable to fetch uri for SIGNALING/getConfiguration` ——
+  复刻了 repack JRE 没有 `cacerts` 那笔账；`Failed retrieving info for group hardware:
+  No SystemInfoProvider found`（oshi）是原版就有的噪音。
+
+### 这一轮的边界
+
+能说：崩溃归因到 JIT 生成代码；窗口 + Vulkan 设备 + swapchain 之前的全部步骤都拿到了实机回执；
+缺的是启动器该下而没下的 463 MiB 对象。不能说：**还是零帧上屏**——`Created window` 不等于画出来，
+第一次 reload 都没过，「这条路能用」这句仍然没说出口。
+
+test19 的单变量是**把对象补齐**：`launch.rs` 新增 `prefetch_asset_objects`，复用桌面上那套
+`build_asset_items`（按 `objects/前2位/哈希` 跳过已存在）+ `download_all`（`Pipeline::Native`，
+并发 16，每 25 个报一次进度），挂在 `android_launch_in_process` 里索引预取之后；下不动也照样放行，
+让游戏的报错点名缺哪一颗。`-Xint` 沿用不动，判据：`NoSuchFileException` 不再出现、
+reload 走完之后有没有第一帧。
+
+## test19 真机：第一帧上屏了
+
+装机包 `Aurora-Launcher-0.7.5.9-test19-arm64-release.apk`（19,966,897 B，
+sha256 `223d14a0a292e9e56e330fe371c8de6c3eedddc5d659d53b00f5470c1ac07ad3`，
+`install-test.sh` 回读设备上那份逐字一致）。跟 test18 只差一件事：`launch.rs` 新增
+`prefetch_asset_objects`，挂在 `android_launch_in_process` 的索引预取之后、起 JVM 之前，
+复用桌面那套 `build_asset_items`（按 `objects/前 2 位/哈希` 跳过已存在）+ `download_all`
+（`Pipeline::Native`、并发 16、每 25 颗报一次进度、逐颗 sha1 校验），失败也照样放行。
+`-Xint` 沿用不动。
+
+### 下载这一步的现场
+
+```
+22:52:15 [aurora-boot] 资源：资源索引 36 已在本地
+22:52:15 [aurora-boot] 资源对象：资源对象缺 5213 个 / 475447377 B，开始下载
+22:52:15 [aurora-boot] 资源对象：需要检查/下载 5213 个文件
+…
+23:00:59 [aurora-boot] 资源对象：下载进度 5213/5213
+23:00:59 [aurora-boot] 资源对象：下载失败：…/game/assets/objects/23/2382caaea57324875b9873cf1d93c5b3ad28f547（error decoding response body）（继续启动，缺资源会另报）
+```
+
+5404 颗索引里有 191 颗已经在本地，所以缺 5213 颗 / 475,447,377 B；八分半钟下完，
+只有最后一颗被连接截断（`error decoding response body` 是 reqwest 的传输层报错，不是哈希不符）。
+`download_all` 遇错即返回，启动链按设计继续往下走——**这一颗没在标题界面上用到**，
+下一轮该把「失败重试」补上，但这一轮的判据不受它影响。
+
+### 链路第一次走完整条
+
+```
+[15:01:52] [Render thread/INFO]: Setting user: Player
+[15:01:52] [Render thread/INFO]: Backend library: LWJGL version 3.4.3+4
+[15:01:52] [Render thread/INFO]: Using graphics backend Vulkan, using drivers: 1.4.295 Qualcomm Technologies Inc. Adreno Vulkan Driver
+[15:01:52] [Render thread/INFO]: Using graphics device: Adreno (TM) 840 (QUALCOMM)
+[15:01:53] [Render thread/INFO]: Created window using SDL video driver: android
+[15:01:56] [Render thread/INFO]: Reloading ResourceManager: vanilla, vanilla
+[15:01:19] [Datafixer Bootstrap #0/INFO]: 313 Datafixer optimizations took 3373 milliseconds
+```
+
+test18 停的那一句 `NoSuchFileException` 这一轮**整份日志 0 次命中**；重载之后
+`openal (ALSOFT)` 起来了，narrator 走的是我们预期的 Java 兜底
+（`Error while loading the narrator` + `Narrator$InitializeException: flite_cmu_us_kal16 failed to register`，
+非致命），然后进程没有再死。`aurora-crash` 目击者 **0 行**。
+
+### 屏幕上的证据，不是日志上的证据
+
+`adb exec-out screencap` 三组对比（脚本在 `C:\aurora-android\t19frame\`）：
+
+| 对比 | 内容区变化 | 结论 |
+| --- | --- | --- |
+| 23:02 首拍 | — | 标题界面：全景 + `MINECRAFT JAVA EDITION` + 「Welcome to Minecraft!」旁白弹窗 + 四颗按钮 |
+| 点 `(600,2560)` 前后（`Continue`） | **85.153%** 像素 | 输入桥是通的，界面换成了主菜单 |
+| 主菜单隔 6 秒两张 | **54.587% / 45.488%** | 全景在连续转动，不是一帧定格 |
+
+主菜单那张能直接读出身份：左下 `Minecraft 26.4.1`、右下 `Copyright Mojang AB. Do not distribute!`、
+按钮 `Singleplayer / Multiplayer / Minecraft Realms / Options… / Quit Game`、黄色 splash
+「Han shot first!」。
+
+线程侧同向印证（`top -H -b -n 1 -p 16622`）：`SDLThread` 72.4% CPU、累计时间从 2:40 涨到 3:41
+（进程 23:00:59 起、23:05:37 仍在，约 4.6 分钟），`Sound engine` 44.8%，`alsoft-mixer` 在跑；
+`AudioTrackImpl … maxAmplitude 3095` 说明是真出声不是静音。
+
+所以这一轮可以说的话和以前不一样了：**窗口开出来了，第一帧上了屏，而且画面在连续重绘、
+触摸有响应**。前面十几轮一直卡着的那句「这条路能用」，到 test19 才有资格说出口。
+
+### 还欠的账（都不挡第一帧）
+
+- `logs/latest.log (No such file or directory)`：进程 CWD 是 `/`，log4j 的
+  `RollingRandomAccessFileAppender` 建不出来，报 4 条后自己降级。要么起 JVM 前建好 `logs/`，
+  要么把 `user.dir` 指到实例目录。
+- `cacerts` 缺失 → `Services are unavailable, unable to fetch uri for SIGNALING/getConfiguration`
+  每 23 秒重试一次（authlib 的 signaling 通道）。这是 repack JRE 的旧账，不是安卓新问题。
+- `No SystemInfoProvider found`（oshi）→ crash report 的 hardware/software 两组信息拿不到，原版行为。
+- `lwjgl_opengl` 的 `Incompatible Java and native library versions detected`：core 干净、
+  opengl 那颗不是同一 commit，Vulkan 档位用不上它，但 GL 回落档会被它咬。
+- 那一颗下载失败的对象（`23/2382caae…`）：`download_all` 现在遇错即返，应该改成单颗重试后再放弃。
+
+## test20 真机：方向钉死了，画面仍是竖着写的——墙从「转屏时机」挪到 swapchain 的几何
+
+清单给 `SdlMinecraftActivity` 写 `android:screenOrientation="landscape"`，Kotlin 侧再覆写
+`setOrientationBis` 忽略 SDL 的方向请求。必须覆写的原因：MC 26.4 建的是 854×480 的 **resizable**
+窗口、也不下发 `SDL.AndroidOrientations`，上游那条分支正好算出 `SCREEN_ORIENTATION_FULL_USER`
+把清单顶掉（test19 实机 `setOrientation() requestedOrientation=13 … resizable=true hint=`，
+紧接着 `Display id=0 rotation changed to 1 from 0`，第一帧是竖屏的）。装机一轮确认钩子生效：
+
+```
+V/aurora-sdl( 9933): 忽略 SDL 的方向请求 w=854 h=480 resizable=true hint=，钉死 landscape
+V/SDL     ( 9933): Window size: 2608x1200
+```
+
+可画面还是一排竖着写的字。`dumpsys SurfaceFlinger --layers` 给出决定性一条——游戏那一层
+`geomBufferSize=[0 0 1200 2608]`、`geomContentCrop=[0 0 2608 1200]`、`(ROT_0)(SCALE)`：
+**缓冲本身是竖屏形状的**，系统把它整幅旋转再非等比拉伸铺满横屏。所以剩下的墙不在方向，
+而在 swapchain 的几何；而 swapchain 一旦建好，MC 26.4 的 Vulkan 后端不会因 SDL 的
+`surfaceChanged()` 重建它。启动器改不了游戏本体，也不能往它的字节码里注东西，
+唯一的落点是**原生侧的取址入口**。
+
+## test21 真机：自写 Vulkan 垫片把 surface transform 归一，横屏画面正了
+
+唯一的变量是新加的 `libaurora_vk_surface.so`（本仓库自写的 C 垫片，MIT，
+由 `scripts/vk-surface-pack.sh` 交叉编译两档，arm64 10,944 B）。装机包
+`Aurora-Launcher-0.7.5.4-test21-arm64-release.apk`（19,983,364 B，sha256 `aad32ef14c2bf8e0…`）。
+
+**取址这条路为什么能一处覆盖两头。** LWJGL 的每一个实例级/设备级函数都要过
+`vkGetInstanceProcAddr` / `vkGetDeviceProcAddr`，而这两颗本身是 LWJGL 按
+`org.lwjgl.vulkan.libname` 指名的库里 `dlsym` 出来的；MC 另外又把 LWJGL 的
+`provider.getPath()` 交给 `SDL_Vulkan_LoadLibrary`。所以把属性指到垫片的 soname，
+两条路拿到的入口都是我们这一份。`android_boot.rs` 先 `open_lib` 探一次，装上才下发
+soname，装不上就退回 `/system/lib64/libvulkan.so` 的原样行为；Kotlin 侧
+`SdlMinecraftActivity` 的 companion 再 `System.loadLibrary("aurora_vk_surface")` 一次，
+保证 LWJGL 与 SDL 命中同一份已装上的实例（bionic 只在同命名空间内按 soname 去重）。
+垫片内部对真 loader 的 `dlopen` 用 `RTLD_NOW|RTLD_LOCAL`，所以既不会递归回自己，
+也不污染全局组；链接期不依赖 `libvulkan.so`（闸门里 `NEEDED` 必须为 0）。
+
+真机一轮的原文（`aurora-vksurf` 共 205 行）：
+
+```
+12-31 23:58:46.013 V/aurora-sdl( 9933): 已装上 libaurora_vk_surface.so
+12-31 23:58:58.568 I/aurora-vksurf( 9933): 真 loader = libvulkan.so
+12-31 23:59:38.944 I/RustStdoutStderr( 9933): [15:59:38] [Render thread/INFO]: Using graphics device: Adreno (TM) 840 (QUALCOMM)
+12-31 23:59:38.973 I/RustStdoutStderr( 9933): [15:59:38] [Render thread/INFO]: Created window using SDL video driver: android
+12-31 23:59:41.959 I/aurora-vksurf( 9933): KHR 原始：currentExtent=2608x1200 min=1x1 max=4096x4096 supportedTransforms=0x1ff currentTransform=0x2
+12-31 23:59:41.960 I/aurora-vksurf( 9933): KHR 已改写：currentExtent=1200x2608 min=1x1 max=4096x4096 supportedTransforms=0x1 currentTransform=0x1
+```
+
+**驱动报的确实是「横屏 extent + 90° 预旋转」**，这一对值按 Vulkan 语义是自洽的：
+`currentTransform` 是 surface 坐标到 framebuffer 坐标的变换，`ROTATE_90` 意味着应用要把自己
+画的内容预旋转 90° 再交出去。MC 走的是桌面代码路径，不预旋转，于是合成器按那颗 transform
+把整层转 90°——就是 test20 看到的竖字。垫片把 `currentTransform` 写成 `IDENTITY`、
+`supportedTransforms` 收窄到只剩 `IDENTITY`（0x1），游戏就没有「要预旋转」这个选项了。
+
+改完之后画面正了，两头都对上：
+
+- 那一层的几何从 `geomBufferSize=[0 0 1200 2608]` 变成 `geomBufferSize=[0 0 2608 1200]`、
+  `geomContentCrop=[0 0 2608 1200]`、`geomBufferTransform=0`、`geomLayerTransform (ROT_0)(IDENTITY)`；
+  BufferQueue 侧 `w/h:2608x1200 RGBA_8888_UBWC`。
+- 截图是读得懂的横屏主菜单：`Singleplayer / Multiplayer / Minecraft Realms / Options… / Quit Game`
+  全部横排，比例正常，左下角 `Minecraft 26.4.1`，全景在转（内容区连续两帧差异
+  45.204% / 24.705%，跳过状态栏 y≥200）。
+
+**这一轮没有归因干净的地方，写在这里免得下次误读。** 开局脚本想把系统钉在竖屏，但游戏页起来之前
+显示已经是横的（`cur=2608x1200 mRotation=3` → 启动后 `mRotation=1`；启动器自己的
+`MainActivity` 也是 `sensorLandscape`），所以驱动报的 extent 本来就是横屏形状，垫片那句
+「顺手把 extent 也对调」在这台机器上是**空转**——缓冲最终是 2608x1200，也就是 MC 用的是自己的
+窗口尺寸而不是我们给的 `currentExtent`。真正承重的只有 transform 归一那半句。下一轮要做的是：
+
+1. 把改写规则收窄成**只动 transform、不动 extent**（现在的写法在「MC 真按 `currentExtent`
+   建 swapchain」的设备上会交出一个竖屏形状的尺寸，是潜在坑）；
+2. 一轮 A/B 关掉垫片（同一个包加一个 `debug.aurora.vksurf` 开关），确认画面确实会退回歪的，
+   才算把「垫片是必要的」这条钉死；
+3. 顺带验 `vkCreateSwapchainKHR` 要不要一起包（本轮故意没包，保持一轮一个变量）。
 
 ## 原生层组件包与十库预检
 

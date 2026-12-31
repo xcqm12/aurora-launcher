@@ -1,5 +1,7 @@
 mod ai;
 mod android_boot;
+#[cfg(target_os = "android")]
+mod android_crash_witness;
 mod android_gl;
 mod android_renderer;
 mod android_runtime;
@@ -6493,6 +6495,102 @@ fn android_boot_log(app: &tauri::AppHandle, state: &LaunchState, instance_id: &s
     );
 }
 
+/// 读一个安卓系统属性。空串就是「没设过 / 读不到」，这两件事在这条路上无法区分，
+/// 所以属性通道只当触发口用，不当数据通道。
+#[cfg(target_os = "android")]
+fn debug_prop(name: &str) -> String {
+    let mut buf = [0u8; 92];
+    let Ok(cname) = std::ffi::CString::new(name) else {
+        return String::new();
+    };
+    // 属性值上限本来就是 92 字节，`__system_property_get` 返回写进去的字符数（不含 NUL）。
+    let n = unsafe {
+        libc::__system_property_get(cname.as_ptr(), buf.as_mut_ptr().cast::<libc::c_char>())
+    };
+    if n <= 0 {
+        return String::new();
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..(n as usize).min(end)])
+        .trim()
+        .to_string()
+}
+
+/// test17：把「进程内启动」做成开机自动触发，绕开界面那一下点击。
+///
+/// 为什么必须绕开：test16 崩溃之后 WebView 会停在旧帧上。连拍两张截图，四秒里只有状态栏
+/// 时钟那 48×18 像素在动，页面内容一个像素都没变；`input tap` 又确实是投给了这个窗口
+/// （logcat 原文 `MIUIInput ... ViewRootImpl windowName 'com.aurora.launcher/…MainActivity',
+/// { action=ACTION_DOWN … }`），可就是换不来一次 invoke。也就是说「点按钮」在崩溃之后不再是
+/// 可复现的输入，而后面每一轮都得靠它复现同一个崩溃。这里只换触发方式，调的仍是按钮那条
+/// `launch_instance_inner`——崩溃现场若因此变了，那本身就是结论。
+///
+/// 两条通道：属性不落文件、不受属主影响；文件是给属性被 SELinux 挡住时留的后路。
+/// 值可以是实例 id，`1`/空表示「用第一个实例」，`off`/`read` 只回显可读性、不启动。
+#[cfg(target_os = "android")]
+fn android_auto_launch(app: tauri::AppHandle) {
+    // 包名写死，和 `android_sdl.rs` 里那两处 Activity 名同源；这个目录 adb 建得、app 读得，
+    // 都不需要任何运行时权限。
+    let marker = std::path::PathBuf::from(
+        "/storage/emulated/0/Android/data/com.aurora.launcher/files/aurora-auto-launch.txt",
+    );
+    let prop = debug_prop("debug.aurora.inproc");
+    let file = std::fs::read_to_string(&marker)
+        .map(|text| text.trim().to_string())
+        .unwrap_or_default();
+    if prop.is_empty() && file.is_empty() {
+        return;
+    }
+    let wanted = if prop.is_empty() { file.clone() } else { prop.clone() };
+    println!(
+        "[aurora-boot] 自动触发标记：属性 debug.aurora.inproc={} 文件={} 取用={wanted}",
+        if prop.is_empty() { "<空/读不到>" } else { prop.as_str() },
+        if file.is_empty() { "<空/读不到>" } else { file.as_str() },
+    );
+    if matches!(wanted.to_ascii_lowercase().as_str(), "off" | "read") {
+        println!("[aurora-boot] 只验通道可读性，不启动");
+        return;
+    }
+    let instances = match read_instances(&app) {
+        Ok(list) => list,
+        Err(error) => {
+            println!("[aurora-boot] 自动启动读不到实例列表：{error}");
+            return;
+        }
+    };
+    let instance_id = if wanted.is_empty() || wanted == "1" {
+        match instances.first() {
+            Some(item) => item.id.clone(),
+            None => {
+                println!("[aurora-boot] 自动启动：一个实例都没有");
+                return;
+            }
+        }
+    } else {
+        wanted.clone()
+    };
+    if !instances.iter().any(|item| item.id == instance_id) {
+        println!(
+            "[aurora-boot] 自动启动：标记里的实例 {instance_id} 不在列表里（现有 {} 个）",
+            instances.len()
+        );
+        return;
+    }
+    // 一次性：读完就删，免得以后每次开机都自己往崩溃点上撞。属性要清得另外 `setprop ""`。
+    let _ = std::fs::remove_file(&marker);
+    println!("[aurora-boot] 自动触发已排上：实例 {instance_id}（与点「进程内启动」同一条链）");
+    tauri::async_runtime::spawn(async move {
+        // 等 4 秒再动：人点按钮本来也是开机十几秒之后的事，而 `startActivity` 抢在
+        // SDL 那侧「Surface 已就绪」之前发出去没有意义。
+        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+        let state = app.state::<LaunchState>().inner().clone();
+        match launch_instance_inner(app, state, instance_id, true).await {
+            Ok(text) => println!("[aurora-boot] 自动启动返回：{text}"),
+            Err(error) => println!("[aurora-boot] 自动启动结束：{error}"),
+        }
+    });
+}
+
 /// 安卓的进程内启动：真 classpath → URLClassLoader → 在 EGL 已 current 的 Surface 线程上
 /// 反射调 Minecraft 的 `main`。它既不下载也不 exec（APK 里不允许），目的就是把这条链走到
 /// 哪一步、第一次真实报错是什么，原样写进实例日志。
@@ -6544,6 +6642,22 @@ async fn android_launch_in_process(
                     &format!("JNA：算启动计划失败，跳过预取：{error}"),
                 ),
             }
+            // 资源对象。test18 的实机结论：索引齐了也没用，MC 26.x 的 LinkFS 只挂本地
+            // `objects/xx/<sha1>`，缺一颗就在第一次资源重载里 `NoSuchFileException`，
+            // 而那之前窗口 / Vulkan / swapchain 全建好了。下不动照样放行，让游戏的报错点名。
+            let line = match launch::prefetch_asset_objects(
+                &context,
+                &client,
+                &|progress| {
+                    android_boot_log(app, state, instance_id, &format!("资源对象：{progress}"))
+                },
+            )
+            .await
+            {
+                Ok(text) => text,
+                Err(error) => format!("{error}（继续启动，缺资源会另报）"),
+            };
+            android_boot_log(app, state, instance_id, &format!("资源对象：{line}"));
         }
         Err(error) => android_boot_log(
             app,
@@ -8698,6 +8812,13 @@ pub fn run() {
             playlists::music_stream_chunk,
             changelog::app_changelog
         ])
+        .setup(|app| {
+            // 安卓的自动触发口（test17 起）。桌面端这个函数压根不编进去。
+            #[cfg(target_os = "android")]
+            android_auto_launch(app.handle().clone());
+            let _ = app;
+            Ok(())
+        })
         .run(tauri::generate_context!())
         .expect("error while running Aurora Launcher");
 }

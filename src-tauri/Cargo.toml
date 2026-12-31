@@ -37,9 +37,11 @@ lofty = "0.25.5"
 rfd = "0.15"
 
 # 交接给外部运行层要发 ACTION_VIEW intent；JavaVM/Context 由 tao 放进 ndk-context，见 src/handoff.rs
+# libc 只给安卓崩溃目击者用（sigaction/sigaltstack/读 maps），见 src/android_crash_witness.rs
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
 ndk-context = "0.1"
+libc = "0.2"
 
 [features]
 default = ["custom-protocol"]

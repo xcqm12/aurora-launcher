@@ -280,6 +280,7 @@ dependencies = [
  "futures",
  "hex",
  "jni",
+ "libc",
  "lofty",
  "md-5",
  "ndk-context",

@@ -1419,6 +1419,54 @@ pub(crate) async fn prefetch_asset_index(
     ))
 }
 
+/// 安卓进程内启动前的资源对象预取。上一版把对象留给「游戏自己」，test18 证明这条路在安卓上
+/// 是死的：MC 26.x 的 `LinkFS` 把 `<assets>/objects/xx/<sha1>` 直接挂成虚拟文件树，它只读不下载，
+/// 缺哪一颗就在 `CubemapTextureProvider.prepareState` 那里抛
+/// `NoSuchFileException: …/assets/objects/47/479543f53a23f5efc73f0e5791fc21611a90095b`
+/// ——窗口、Vulkan 后端、swapchain 都已经建好，死在第一次资源重载。
+/// 索引 36 是 5404 个对象 / 485,408,223 B（`minecraft/sounds` 一家占 366 MiB），
+/// 所以只补真缺的，每颗按 sha1 验，下不动也照样放行，让游戏的报错告诉我们缺哪一颗。
+pub(crate) async fn prefetch_asset_objects(
+    ctx: &LaunchContext,
+    client: &reqwest::Client,
+    report: &(dyn Fn(&str) + Send + Sync),
+) -> Result<String, String> {
+    let version = load_version(ctx, &ctx.version_id, 0)?;
+    let index = version
+        .asset_index
+        .as_ref()
+        .ok_or_else(|| "版本 JSON 没有 assetIndex 段".to_string())?;
+    let index_path = ctx
+        .assets_root
+        .join("indexes")
+        .join(format!("{}.json", index.id));
+    let parsed = parse_asset_index_if_exists(&index_path)?
+        .ok_or_else(|| format!("本地没有资源索引 {}", index.id))?;
+    let items = build_asset_items(&parsed, &ctx.assets_root);
+    if items.is_empty() {
+        return Ok(format!("资源对象已齐（索引 {}）", index.id));
+    }
+    let total_bytes: u64 = items.iter().map(|item| item.size).sum();
+    let total_files = items.len();
+    report(&format!(
+        "资源对象缺 {} 个 / {} B，开始下载",
+        total_files, total_bytes
+    ));
+    download_all(
+        client,
+        items,
+        &ctx.download_source,
+        &ctx.version_id,
+        Pipeline::Native,
+        report,
+    )
+    .await?;
+    Ok(format!(
+        "资源对象补齐 {} 个（{} B）",
+        total_files, total_bytes
+    ))
+}
+
 /// classpath 里那颗 JNA jar 的版本号。坐标长这样：
 /// `…/libraries/net/java/dev/jna/jna/5.19.1-mojang/jna-5.19.1-mojang.jar`。
 /// Mojang 重打包时在版本号后挂 `-mojang`，Maven 上没这个坐标，取 `-` 前的主干。

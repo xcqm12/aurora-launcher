@@ -67,6 +67,10 @@
              漏一项就是一次「点开游戏，回到桌面」。`alwaysRetainTaskState` 同样是防系统把这一页回收。
              这里只能列 aapt 认得的 configChanges 位（orientation 而非 screenOrientation，后者是
              activity 属性；测试包第一次就写错在这里被 AAPT 拦下）。
+             方向用固定的 `landscape` 而不是 `sensorLandscape`：MC 26.4 的 Vulkan swapchain 不会随
+             Surface 尺寸/transform 重建，翻一次屏就是一次「画面被整幅旋转再拉伸」，所以这一页从建
+             Surface 到退出都不允许再转。`SdlMinecraftActivity.setOrientationBis` 会把运行期请求钉成
+             同一个值——两边必须一致，否则 SDL 建窗口那一刻的改请求本身就是一次转屏。
              只由本 App startActivity，不对外暴露。 -->
         <activity
             android:alwaysRetainTaskState="true"
@@ -74,7 +78,7 @@
             android:exported="false"
             android:launchMode="singleTask"
             android:name=".SdlMinecraftActivity"
-            android:screenOrientation="sensorLandscape" />
+            android:screenOrientation="landscape" />
 
         <provider
           android:name="androidx.core.content.FileProvider"

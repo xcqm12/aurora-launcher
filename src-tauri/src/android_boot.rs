@@ -229,6 +229,20 @@ fn boot_android(
     // 话都没有——不是它没跑，是它那份东西没有能落盘的地方。指到实例自己的 `<game>/tmp`，
     // 下一轮启动开头再把它转进 logcat（release 包不可调试、adb 也进不来 app 数据目录）。
     vm_opts.push(format!("-XX:ErrorFile={}/hs_err_pid%p.log", plan.tmp_dir));
+    // test18 起的参数注入口。放在这里而不是文件里，理由有两层：一是建 VM 之前就定死的东西
+    // `System.setProperty` 补不上（`-Xint` 这类只能进 `JavaVMOption`）；二是外部数据目录
+    // app 自己读不到（`shell:ext_data_rw 660`，test17 实测），而属性口已经跑通。
+    // 一轮只塞一个变量，例如 `setprop debug.aurora.jvmopts -Xint`。
+    #[cfg(target_os = "android")]
+    {
+        let injected = crate::debug_prop("debug.aurora.jvmopts");
+        if !injected.is_empty() {
+            for opt in injected.split_whitespace() {
+                vm_opts.push(opt.to_string());
+            }
+            println!("[aurora-boot] 属性注入 JVM 参数：{injected}");
+        }
+    }
     // JNA 要把自带的 `libjnidispatch.so` 解到一个可写目录，取的是 `java.io.tmpdir`。那颗
     // Termux JVM 的默认值是 `/data/data/com.termux/files/usr/tmp`，机上没装 Termux 时这个
     // 目录不存在，真机原样报 `JNA temporary directory '…' does not exist`，MC 的 crash
@@ -382,14 +396,29 @@ fn boot_android(
     // `VulkanBackend.loadLibrary` 的字节码是：`VK.getFunctionProvider()` 不抛 →
     // 把 `provider.getPath()` 原样交给 `SDL_Vulkan_LoadLibrary` → 再比对
     // `SDL_Vulkan_GetVkGetInstanceProcAddr`。整条链只卡一件事：LWJGL 能不能 dlopen 到 loader。
-    // LWJGL 3.4.3 的 `VK` 在 LINUX 分支（它没有 ANDROID，把安卓当 LINUX）默认名写死成
-    // `libvulkan.so.1`，而安卓的公开名没有 `.1`，所以给绝对路径。仍然遵守「只对能加载的文件下发」：
-    // `Library.loadSystem` 的绝对路径分支不回退，指一颗开不了的比不下发更难查。
-    for cand in ["/system/lib64/libvulkan.so", "/system/lib/libvulkan.so"] {
-        let path = std::path::Path::new(cand);
-        if path.is_file() && crate::android_runtime::open_lib(path).is_ok() {
-            sys_props.push(("org.lwjgl.vulkan.libname".to_string(), cand.to_string()));
-            break;
+    //
+    // 首选我们自己那颗垫片 `libaurora_vk_surface.so`（随 APK 装在 nativeLibraryDir，源码见
+    // `scripts/vk-surface-pack.sh`）。它 dlopen 真 loader 并原样转发一切，只在
+    // `vkGetPhysicalDeviceSurfaceCapabilities{,2}KHR` 上把「竖直面板 + 90°/270° 预旋转」改写成
+    // 桌面那个形状（横屏尺寸 + IDENTITY）。改这一步的理由和现场数据都写在那颗脚本的抬头里。
+    // 属性给 soname 而不是绝对路径：这样 LWJGL 与 `SDL_Vulkan_LoadLibrary` 两条路都走本进程命名
+    // 空间的 soname 搜索，命中的是同一份已装上的实例（同 `libSDL3.so` 那条规则），而 MC 转手给
+    // SDL 的 `provider.getPath()` 也还是这个名字，两边拿到的 `vkGetInstanceProcAddr` 是同一个地址。
+    //
+    // 开不了就退回系统 loader 的绝对路径，行为与 test20 一致：LWJGL 3.4.3 的 `VK` 在 LINUX 分支
+    // （它没有 ANDROID，把安卓当 LINUX）默认名写死成 `libvulkan.so.1`，而安卓的公开名没有 `.1`。
+    // 仍然遵守「只对能加载的名字下发」——`Library.loadSystem` 的绝对路径分支不回退，
+    // 指一颗开不了的比不下发更难查。
+    let shim = std::path::Path::new("libaurora_vk_surface.so");
+    if crate::android_runtime::open_lib(shim).is_ok() {
+        sys_props.push(("org.lwjgl.vulkan.libname".to_string(), "libaurora_vk_surface.so".to_string()));
+    } else {
+        for cand in ["/system/lib64/libvulkan.so", "/system/lib/libvulkan.so"] {
+            let path = std::path::Path::new(cand);
+            if path.is_file() && crate::android_runtime::open_lib(path).is_ok() {
+                sys_props.push(("org.lwjgl.vulkan.libname".to_string(), cand.to_string()));
+                break;
+            }
         }
     }
     // 十颗库逐个 dlopen，缺哪颗当场说哪颗。这一步必须在起 JVM 之前：MC 的七个 loader 里六个
@@ -426,6 +455,21 @@ fn boot_android(
         }
     };
     out.running_java = crate::android_runtime::property(vm, "java.version");
+    // `java.vm.info` 是「注入的参数到底生效没有」最省事的回执：`-Xint` 会让它从 `mixed mode`
+    // 变成解释模式，而 `ignore_unrecognized = 1` 意味着认不下的参数是**静默丢弃**的，
+    // 不打这一行就只能靠崩溃与否反推 `setprop` 有没有真的进到 `JavaVMOption`。
+    #[cfg(target_os = "android")]
+    println!(
+        "[aurora-boot] 运行时回执：java.vm.info={} name={}",
+        crate::android_runtime::property(vm, "java.vm.info"),
+        crate::android_runtime::property(vm, "java.vm.name")
+    );
+    // test16：崩溃现场只能自己取。装在被调走的上一行之后 —— HotSpot 的 `set_signal_handlers()`
+    // 就在 `JNI_CreateJavaVM` 里，装晚了才能把「它到底装没装」这件事从 old action 里读出来
+    // （test15 已证明 `ErrorFile` 这条路是死的：两轮崩溃后目录里没有 hs_err，而 stderr 转发是通的）。
+    // 处理函数只观察、不改结局，见 `src/android_crash_witness.rs` 的三条约束。
+    let witness_note = crate::android_crash_witness::install();
+    println!("[aurora-boot] 崩溃目击者：{witness_note}");
     // 版本要求对运行时：这一步就能预感到结果，比事后猜强。看的是**实际在跑的那个 JVM**，
     // 不是磁盘上选中的目录——一个进程只能有一个 JVM，先前点过「自检」的话这里复用的就是它。
     let java_note = match crate::android_runtime::java_major_of(&out.running_java) {

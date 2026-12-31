@@ -5,7 +5,9 @@
 //! 一开始就是「Surface 交给 native，native 自己开线程」的形状，跑通一帧之后要换的只是
 //! 把 `glClear` 变成真游戏的命令流。
 //!
-//! 只依赖 NDK 里现成的 `libEGL` / `libGLESv2` / `libandroid`，不需要任何权限。
+//! 图形部分只依赖 NDK 里现成的 `libEGL` / `libGLESv2` / `libandroid`，不需要任何权限，
+//! 也不额外链 `libGLESv3`：GLES 3 才有的入口点一律用 `eglGetProcAddress` 现取，
+//! 这样 GLES 2.0-only 的机器（系统里没有 libGLESv3.so）也不会连库都装不上。
 
 /// EGL / GLES 的裸符号。手写声明而不是拉 `khronos-egl` + `gl` crate：
 /// 离线构建里多一个依赖就多一次解析风险，而这里用到的只有十几个函数。
@@ -52,6 +54,11 @@ mod ffi {
     pub const GL_COLOR_BUFFER_BIT: GLenum = 0x0000_4000;
     pub const GL_VERSION: GLenum = 0x1F02;
     pub const GL_RENDERER: GLenum = 0x1F01;
+    pub const GL_EXTENSIONS: GLenum = 0x1F03;
+    /// GLES 3 起扩展列表只能按索引取，数量问这个。写成 0x82F7 也能编过、链过，
+    /// 真机上只会安静地返回 0 个扩展，看起来像「这台机器不支持」，分不出来。
+    pub const GL_NUM_EXTENSIONS: GLenum = 0x821D;
+    pub const GL_NO_ERROR: GLenum = 0;
 
     #[link(name = "EGL")]
     extern "C" {
@@ -94,7 +101,12 @@ mod ffi {
             value: *mut EGLint,
         ) -> EGLBoolean;
         pub fn eglGetError() -> EGLint;
+        /// GLES 3 的入口点（`glGetStringi` 等）只能这样拿，见下面的 `gl_get_stringi`。
+        pub fn eglGetProcAddress(procname: *const i8) -> *mut c_void;
     }
+
+    /// `const GLubyte *glGetStringi(GLenum name, GLuint index)`，`GLES3/gl3.h` 里的原型。
+    pub type GlGetStringi = unsafe extern "C" fn(name: GLenum, index: u32) -> *const u8;
 
     #[link(name = "GLESv2")]
     extern "C" {
@@ -102,6 +114,8 @@ mod ffi {
         pub fn glClear(mask: GLenum);
         pub fn glViewport(x: i32, y: i32, width: i32, height: i32);
         pub fn glGetString(name: GLenum) -> *const u8;
+        pub fn glGetIntegerv(pname: GLenum, data: *mut i32);
+        pub fn glGetError() -> GLenum;
         pub fn glFinish();
     }
 
@@ -178,18 +192,92 @@ fn stop_current() {
     }
 }
 
-/// 把 `glGetString` 的以 0 结尾的字节串读成 String。
+/// 把 GL 返回的以 0 结尾指针变成 String；NULL 和空串都算「没拿到」，不能当成「拿到了 0 个」。
 #[cfg(target_os = "android")]
-fn gl_text(name: ffi::GLenum) -> String {
-    let ptr = unsafe { ffi::glGetString(name) };
+fn gl_cstr(ptr: *const u8) -> Option<String> {
     if ptr.is_null() {
-        return "—".into();
+        return None;
     }
     let mut len = 0usize;
     while unsafe { *ptr.add(len) } != 0 {
         len += 1;
     }
-    String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(ptr, len) }).into_owned()
+    if len == 0 {
+        return None;
+    }
+    Some(String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(ptr, len) }).into_owned())
+}
+
+/// 把 `glGetString` 的以 0 结尾的字节串读成 String。
+#[cfg(target_os = "android")]
+fn gl_text(name: ffi::GLenum) -> String {
+    gl_cstr(unsafe { ffi::glGetString(name) }).unwrap_or_else(|| "—".into())
+}
+
+/// GL 的错误位是粘性的：探测里任何一次无效枚举都会一直回给后面的判断，读完才干净。
+#[cfg(target_os = "android")]
+fn drain_gl_errors() -> usize {
+    let mut bad = 0usize;
+    loop {
+        if unsafe { ffi::glGetError() } == ffi::GL_NO_ERROR {
+            return bad;
+        }
+        bad += 1;
+        // 个别驱动在上下文坏掉后会永远回 GL_INVALID_OPERATION，别把探测线程卡死在这。
+        if bad >= 16 {
+            return bad;
+        }
+    }
+}
+
+/// GLES 3 的 `glGetStringi` 入口点，取不到就返回 None（GLES 2 上下文或驱动没实现）。
+///
+/// 为什么不直接 extern 链过来：NDK stub 里 `glGetStringi` 只在 `libGLESv3.so`，而系统里有没有
+/// 这个库取决于 GPU 支不支持 GLES 3.0——写死一条 DT_NEEDED，在不支持的机器上是
+/// `System.loadLibrary` 直接失败、整个启动器一个字节都起不来，而不是「少一个探测信息」。
+#[cfg(target_os = "android")]
+fn gl_get_stringi() -> Option<ffi::GlGetStringi> {
+    let name = b"glGetStringi\0";
+    let ptr = unsafe { ffi::eglGetProcAddress(name.as_ptr() as *const i8) };
+    if ptr.is_null() {
+        return None;
+    }
+    // 个别驱动对不认识的函数名回一个会置 GL_INVALID_ENUM 的桩，调用方靠错误位判断。
+    Some(unsafe { std::mem::transmute::<*mut c_void, ffi::GlGetStringi>(ptr) })
+}
+
+/// 这台 GPU 在 GLES 上下文里报了多少个扩展。
+///
+/// 为什么不能只用 `glGetString(GL_EXTENSIONS)`：GLES 3.0 起这个查询被废弃，很多驱动直接回
+/// NULL 或只回 `GL_ES_3_0_prediction`，看着像「没扩展」；正解是 GLES 3 的索引式枚举。
+/// 反过来，纯 GLES 2 上下文里 `glGetStringi` 会回 GL_INVALID_ENUM，所以两条路都要走，
+/// 并把错误位清掉——探测结论要写进发布说明，不能靠猜。
+#[cfg(target_os = "android")]
+fn gl_extension_count() -> usize {
+    let mut count: i32 = 0;
+    unsafe {
+        ffi::glGetIntegerv(ffi::GL_NUM_EXTENSIONS, &mut count);
+    }
+    let invalid = drain_gl_errors();
+    if invalid == 0 && count > 0 {
+        if let Some(stringi) = gl_get_stringi() {
+            let mut listed = 0usize;
+            for index in 0..count.min(8192) as u32 {
+                if gl_cstr(unsafe { stringi(ffi::GL_EXTENSIONS, index) }).is_some() {
+                    listed += 1;
+                }
+            }
+            drain_gl_errors();
+            if listed > 0 {
+                return listed;
+            }
+        }
+    }
+    // GLES 2 上下文 / 不肯按索引答话的驱动：整串是空格分隔的列表。
+    gl_text(ffi::GL_EXTENSIONS)
+        .split_whitespace()
+        .filter(|token| *token != "—")
+        .count()
 }
 
 #[cfg(target_os = "android")]
@@ -427,14 +515,14 @@ fn render_probe(window: Window, stop: Arc<AtomicBool>) {
     }
     let version = gl_text(ffi::GL_VERSION);
     let renderer = gl_text(ffi::GL_RENDERER);
+    let extensions = gl_extension_count();
+    let caps = format!("EGL {major}.{minor} · {version} · {renderer} · 输出 {w}x{h} · 扩展 {extensions} 个");
 
     // 排了队就先办正事：这条线程已经 EGL current，进程内启动游戏要的前提到这一步才算齐。
     if let Some(job) = pending_job() {
         // 活儿是同步的，跑完才拆上下文——游戏自己会留着这个 current。
         let outcome = job();
-        set_report(format!(
-            "EGL {major}.{minor} · {version} · {renderer} · 输出 {w}x{h} · {outcome}"
-        ));
+        set_report(format!("{caps} · {outcome}"));
         std::thread::sleep(std::time::Duration::from_millis(1500));
         unsafe {
             ffi::eglMakeCurrent(dpy, std::ptr::null_mut(), std::ptr::null_mut(), ffi::EGL_NO_CONTEXT);
@@ -479,7 +567,7 @@ fn render_probe(window: Window, stop: Arc<AtomicBool>) {
         format!(" · 退到 {label}（{}）", rejected.trim_end())
     };
     set_report(format!(
-        "EGL {major}.{minor} · {version} · {renderer} · 输出 {w}x{h} · 已上屏 {drawn}/{} 帧{tail}{fallback}",
+        "{caps} · 已上屏 {drawn}/{} 帧{tail}{fallback}",
         FRAMES.len()
     ));
 

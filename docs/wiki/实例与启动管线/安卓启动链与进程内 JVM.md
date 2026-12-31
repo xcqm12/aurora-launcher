@@ -41,9 +41,10 @@
 18. [test11 真机：libffi 过了，墙挪到 GL 后端](#test11-真机libffi-过了墙挪到-gl-后端)
 19. [test12 真机：Vulkan loader 认到了，最后一颗是 vma](#test12-真机vulkan-loader-认到了最后一颗是-vma)
 20. [test13 真机：十颗齐了，窗口开出来，进程死在 flite 上](#test13-真机十颗齐了窗口开出来进程死在-flite-上)
-21. [原生层组件包与十库预检](#原生层组件包与十库预检)
-22. [纯自研线与衍生产品不混用](#纯自研线与衍生产品不混用)
-23. [结论](#结论)
+21. [test14 真机：flite 桩命中，narrator 回到 Java 兜底，墙挪到资源重载](#test14-真机flite-桩命中narrator-回到-java-兜底墙挪到资源重载)
+22. [原生层组件包与十库预检](#原生层组件包与十库预检)
+23. [纯自研线与衍生产品不混用](#纯自研线与衍生产品不混用)
+24. [结论](#结论)
 
 ## 引言
 
@@ -1934,6 +1935,90 @@ I/Zygote  ( 3332): Process 26990 exited due to signal 11 (Segmentation fault)
 > 边界照旧说清楚：**窗口开出来了不等于画面出来了**。这一轮 `t13-after.png` 里是启动器自己的
 > 界面（进程 12:25:53 就死了，前台回到 `MainActivity`），一帧都没有上屏。test14 要看的有两件：
 > `Error while loading the narrator` 有没有出现，以及过了这一点之后主循环能不能撑到第一次 present。
+
+## test14 真机：flite 桩命中，narrator 回到 Java 兜底，墙挪到资源重载
+
+包身份：`Aurora-Launcher-0.7.5.8-test14-arm64-release.apk` 共 19,950,513 B，
+SHA-256 `bad81e22ec347d02add84804722bfefe1ecd7a74409e8e07ec99c6b8d361967a`。这一轮的装机回读走的是
+`pm path` + 设备上 `sha256sum`：`/data/app/~~b-M3f1cOsDzpbEf-BlrMDA==/…/base.apk` 算出来是同一个值，
+逐字节相同。闸门 18 项全绿，新增的两条是
+`flite 桩：libflite.so 六符号缺=[无]，kal16 的 register_cmu_us_kal16 1（应 1）` 和两条 symhash
+（包内 3,808 B / 源 6,112 B、包内 3,424 B / 源 5,544 B —— 差的是 `strip` 掉的段，导出符号集一致）。
+坐标仍是这一轮重量的：侧栏「游戏实例」文字带 y 790–810 → (330,801)，点完右栏 21,510 个采样块变了；
+滚动后「进程内启动」图标 x 883–911 + 五个字 x 946–1119、y 943–980 → 中心 (1000,961)。
+
+### 桩按设计命中，narrator 变成一条 Java 异常
+
+先确认文件真的落到位并且被映射了（SELinux 的 execute 授权就是 dlopen 成功的前置）：
+
+```
+type=1400 audit(0.0:62912766): avc:  granted  { execute } for  path="…/natives/26.4.1/libflite.so"
+type=1400 audit(0.0:62912767): avc:  granted  { execute } for  path="…/natives/26.4.1/libflite_cmu_us_kal16.so"
+[aurora-boot] … 已放好 …/libflite.so 已放好 …/libflite_cmu_us_kal16.so … 原生层装入 21 颗
+```
+
+然后是这一轮的靶心。`jna.library.path` 生效后，JNA 不再退到 `ldconfig -p` 那条兜底搜索，
+而是逐颗按绝对路径命中（test13 只有 `Looking for library 'flite'` 一行，后面就没了）：
+
+```
+INFO: Looking for library 'flite'
+INFO: Trying /data/user/0/…/natives/26.4.1/libflite.so
+INFO: Found library 'flite' at /data/user/0/…/natives/26.4.1/libflite.so
+INFO: Looking for library 'flite_cmu_us_kal16'
+INFO: Found library 'flite_cmu_us_kal16' at /data/user/0/…/natives/26.4.1/libflite_cmu_us_kal16.so
+[12:52:03] [Render thread/ERROR]: Error while loading the narrator
+com.mojang.text2speech.Narrator$InitializeException: flite_cmu_us_kal16 failed to register
+	at com.mojang.text2speech.NarratorLinux.<init>(NarratorLinux.java:29)
+	at com.mojang.text2speech.Narrator.getNarrator(Narrator.java:41)
+	at net.minecraft.client.GameNarrator.<init>(GameNarrator.java:20)
+	at net.minecraft.client.Minecraft.<init>(Minecraft.java:743)
+```
+
+`register_cmu_us_kal16` 返回 NULL → MC 自己抛 `InitializeException` → `getNarrator()` 的
+`catch(Throwable)` 接住 → 换 `NarratorDummy`。栈停在 `Minecraft.java:743` 而进程继续往下走，
+说明崩溃点确实从原生挪回了 Java：同一轮里 `Backend library: LWJGL version 3.4.3+4`、
+`Using graphics backend Vulkan … Adreno (TM) 840`、`Created window using SDL video driver: android`
+全部复现，而且比 test13 多走了一步。顺带一条旁证：
+`[Render thread/WARN]: Detected unexpected shutdown during last game startup: resetting fullscreen mode`
+——MC 自己读到了上一轮非正常退出的状态文件。
+
+### 新的停点是 `Reloading ResourceManager` 之后，仍然是 signal 11
+
+19,903 行 logcat 里 narrator 之后只剩这些：
+
+```
+[12:52:03] [Render thread/INFO]: Reloading ResourceManager: vanilla, vanilla
+[12:52:03] [Render thread/WARN]: Failed to parse vanilla pack metadata
+java.nio.file.NoSuchFileException: /data/user/0/…/game/assets/objects/14/144191232b81d0fb1c4f9a7206f7e3fc0d4a2b94
+	at net.minecraft.server.packs.linkfs.LinkFSProvider.newByteChannel(LinkFSProvider.java:71)
+	at net.minecraft.client.Minecraft.<init>(Minecraft.java:759)
+E/libsigchain( 6892): reverting to SIG_DFL handler for signal 11, ucontext 0x79633bde20   （共 6 条）
+E/libsigchain( 6892):   #02 pc 00000874  [vdso] (+0)
+E/libsigchain( 6892):   #03 pc 00286f2c   (+0)
+I/ActivityManager( 4782): Process com.aurora.launcher (pid 6892) has died: fg  TOP
+I/Zygote  ( 3332): Process 6892 exited due to signal 11 (Segmentation fault)
+```
+
+那条 `NoSuchFileException` 是 WARN、MC 自己 catch 住了（栈打在日志里而不是抛出去），
+所以它不是死因；但它说明 `assets/objects` 是空的——启动器只预取了资源**索引**
+（`[aurora-boot] 资源：资源索引 36 已在本地`），对象一个没下。这条押在后面单独验。
+
+### 这一轮真正学到的东西是「看不见死在哪」
+
+`libsigchain` 那两条栈只给到 `#03 pc 00286f2c (+0)`：帧落在它认不出名字的映射里，连库名都没有。
+其余通道这一轮全部实测是空的——`logcat -b crash` 零行、`dumpsys dropbox` 里没有本包的条目、
+`run-as com.aurora.launcher` 回 `package not debuggable`、`ls /data/user/0/com.aurora.launcher/`
+回 `Permission denied`。也就是说 HotSpot 那份 `hs_err_pid*.log`（如果写了）落在进程 CWD `/`，
+既写不成也读不到。test14 之前几轮的 signal 11 其实都是这么糊过去的。
+
+所以 test15 只做一件事：**把崩溃点变成看得见的东西**。
+`-XX:ErrorFile=<game>/tmp/hs_err_pid%p.log` 把报告钉到实例自己的目录（`plan.tmp_dir` 已经
+`create_dir_all` 过），起 JVM 之前再跑一次 `dump_crash_reports`，把上一轮那份的头 160 行连同
+`Native frames` 段以 `[aurora-boot] hs_err|` 前缀转进 logcat，读完删掉。进程是 signal 11 死的，
+自己来不及读，所以一轮里点两次「进程内启动」：第一次崩出报告，第二次的日志里就带着它的原生栈。
+
+> 边界照旧：**还是零帧上屏**。test14 的 `t14-after.png` 是启动器界面，前台回到 `MainActivity`，
+> 没有 present、没有 `Sound engine started`、没有加载画面。「这条路能用」这句话仍然没说出口。
 
 ## 原生层组件包与十库预检
 

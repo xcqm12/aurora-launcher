@@ -223,6 +223,12 @@ fn boot_android(
             vm_opts.push(format!("-Duser.dir={dir}"));
         }
     }
+    // HotSpot 的崩溃报告默认落在**进程 CWD**，而安卓 app 的 CWD 是 `/`，写不进去。test14 的现场
+    // 就是这个：`Reloading ResourceManager` 之后 signal 11，logcat 里只有 libsigchain 那六行
+    // 「reverting to SIG_DFL」和两条 `#03 pc 00286f2c (+0)`（帧落在无名映射里），HotSpot 一句
+    // 话都没有——不是它没跑，是它那份东西没有能落盘的地方。指到实例自己的 `<game>/tmp`，
+    // 下一轮启动开头再把它转进 logcat（release 包不可调试、adb 也进不来 app 数据目录）。
+    vm_opts.push(format!("-XX:ErrorFile={}/hs_err_pid%p.log", plan.tmp_dir));
     // JNA 要把自带的 `libjnidispatch.so` 解到一个可写目录，取的是 `java.io.tmpdir`。那颗
     // Termux JVM 的默认值是 `/data/data/com.termux/files/usr/tmp`，机上没装 Termux 时这个
     // 目录不存在，真机原样报 `JNA temporary directory '…' does not exist`，MC 的 crash
@@ -406,6 +412,9 @@ fn boot_android(
             return out;
         }
     }
+    // 上一轮 HotSpot 落的那份崩溃报告先转进 logcat，再起 JVM：一个进程只有一份 hs_err 的机会，
+    // 崩掉之后我们自己也跟着没了，只能靠下一轮回头读。
+    dump_crash_reports(&plan.tmp_dir);
     // JVM 只能有一个：自检起过就直接复用，没起过就在这条线程建好，
     // Surface 线程只负责 attach 之后跑 Java。
     let vm = match crate::android_runtime::ensure_jvm(&java_home, &vm_opts) {
@@ -878,6 +887,60 @@ fn self_maps() -> Result<String, String> {
     file.read_to_end(&mut bytes)
         .map_err(|e| format!("读 /proc/self/maps 失败：{e}"))?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// 把上一轮 HotSpot 写的 `hs_err_pid*.log` 逐行转进 logcat，读完删掉。
+///
+/// 为什么走这条路：release 包不可调试（`run-as` 直接报 `package not debuggable`），adb 也进不了
+/// `/data/user/0/…`，而进程是 signal 11 死的——我们自己那行代码不会再有机会执行。HotSpot 那份报告
+/// 是当场唯一能把「signal 11」落到具体哪颗 `.so` 哪个符号的证据：libsigchain 自己打出来的两条栈
+/// 只给到 `#03 pc 00286f2c (+0)`，帧落在它认不出的映射里，连库名都没有。
+/// 头 160 行覆盖 `# Problematic frame` 到 `Native frames:` 整段；剩下的只在出现帧行时补打，
+/// 免得几百行 `Memory:`/`VM Arguments` 把 logcat 冲掉。
+#[cfg(target_os = "android")]
+fn dump_crash_reports(dir: &str) {
+    let mut found: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = match path.file_name().and_then(|n| n.to_str()) {
+                Some(name) => name.to_string(),
+                None => continue,
+            };
+            if name.starts_with("hs_err_pid") && name.ends_with(".log") {
+                found.push(path);
+            }
+        }
+    }
+    if found.is_empty() {
+        println!("[aurora-boot] 崩溃报告：{dir} 下没有 hs_err_pid*.log（上一轮没崩，或 HotSpot 的处理器没跑）");
+        return;
+    }
+    found.sort();
+    for path in found {
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        println!(
+            "[aurora-boot] 崩溃报告 {}：{} B / {} 行",
+            path.display(),
+            text.len(),
+            text.lines().count()
+        );
+        for line in text.lines().take(160) {
+            println!("[aurora-boot] hs_err| {line}");
+        }
+        for line in text.lines().skip(160) {
+            let frame = line.starts_with("V ")
+                || line.starts_with("C ")
+                || line.starts_with("j ")
+                || line.starts_with("J ")
+                || line.contains("Native frames")
+                || line.contains("Problematic");
+            if frame {
+                println!("[aurora-boot] hs_err+ {line}");
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+    }
 }
 
 /// 起 JVM 之前把十颗库逐个 dlopen 一遍。成功返回一句可以写进日志的结论，失败返回的就是要显示给

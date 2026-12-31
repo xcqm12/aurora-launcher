@@ -23,14 +23,17 @@ use tauri::Manager;
 /// 索引的三个来源，按可用性排序：分发站优先，其次 GitHub 仓库里的同一份副本，最后 Gitee
 /// （国内直连 raw.githubusercontent 经常不通，Gitee 原文件可达）。索引里的 `base` 只用来说明
 /// 来源，实际候选 URL 由 `zip_urls` 拼，避免索引被改坏时连兜底一起失效。
+///
+/// 仓库副本刻意指向 `aurora-launcher-android` 而不是 `main`：安卓版和桌面版已经分分支维护，
+/// 运行层索引属于安卓线，留在 `main` 上会跟着桌面发布一起被改动、回滚。
 const INDEX_SOURCES: &[&str] = &[
     "https://aurora.qlm.org.cn/download/runtimes/android/aurora-android-jre-index.json",
     concat!(
-        "https://raw.githubusercontent.com/xcqm12/aurora-launcher/main/",
+        "https://raw.githubusercontent.com/xcqm12/aurora-launcher/aurora-launcher-android/",
         "server/distribution-site/download/runtimes/android/aurora-android-jre-index.json"
     ),
     concat!(
-        "https://gitee.com/xcqmtd/aurora-launcher/raw/main/",
+        "https://gitee.com/xcqmtd/aurora-launcher/raw/aurora-launcher-android/",
         "server/distribution-site/download/runtimes/android/aurora-android-jre-index.json"
     ),
 ];
@@ -85,6 +88,8 @@ pub struct RuntimeStatus {
     pub installed: bool,
     pub dir: String,
     pub java_version: String,
+    /// 盘上现存的自带运行层大版本，升序。不止一个时按版本要求各取各的。
+    pub javas: Vec<u32>,
     pub bytes: u64,
     pub files: u32,
     pub message: String,
@@ -119,7 +124,7 @@ pub struct BootReport {
 }
 
 /// 与 `device.rs` / `compat.rs` 同一套说法，但这里要的是 Termux 的包架构名。
-fn abi_key() -> Option<&'static str> {
+pub(crate) fn abi_key() -> Option<&'static str> {
     match std::env::consts::ARCH {
         "aarch64" => Some("aarch64"),
         "arm" => Some("arm"),
@@ -129,7 +134,7 @@ fn abi_key() -> Option<&'static str> {
 
 /// 运行层根目录。用 data 目录而不是 cache：56 MiB 的 JRE 放进 cache 会被系统按空间回收，
 /// 起一次游戏少一次运行层是最难排查的那种故障。
-fn runtime_root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn runtime_root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     Ok(app
         .path()
         .app_data_dir()
@@ -146,11 +151,32 @@ fn install_dir(root: &Path, entry: &IndexEntry) -> PathBuf {
 }
 
 fn pick_entry(index: &IndexFile, abi: &str) -> Option<IndexEntry> {
-    // 同一 abi 有多条时取 Java 版本最大的；17 扩展位就是这么留出来的。
-    index
+    pick_entry_for(index, abi, 0)
+}
+
+/// 按版本要求挑一条索引记录。
+///
+/// 为什么不再无脑取最大：索引里从现在起同时有 Java 21 和 25（MC 26.4.1 要 25，老版本要 21），
+/// 取最大等于把每台机器都推到最新那条——而一个进程只能有一个 JVM，装错版本不是「重下一个」
+/// 能补救的，得先杀掉启动器。`required == 0` 才是原来的「有最新的就下最新的」。
+fn pick_entry_for(index: &IndexFile, abi: &str, required: u32) -> Option<IndexEntry> {
+    let same_abi: Vec<&IndexEntry> = index
         .entries
         .iter()
         .filter(|entry| entry.abi == abi)
+        .collect();
+    if required > 0 {
+        if let Some(ok) = same_abi
+            .iter()
+            .filter(|entry| entry.java >= required)
+            .min_by_key(|entry| entry.java)
+        {
+            // 够用的里面取最小的：新 JDK 对老游戏没有增益，只会多占一份 data 分区。
+            return Some((*ok).clone());
+        }
+    }
+    same_abi
+        .into_iter()
         .max_by_key(|entry| entry.java)
         .cloned()
 }
@@ -180,12 +206,22 @@ fn zip_urls(entry: &IndexEntry, base: &str, version: &str) -> Vec<String> {
         "https://aurora.qlm.org.cn/download/runtimes/android/{}",
         entry.zip
     ));
+    // 安卓分支上的仓库副本：分发站挂了也能拿到，且不依赖任何一条 release 线。
+    for host in [
+        "https://raw.githubusercontent.com/xcqm12/aurora-launcher/aurora-launcher-android",
+        "https://gitee.com/xcqmtd/aurora-launcher/raw/aurora-launcher-android",
+    ] {
+        urls.push(format!(
+            "{host}/server/distribution-site/download/runtimes/android/{}",
+            entry.zip
+        ));
+    }
     urls.push(format!(
         "https://github.com/xcqm12/aurora-launcher/releases/download/v{}/{}",
         version, entry.zip
     ));
-    // 版本号来自 package_info，安卓包的 versionName 未必等于挂着运行层的 tag，
-    // 所以再给一条与版本无关的 latest 兜底（只认非草稿非预发布的最新正式版）。
+    // 桌面版和安卓版分分支之后，`releases/latest` 属于桌面线，指向哪个包不再由安卓决定；
+    // 版本号来自 package_info，未必等于挂着运行层的 tag，所以仍留一条 tag 兜底在最后。
     urls.push(format!(
         "https://github.com/xcqm12/aurora-launcher/releases/latest/download/{}",
         entry.zip
@@ -271,11 +307,12 @@ fn verify_layout(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// JDK 的 `release` 文件是 `KEY="value"` 行，只有 OS_ARCH 这条我们关心。
-fn release_os_arch(path: &Path) -> Option<String> {
+/// JDK 的 `release` 文件是 `KEY="value"` 行，取其中一个键。
+fn release_field(path: &Path, key: &str) -> Option<String> {
     let text = fs::read_to_string(path).ok()?;
+    let prefix = format!("{key}=");
     for line in text.lines() {
-        let Some(rest) = line.trim().strip_prefix("OS_ARCH=") else {
+        let Some(rest) = line.trim().strip_prefix(prefix.as_str()) else {
             continue;
         };
         let value = rest.trim().trim_matches('"').to_string();
@@ -286,19 +323,84 @@ fn release_os_arch(path: &Path) -> Option<String> {
     None
 }
 
+/// JDK 的 `release` 文件里只有 OS_ARCH 这条我们用来挡错架构的包。
+fn release_os_arch(path: &Path) -> Option<String> {
+    release_field(path, "OS_ARCH")
+}
+
+/// `"25.0.5"` → 25；老 JDK 写成 `1.8.0_332`，大版本在第二段。
+pub(crate) fn java_major_of(version_text: &str) -> Option<u32> {
+    let mut parts = version_text.trim().split('.');
+    let first = parts.next()?.parse::<u32>().ok()?;
+    if first == 1 {
+        return parts.next()?.parse::<u32>().ok();
+    }
+    Some(first)
+}
+
+/// JDK `release` 文件里的 `JAVA_VERSION` 大版本。
+fn release_java_major(path: &Path) -> Option<u32> {
+    release_field(path, "JAVA_VERSION").and_then(|text| java_major_of(&text))
+}
+
+/// 磁盘上已经解好的自带运行层，按 Java 大版本升序。
+///
+/// 为什么不看 `aurora-installed.json`：那个 marker 只记「最后一次装的是哪个」，而版本要求是
+/// 每条线各自的——26.4.1 要 Java 25、1.20.1 要 21，两个目录必须能并存，否则每次换版本都要
+/// 重下 60 MiB。目录名只当线索，**版本以包内 `release` 为准**：那才是真正在跑的 JDK。
+fn installed_runtimes(root: &Path, abi: &str) -> Vec<(u32, PathBuf)> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(root) else {
+        return out;
+    };
+    for item in entries.flatten() {
+        let name = item.file_name().to_string_lossy().to_string();
+        if !name.starts_with("jre") || !name.ends_with(abi) {
+            continue;
+        }
+        let java_home = item.path().join("java");
+        let release = java_home.join("release");
+        if !java_home.join("lib/server/libjvm.so").is_file() {
+            continue;
+        }
+        let dir_major = name[3..name.len() - abi.len()].trim_matches('-').parse::<u32>();
+        let major = match release_java_major(&release) {
+            Some(major) => Some(major),
+            // release 读不出来时退回目录名，别因为一个字段就把能用的一份丢掉。
+            None => dir_major.ok(),
+        };
+        if let Some(major) = major {
+            out.push((major, java_home));
+        }    }
+    out.sort_by_key(|(major, _)| *major);
+    out.dedup_by_key(|(major, _)| *major);
+    out
+}
+
 /// 已装好的自带运行层的 java 目录。没装时把原因带回去，启动机器就能说清「先装运行层」
 /// 而不是抛一个看不懂的 JNI 错误。
+///
+/// `required == 0` 表示没有版本要求（自检、展示）。真启动一定传版本 JSON 里的大版本。
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-pub(crate) fn installed_java_home(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn installed_java_home(
+    app: &tauri::AppHandle,
+    required: u32,
+) -> Result<PathBuf, String> {
     let root = runtime_root(app)?;
-    let Some(entry) = read_marker(&root) else {
+    let abi = abi_key().unwrap_or("");
+    let list = installed_runtimes(&root, abi);
+    let picked = if required > 0 {
+        list.iter().find(|(major, _)| *major >= required)
+    } else {
+        None
+    }
+    .or_else(|| list.last());
+    let Some((_major, java_home)) = picked else {
         return Err("还没装自带运行层，先在 ANDROID RUNTIME 卡片点「安装运行层」".to_string());
     };
-    let java_home = install_dir(&root, &entry).join("java");
-    if !java_home.is_dir() {
-        return Err(format!("运行层目录不见了：{}", java_home.display()));
-    }
-    Ok(java_home)
+    // 不够用时也返回最大那份，不硬拦：拿 Java 21 试 26.4.1 报出来的
+    // UnsupportedClassVersionError 是有效信息，比在这一步就退出更容易定位。
+    Ok(java_home.clone())
 }
 
 fn read_marker(root: &Path) -> Option<IndexEntry> {
@@ -315,6 +417,11 @@ pub(crate) async fn status(app: &tauri::AppHandle) -> Result<RuntimeStatus, Stri
         .as_ref()
         .map(|entry| install_dir(&root, entry).join("java").is_dir())
         .unwrap_or(false);
+    // 盘上到底有几份运行层，和 marker 记的「最后一次装的」不是一回事：版本要求不同要用不同份。
+    let javas: Vec<u32> = installed_runtimes(&root, &abi)
+        .into_iter()
+        .map(|(major, _)| major)
+        .collect();
     let (java_version, dir, bytes, files) = match marker.as_ref() {
         Some(entry) if installed => (
             entry.java_version.clone(),
@@ -331,12 +438,29 @@ pub(crate) async fn status(app: &tauri::AppHandle) -> Result<RuntimeStatus, Stri
         abi,
         dir,
         java_version: java_version.clone(),
+        javas: javas.clone(),
         bytes,
         files,
         message: if !android {
             "桌面端用系统 Java，这里只是显示状态。".to_string()
         } else if installed {
-            format!("已装 {} 个文件，Java {}", files, java_version)
+            format!(
+                "已装 {} 个文件，Java {}{}",
+                files,
+                java_version,
+                if javas.len() > 1 {
+                    format!(
+                        "（盘上一共有 Java {}）",
+                        javas
+                            .iter()
+                            .map(|major| major.to_string())
+                            .collect::<Vec<_>>()
+                            .join("、")
+                    )
+                } else {
+                    String::new()
+                }
+            )
         } else if abi_key().is_none() {
             "这个 ABI 暂时没有自带运行层包。".to_string()
         } else {
@@ -393,7 +517,11 @@ pub(crate) async fn install(app: &tauri::AppHandle) -> Result<RuntimeStatus, Str
     .map_err(|error| error.to_string())?;
     let _ = fs::remove_file(&zip_path);
     let mut out = status(app).await?;
-    out.message = format!("已安装：解出 {written} 个文件，Java {}", entry.java_version);
+    out.message = format!(
+        "已安装：解出 {written} 个文件，Java {}。本进程已经起过 JVM 的话，要把启动器从最近任务里\
+         划掉重开才会换成这一份——一个进程只能有一个 JVM。",
+        entry.java_version
+    );
     Ok(out)
 }
 
@@ -484,7 +612,7 @@ unsafe fn lookup_create(
 }
 
 #[cfg(target_os = "android")]
-fn set_env(key: &str, value: &str) {
+pub(crate) fn set_env(key: &str, value: &str) {
     use std::ffi::CString;
     if let (Ok(name), Ok(val)) = (CString::new(key), CString::new(value)) {
         unsafe { ffi::setenv(name.as_ptr(), val.as_ptr(), 1) };
@@ -1024,6 +1152,76 @@ mod tests {
     }
 
     #[test]
+    fn pick_entry_honours_the_required_java_major() {
+        let index = IndexFile {
+            base: String::new(),
+            entries: vec![
+                entry("aarch64", 25),
+                entry("aarch64", 21),
+                entry("aarch64", 17),
+            ],
+        };
+        // 够用的里面取最小的：MC 26.4.1 要 25、1.20.1 要 21，两份都在盘上时不该顺手升版本
+        // ——一个进程只能有一个 JVM，选错版本不是重下一个能补救的。
+        assert_eq!(pick_entry_for(&index, "aarch64", 21).unwrap().java, 21);
+        assert_eq!(pick_entry_for(&index, "aarch64", 22).unwrap().java, 25);
+        assert_eq!(pick_entry_for(&index, "aarch64", 25).unwrap().java, 25);
+        // 一条都不够用时退回最大的，让启动去报 UnsupportedClassVersionError（有效信息），
+        // 而不是在选包这一步就失败——用户要的就是「拿 21 试 26.4.1 会怎样」。
+        assert_eq!(pick_entry_for(&index, "aarch64", 26).unwrap().java, 25);
+        assert_eq!(pick_entry_for(&index, "aarch64", 0).unwrap().java, 25);
+    }
+
+    #[test]
+    fn java_major_of_handles_the_legacy_1_x_scheme() {
+        assert_eq!(java_major_of("25.0.5"), Some(25));
+        assert_eq!(java_major_of("21"), Some(21));
+        assert_eq!(java_major_of("1.8.0_332"), Some(8));
+        assert_eq!(java_major_of(""), None);
+        assert_eq!(java_major_of("openjdk 25"), None);
+    }
+
+    #[test]
+    fn installed_runtimes_lists_every_jre_on_disk() {
+        let root = std::env::temp_dir().join(format!("aurora-jres-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let stub = |name: &str, release_major: &str, abi: &str| {
+            let java = root.join(name).join("java");
+            fs::create_dir_all(java.join("lib/server")).expect("mkdir");
+            fs::write(
+                java.join("release"),
+                format!("JAVA_VERSION=\"{release_major}\"\nOS_ARCH=\"{abi}\"\n"),
+            )
+            .expect("release");
+            fs::write(java.join("lib/server/libjvm.so"), b"ELF").expect("libjvm");
+        };
+        stub("jre25-aarch64", "25.0.5", "aarch64");
+        stub("jre21-aarch64", "21.0.13.1", "aarch64");
+        stub("jre21-arm", "21.0.13.1", "arm");
+        // 目录名写错也按包内 release 认：真正在跑的是那个 JDK，不是我们起的名字。
+        stub("jre9-aarch64", "17.0.9", "aarch64");
+        // 半截目录（解包中断，缺 libjvm.so）不算装好。
+        let half = root.join("jre26-aarch64/java");
+        fs::create_dir_all(half.join("lib/server")).expect("mkdir half");
+        fs::write(half.join("release"), "JAVA_VERSION=\"26\"\n").expect("release half");
+
+        let found = installed_runtimes(&root, "aarch64");
+        assert_eq!(
+            found.iter().map(|(major, _)| *major).collect::<Vec<_>>(),
+            vec![17, 21, 25],
+            "要按大版本升序、只收本机 ABI、且不完整的那份"
+        );
+        assert_eq!(
+            installed_runtimes(&root, "arm")
+                .iter()
+                .map(|(major, _)| *major)
+                .collect::<Vec<_>>(),
+            vec![21]
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn zip_urls_put_our_mirror_before_github() {
         let urls = zip_urls(
             &entry("aarch64", 21),
@@ -1064,12 +1262,40 @@ mod tests {
             .iter()
             .any(|url| url.ends_with("aurora-android-jre-index.json")
                 && url.contains("server/distribution-site/download/runtimes/android/")));
+        // 分分支之后运行层的仓库副本归安卓线；两条指回 main 的断言都在这里守着，
+        // 免得哪天桌面发布顺手改到索引，安卓端才发现兜底 404。
+        let copies: Vec<&&str> = INDEX_SOURCES
+            .iter()
+            .filter(|url| url.contains("server/distribution-site/download/runtimes/android"))
+            .collect();
+        assert_eq!(copies.len(), 2, "GitHub 和 Gitee 的副本 URL 都要在");
+        assert!(
+            copies
+                .iter()
+                .all(|url| url.contains("aurora-launcher-android")),
+            "运行层副本必须指向安卓分支，实际：{copies:?}"
+        );
         let index: IndexFile = serde_json::from_str(&text).unwrap();
         assert!(index.base.ends_with("/download/runtimes/android/"));
         for abi in ["aarch64", "arm"] {
-            let picked = pick_entry(&index, abi).unwrap();
-            assert_eq!(picked.files, 143);
-            assert_eq!(picked.sha512.len(), 128);
+            let newest = pick_entry(&index, abi).unwrap();
+            // 一条完整的重打包 JDK 有 140 多个成员；写死 143 会让每次换 Termux 版本都红，
+            // 而真正的契约是「记录完整、哈希在、能按版本要求选出来」。
+            assert!(
+                newest.files > 100,
+                "{abi} 的记录不像一份完整 JDK：{} 个文件",
+                newest.files
+            );
+            assert_eq!(newest.sha512.len(), 128);
+            assert!(newest.java >= 21);
+            // 版本要求 21 必须还能选出来（老实例要用），除非索引里只剩一条更晚的。
+            let for21 = pick_entry_for(&index, abi, 21).unwrap();
+            assert!(for21.java >= 21 && for21.java <= newest.java);
+            assert_eq!(
+                pick_entry_for(&index, abi, u32::MAX).unwrap().java,
+                newest.java,
+                "要不到时得退回最大那条，让启动去报版本不兼容而不是选包失败"
+            );
         }
     }
 

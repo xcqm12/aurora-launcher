@@ -1,8 +1,8 @@
 {
   "schema": 1,
-  "generated": "2026-12-30",
+  "generated": "2026-12-31",
   "base": "https://aurora.qlm.org.cn/download/runtimes/android/",
-  "note": "Termux openjdk-21 重打包，RUNPATH 已改成 $ORIGIN 相对路径；App 侧只需 dlopen libjvm.so/libjli.so。",
+  "note": "Termux openjdk 重打包（java 21 / 25 各一份），RUNPATH 已改成 $ORIGIN 相对路径；App 侧只需 dlopen libjvm.so/libjli.so，按实例要求的 Java 主版本挑条目。",
   "entries": [
     {
       "abi": "aarch64",
@@ -23,6 +23,26 @@
       "sha256": "b1d098e7bf52dd918dd9f0958cb7708b7c5b0abae0c029670d0753969f460a43",
       "sha512": "9d77409e01f533a31daa555ac20240eacd179196662978850b7a8c6a6d88248e17b05827d15c2cef9586092f4476acb28c7dfdf7db945a6f386fb45e3204151d",
       "files": 143
+    },
+    {
+      "abi": "aarch64",
+      "java": 25,
+      "javaVersion": "25.0.5.1",
+      "zip": "aurora-android-jre-25-aarch64.zip",
+      "bytes": 64311846,
+      "sha256": "112bd59d47d94e532da381e1ce9c58109e5ed1ddf3a06a8cbfb2c8c90df7cf11",
+      "sha512": "970e0c178bc622a6f4cfb428b6d4662b6b2d16ac2737e7c17c5b7fa8dec0cc2dd1abd5f83ed6947ec41f94aad00d46ff558c6a2bba85202f58f55b6bc41c28ed",
+      "files": 154
+    },
+    {
+      "abi": "arm",
+      "java": 25,
+      "javaVersion": "25.0.5.1",
+      "zip": "aurora-android-jre-25-arm.zip",
+      "bytes": 59863382,
+      "sha256": "9f20634582184a6c108ce72b76d6dd46299163e8db14a7bb590fc3262ead2fd8",
+      "sha512": "d51feb9d882adf3102cc75a09f1856698ef39c9af254769168fd4b2c62301ceb26884df8e45da51cabda66d781fa4ee8a77da8e6116bbb935a41f5e8071689fb",
+      "files": 153
     }
   ]
 }

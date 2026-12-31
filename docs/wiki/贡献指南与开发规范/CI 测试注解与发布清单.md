@@ -307,6 +307,22 @@ graph TB
 | tag 推送后发布失败 | tag 与 `package.json` 大版本不符 | 查看 release job 的校验步骤抛出的异常信息 |
 | 页面版本号与 APK 内版本号不一致 | 已知限制 | APK 仅接受三段 semver，第四段只能靠 SHA256 或图标区分 |
 
+### 安卓线的发布约定
+
+桌面 CI 只在 `push.tags: v*` 上触发，因此安卓线刻意不使用 `v*`：
+
+- 安卓代码走 `aurora-launcher-android` 分支，与 `main` 共用同一份 Rust 后端，只在启动链上分叉；
+- 安卓发版用 `android-<版本>` tag，这样不会触发 `build-windows.yml` 重刷同一条 Release 里的 10 个桌面包、也不会覆盖 `SHA256SUMS.txt`；
+- APK 命名为 `Aurora-Launcher-<版本>-<arm64|armv7|universal>-release.apk`，包内 `versionName` 受 Tauri 限制仍是三段 semver，分辨具体包以 SHA256 为准；
+- Java 运行层以 `server/distribution-site/download/runtimes/android/aurora-android-jre-index.json` 为准：新条目 **append** 到 `entries` 末尾、不重排旧条目（`pick_entry_for` 按 `abi` + 需要的 Java 主版本挑选，与顺序无关，但重排会让线上索引与提交历史难以对照）；
+- 下载兜底顺序是「分发站 → GitHub/Gitee 分支上的仓库副本 → `android-*` tag → `v*` tag → `releases/latest`」，其中 `releases/latest` 在分线之后归桌面线，只作最后兜底。
+
+**Section sources**
+
+- [.github/workflows/build-windows.yml:1-10](../../.github/workflows/build-windows.yml#L1-L10)
+- [src-tauri/src/android_runtime.rs:200-231](../../src-tauri/src/android_runtime.rs#L200-L231)
+- [server/distribution-site/download/runtimes/android/aurora-android-jre-index.json:1-40](../../server/distribution-site/download/runtimes/android/aurora-android-jre-index.json#L1-L40)
+
 ### 建议的排障顺序
 
 1. 先确认失败属于编译期还是断言期——两者在注解前缀上不同（`cargo:` 与 `FAILED`）；

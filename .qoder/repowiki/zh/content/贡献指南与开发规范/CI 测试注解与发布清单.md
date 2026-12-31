@@ -7,6 +7,7 @@
 - [RELEASE_NOTES.md](file://RELEASE_NOTES.md)
 - [server/distribution-site/index.html](file://server/distribution-site/index.html)
 - [scripts/generate-icons.mjs](file://scripts/generate-icons.mjs)
+- [scripts/export-wiki.py](file://scripts/export-wiki.py)
 </cite>
 
 ## 目录
@@ -15,26 +16,29 @@
 3. [核心组件](#核心组件)
 4. [架构总览](#架构总览)
 5. [详细组件分析](#详细组件分析)
-6. [依赖分析](#依赖分析)
-7. [性能考量](#性能考量)
-8. [故障排查指南](#故障排查指南)
-9. [结论](#结论)
+6. [Wiki 发布管线的前置条件](#wiki-发布管线的前置条件)
+7. [依赖分析](#依赖分析)
+8. [性能考量](#性能考量)
+9. [故障排查指南](#故障排查指南)
+10. [结论](#结论)
 
 ## 简介
 
-Aurora Launcher 的发布流程由三类工件协同构成：**CI 测试注解**负责把 Rust 测试的失败用例名以 GitHub Actions check-run 注解的形式暴露给只读权限的查看者；**发布说明**（`RELEASE_NOTES.md`）记录每个版本的行为变化，尤其是安卓图标重建这一类会影响用户可见产物的变更；**分发站点首页**（`server/distribution-site/index.html`）则以结构化数据（`application/ld+json`）声明当前推荐的版本号。三处信息需要彼此一致，而构建流水线与图标生成脚本则是保证版本一致的技术节点。
+Aurora Launcher 的发布流程由三类工件协同构成：**CI 测试注解**负责把 Rust 测试的失败用例名以 GitHub Actions check-run 注解的形式暴露给只读权限的查看者；**发布说明**（`RELEASE_NOTES.md`）记录每个版本的行为变化，尤其是安卓图标重建这一类会影响用户可见产物的变更；**分发站点首页**（`server/distribution-site/index.html`）则以结构化数据（`application/ld+json`）声明当前推荐的版本号。此外，Wiki 源码链接由 `scripts/export-wiki.py` 导出，它通过一个环境变量决定「页脚源码链接」指向哪个分支。四组信息需要彼此一致，而构建流水线与图标生成脚本则是保证版本一致的技术节点。
 
-本页聚焦四个具体环节：
+本页聚焦五个具体环节：
 
 - `scripts/ci-cargo-test.sh` 如何解析 `cargo test --no-fail-fast` 的输出并写入 `::error::` 注解；
 - 流水线 `build-windows.yml` 中哪些环境变量承载了版本字符串，以及它与 `package.json`、tag 的关系；
 - `generate-icons.mjs` 在 Android 资源层维护的版本化产物；
-- `index.html` 内嵌版本卡片与结构化数据字段。
+- `index.html` 内嵌版本卡片与结构化数据字段；
+- `export-wiki.py` 如何用 `AURORA_WIKI_BRANCH` 控制站内的源码 blob 链接分支，以及安卓线发布时的前置设置要求。
 
 **Section sources**
 - [scripts/ci-cargo-test.sh:1-34](file://scripts/ci-cargo-test.sh#L1-L34)
 - [RELEASE_NOTES.md:1-12](file://RELEASE_NOTES.md#L1-L12)
 - [server/distribution-site/index.html:20-32](file://server/distribution-site/index.html#L20-L32)
+- [scripts/export-wiki.py:12-29](file://scripts/export-wiki.py#L12-L29)
 
 ## 仓库结构中的相关位置
 
@@ -47,6 +51,7 @@ Aurora Launcher 的发布流程由三类工件协同构成：**CI 测试注解**
 | 版本说明 | `RELEASE_NOTES.md` | 逐版本变更日志，按倒序排列 |
 | 分发站点 | `server/distribution-site/index.html` | 面向用户的下载页，含结构化版本数据 |
 | 资源生成 | `scripts/generate-icons.mjs` | 同时产出桌面图标与 Android 自适应图标 |
+| Wiki 导出 | `scripts/export-wiki.py` | 从 RepoWiki 源同步 Markdown 副本并生成静态站点页 |
 
 ```mermaid
 graph TB
@@ -59,18 +64,25 @@ graph TB
         SITE["server/distribution-site/index.html"]
         ICONS["scripts/generate-icons.mjs"]
     end
+    subgraph "文档与 Wiki"
+        EXP["scripts/export-wiki.py"]
+        DOCS["docs/wiki/ README.md"]
+    end
     WF --> TEST
+    WF -->|"构建产物"| SITE
     TEST -->|"写 ::error:: 注解"| Checks["Checks 页面"]
-    WF -->|"注入 AURORA_BUILD_VERSION"| Build["build-variant.mjs"]
     ICONS -->|"mipmap-anydpi-v26 等资源"| APK["Android 构建产物"]
     REL -.->|"描述同一版本的行为变化"| SITE
-    BUILD -.->|"打包 APK 与桌面包"| SITE
+    EXP --> DOCS
+    EXP -->|"读取 AURORA_WIKI_BRANCH"| GH_LINK["GitHub blob 链接分支"]
+    GH_LINK -->|"注入到站点页脚"| SITE
 ```
 
 **图表来源**
 - [.github/workflows/build-windows.yml:1-56](file://.github/workflows/build-windows.yml#L1-L56)
 - [scripts/ci-cargo-test.sh:1-34](file://scripts/ci-cargo-test.sh#L1-L34)
 - [scripts/generate-icons.mjs:167-258](file://scripts/generate-icons.mjs#L167-L258)
+- [scripts/export-wiki.py:12-29](file://scripts/export-wiki.py#L12-L29)
 
 **Section sources**
 - [.github/workflows/build-windows.yml:1-56](file://.github/workflows/build-windows.yml#L1-L56)
@@ -119,6 +131,7 @@ sequenceDiagram
     participant Build as "build-variant.mjs"
     participant Site as "index.html"
     participant Notes as "RELEASE_NOTES.md"
+    participant Exp as "export-wiki.py"
 
     Dev->>GH: push tag v*
     GH->>Test: bash scripts/ci-cargo-test.sh
@@ -129,11 +142,14 @@ sequenceDiagram
     GH->>GH: Verify tag matches package version
     GH->>Notes: 由维护者编写版本说明
     Notes-->>Site: 人工同步到下载卡片与 LD+JSON
+    Exp->>Exp: 读取 AURORA_WIKI_BRANCH
+    Exp-->>GH: 生成带正确源码链接的站点页
 ```
 
 **图表来源**
 - [.github/workflows/build-windows.yml:1-58](file://.github/workflows/build-windows.yml#L1-L58)
 - [.github/workflows/build-windows.yml:155-185](file://.github/workflows/build-windows.yml#L155-L185)
+- [scripts/export-wiki.py:12-29](file://scripts/export-wiki.py#L12-L29)
 
 ## 详细组件分析
 
@@ -232,6 +248,28 @@ flowchart LR
 - [server/distribution-site/index.html:20-32](file://server/distribution-site/index.html#L20-L32)
 - [server/distribution-site/index.html:631-645](file://server/distribution-site/index.html#L631-L645)
 
+## Wiki 发布管线的前置条件
+
+`scripts/export-wiki.py` 不仅负责把 `.qoder/repowiki/zh/content` 下的 Markdown 复制到 `docs/wiki` 和 `server/distribution-site/wiki`，还会在生成的 HTML 页脚中注入指向仓库源码的 GitHub blob 链接。这个链接所使用的分支由 `BRANCH` 常量提供，其取值来自环境变量 `AURORA_WIKI_BRANCH`：
+
+- 当未设置 `AURORA_WIKI_BRANCH` 时，退回到 `main`；
+- 当设置了该变量时，页脚的所有 `github.com/{REPO}/blob/<分支>/...` 链接都会指向该分支。
+
+脚本在顶部注释中明确说明了使用这条环境变量的原因：**站内源码 blob 链接指向的分支需要与实际代码所在的分支一致。** 安卓相关的源码文件（例如 `android_renderer.rs` 等）只存在于 `aurora-launcher-android` 分支上，因此从该分支发布 Wiki 时，必须把 `AURORA_WIKI_BRANCH` 设置为 `aurora-launcher-android`，否则页脚的源码链接会返回 404。
+
+这一前置条件与 CI 测试注解和发布清单的直接关联在于：**安卓线的发布如果遗漏该环境变量，Wiki 站点会整体成功导出，但页脚源码链接全部失效**。由于导出脚本本身不会因链接目标不存在而报错，这类问题不会被 `scripts/ci-cargo-test.sh` 暴露出来，只能在站点访问时被发现。因此安卓线发布流程中应当把 `AURORA_WIKI_BRANCH=aurora-launcher-android` 作为 `python scripts/export-wiki.py` 的前置步骤。
+
+| 环境变量 | 默认值 | 生效阶段 | 影响范围 |
+| --- | --- | --- | --- |
+| `AURORA_WIKI_BRANCH` | `main` | 运行导出脚本时 | 页脚中所有 `github.com/{REPO}/blob/...` 源码链接 |
+| `AURORA_BUILD_VERSION` | 无（由流水线索引） | `build-variant.mjs` 打包期 | 桌面与 Linux 包、在线更新比较、Release 资产命名 |
+
+两者同属「发布时注入的分支/版本标识」类别，但语义不同：前者决定 wiki 页脚链接的可达性，后者决定安装包的版本标识与下载链接。
+
+**本节来源**
+- [scripts/export-wiki.py:12-29](file://scripts/export-wiki.py#L12-L29)
+- [scripts/export-wiki.py:304-341](file://scripts/export-wiki.py#L304-L341)
+
 ## 依赖分析
 
 ```mermaid
@@ -244,11 +282,16 @@ graph TB
     Icons --> AndroidRes["gen/android/res"]
     RelNotes["RELEASE_NOTES.md"] -.-> SiteIndex["distribution-site/index.html"]
     SiteIndex -.-> Users["最终用户"]
+    Export["export-wiki.py"] --> BranchEnv["AURORA_WIKI_BRANCH"]
+    Export --> MdOut["docs/wiki"]
+    Export --> SiteWiki["distribution-site/wiki"]
+    SiteWiki --> PageFoot["GitHub blob 源码链接"]
 ```
 
 **图表来源**
 - [.github/workflows/build-windows.yml:30-58](file://.github/workflows/build-windows.yml#L30-L58)
 - [scripts/generate-icons.mjs:167-200](file://scripts/generate-icons.mjs#L167-L200)
+- [scripts/export-wiki.py:12-29](file://scripts/export-wiki.py#L12-L29)
 
 ### 耦合与契约
 
@@ -259,13 +302,15 @@ graph TB
 | `ci-cargo-test.sh` → `src-tauri/Cargo.toml` | 强 | 通过 `--manifest-path` 显式指定 crate |
 | `generate-icons.mjs` → 项目根目录 | 强 | 使用 `process.cwd()` 解析相对路径，必须在仓库根执行 |
 | `RELEASE_NOTES.md` ↔ `index.html` | 弱 | 纯人工同步，无自动校验 |
+| `export-wiki.py` → `AURORA_WIKI_BRANCH` | 弱 | 未设置时静默退回 `main`，不会产生构建失败 |
 
-值得注意的是最后一行：发布说明与分发站之间没有代码级的联动机制，版本一致性完全依赖发布者的手工操作。这是当前流程中最容易遗漏的环节。
+值得特别注意的是最后一行：`AURORA_WIKI_BRANCH` 是典型的**软失效依赖**——缺少它不会导致导出脚本退出非零，也不会被现有的 CI 校验拦截。这与「发布说明与分发站之间无联动」的问题性质相同，都属于发布过程中最容易遗漏的一环，区别在于 Wiki 链接失效是线上可观察现象，而版本漂移可能直到用户收到错误包才暴露。
 
 **Section sources**
 - [scripts/ci-cargo-test.sh:9-11](file://scripts/ci-cargo-test.sh#L9-L11)
 - [scripts/generate-icons.mjs:167-170](file://scripts/generate-icons.mjs#L167-L170)
 - [.github/workflows/build-windows.yml:155-185](file://.github/workflows/build-windows.yml#L155-L185)
+- [scripts/export-wiki.py:12-29](file://scripts/export-wiki.py#L12-L29)
 
 ## 性能考量
 
@@ -273,10 +318,12 @@ graph TB
 - **`--no-fail-fast` 的取舍**：牺牲「第一时间中断」来换取完整的失败清单，适合 CI 场景下希望一次暴露全部问题的需求。
 - **图标生成的计算密集部分**：`render` 函数对每个像素执行多次插值与三角运算，1024px 主图的开销明显大于小尺寸；由于仅在图标变更时手动执行，不影响常规构建时间。
 - **前端先于 cargo 构建**：流水线注释指出 Tauri 的 `generate_context!` 会在编译期内嵌前端产物，因此顺序固定为 TypeScript 类型检查 → Vite 构建 → Rust 测试 → 打包，不可调换。
+- **Wiki 导出的全量策略**：每次执行都递归扫描 `*.md`、清空 `docs/wiki`、逐个 `convert(source)` 并写出 HTML，因此导出时间与页面数量成正比。脚本已经做了两层优化：Python-Markdown 的 `converter.reset()` 复用转换器实例、`rewrite_md` 在循环外完成正则替换，但整体仍是 O(n) 全量重建，适合中小型 Wiki 规模。
 
 **Section sources**
 - [scripts/ci-cargo-test.sh:9-13](file://scripts/ci-cargo-test.sh#L9-L13)
 - [.github/workflows/build-windows.yml:38-52](file://.github/workflows/build-windows.yml#L38-L52)
+- [scripts/export-wiki.py:286-346](file://scripts/export-wiki.py#L286-L346)
 
 ## 故障排查指南
 
@@ -290,21 +337,25 @@ graph TB
 | 测试全绿但 Checks 无信息 | 预期行为 | 脚本成功路径刻意不写注解，避免污染检查页 |
 | tag 推送后发布失败 | tag 与 `package.json` 大版本不符 | 查看 release job 的校验步骤抛出的异常信息 |
 | 页面版本号与 APK 内版本号不一致 | 已知限制 | APK 仅接受三段 semver，第四段只能靠 SHA256 或图标区分 |
+| 已导出 Wiki，但页脚源码链接 404 | 使用了安卓分支源码但未设置 `AURORA_WIKI_BRANCH` | 确认导出时是否传入了正确的分支名，或本地 `git branch` 与期望分支一致 |
+| 导出脚本退出码非 0 但没有 Markdown 文件 | RepoWiki 源尚未初始化 | 检查 `.qoder/repowiki/zh/content/*.md` 是否存在 |
 
 ### 建议的排障顺序
 
 1. 先确认失败属于编译期还是断言期——两者在注解前缀上不同（`cargo:` 与 `FAILED`）；
 2. 断言失败时优先读 panic 首行，通常足以判断是数值偏差还是逻辑分支错误；
 3. 若怀疑是环境问题（缺依赖、路径分隔符、CRLF），对照流水线的平台专用步骤处理；
-4. 版本类问题统一回到「tag、`package.json`、`index.html`、`RELEASE_NOTES.md`」四处做一次交叉核对。
+4. 版本类问题统一回到「tag、`package.json`、`index.html`、`RELEASE_NOTES.md`」四处做一次交叉核对；
+5. Wiki 链接类问题回到「`AURORA_WIKI_BRANCH` 是否与源码所在分支一致」这一处核查，因为导出过程不会对此做任何断言。
 
 **Section sources**
 - [scripts/ci-cargo-test.sh:14-34](file://scripts/ci-cargo-test.sh#L14-L34)
 - [.github/workflows/build-windows.yml:155-185](file://.github/workflows/build-windows.yml#L155-L185)
 - [RELEASE_NOTES.md:1-12](file://RELEASE_NOTES.md#L1-L12)
+- [scripts/export-wiki.py:12-29](file://scripts/export-wiki.py#L12-L29)
 
 ## 结论
 
-围绕「CI 测试注解与发布清单」这一主题，仓库形成了一个闭环：`ci-cargo-test.sh` 解决了只读权限下无法定位失败用例的问题；`build-windows.yml` 用环境变量与校验步骤守住 tag 与版本的一致性；`generate-icons.mjs` 保证桌面与 Android 两端资源可在同一次变更中演进且不破坏既有产物；`RELEASE_NOTES.md` 与 `index.html` 则共同承担向用户传达版本信息的职责。
+围绕「CI 测试注解与发布清单」这一主题，仓库形成了一个闭环：`ci-cargo-test.sh` 解决了只读权限下无法定位失败用例的问题；`build-windows.yml` 用环境变量与校验步骤守住 tag 与版本的一致性；`generate-icons.mjs` 保证桌面与 Android 两端资源可在同一次变更中演进且不破坏既有产物；`RELEASE_NOTES.md` 与 `index.html` 则共同承担向用户传达版本信息的职责。`scripts/export-wiki.py` 补充了另一环——它把 RepoWiki 源稳定地同步为文档副本与静态站点，并通过 `AURORA_WIKI_BRANCH` 环境量控制页脚源码链接指向的正确分支。
 
-当前流程的主要改进空间在于**版本字符串的同步仍是人工动作**：发布说明、分发站结构化数据与下载卡片文案三者之间没有任何自动化校验。若能在发布阶段增加一步比对，即可消除这类漂移风险。
+当前流程的主要改进空间有三处：一是**版本字符串的同步仍是人工动作**，发布说明、分发站结构化数据与下载卡片文案之间没有任何自动化校验；二是**`AURORA_WIKI_BRANCH` 属于软失效依赖**，未设置时静默回退 `main`，导出成功但线上链接失效，容易被忽略；三是**Wiki 链接失效不会反哺任何 CI 校验**。三者都是「能跑通但容易出错」的发布环节，最适合的加固方式是引入一次性的发布前置检查：比对 tag/`package.json`、确认安卓线导出携带正确的 Wiki 分支，并把检查结果纳入构建状态。

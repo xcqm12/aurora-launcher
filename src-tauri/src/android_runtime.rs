@@ -216,10 +216,15 @@ fn zip_urls(entry: &IndexEntry, base: &str, version: &str) -> Vec<String> {
             entry.zip
         ));
     }
-    urls.push(format!(
-        "https://github.com/xcqm12/aurora-launcher/releases/download/v{}/{}",
-        version, entry.zip
-    ));
+    // 安卓线单独发 tag（`android-*`），不蹭桌面的 `v*`：后者一推就触发桌面 CI，
+    // 会把同一批 Release 里的桌面包重新构建一遍。`v*` 仍留在后面兜底，
+    // 0.7.5.6 及以前的运行层包确实挂在 v tag 上。
+    for tag in [format!("android-{version}"), format!("v{version}")] {
+        urls.push(format!(
+            "https://github.com/xcqm12/aurora-launcher/releases/download/{tag}/{}",
+            entry.zip
+        ));
+    }
     // 桌面版和安卓版分分支之后，`releases/latest` 属于桌面线，指向哪个包不再由安卓决定；
     // 版本号来自 package_info，未必等于挂着运行层的 tag，所以仍留一条 tag 兜底在最后。
     urls.push(format!(
@@ -1232,12 +1237,15 @@ mod tests {
         assert!(urls
             .iter()
             .any(|url| url.starts_with("https://aurora.qlm.org.cn/")));
-        assert!(
-            urls.iter()
-                .position(|url| url.contains("releases/download/v0.7.5.4"))
-                .unwrap()
-                > 0
-        );
+        let android_tag = urls
+            .iter()
+            .position(|url| url.contains("releases/download/android-0.7.5.4"))
+            .expect("缺少安卓线自己的 tag 兜底");
+        assert!(urls
+            .iter()
+            .position(|url| url.contains("releases/download/v0.7.5.4"))
+            .unwrap()
+            > android_tag);
         let latest = urls
             .iter()
             .position(|url| url.contains("releases/latest/download/"))

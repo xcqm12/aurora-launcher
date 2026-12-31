@@ -55,7 +55,8 @@ Windows 与 Linux 发行变体随版本发布（见 Release 或分发站 `downlo
 
 - Windows 产物均带自签名代码签名（`CN=SevenZeroMeowTeam`，未受公共信任，首次运行可能有 SmartScreen 提示），并附 `SHA256SUMS.txt` 供校验。
 - Linux 版为早期预览：界面与在线更新已可用（AppImage 自替换、deb/rpm 经 pkexec 授权安装并自动重启），游戏启动链路仍以 Windows 为主，建议仅尝鲜。
-- Android 产物命名为 `Aurora-Launcher-<版本>-<arm64|armv7|universal>-release.apk`，随 `v*` tag 一起发布，附在 `SHA256SUMS.txt` 里；APK 不在线更新范围内（在线更新只挑桌面资产），升级要重新下载安装。包内 `versionName` 仍是三段 semver（Tauri 的限制），分辨具体版本请以 SHA256 为准。
+- Android 产物命名为 `Aurora-Launcher-<版本>-<arm64|armv7|universal>-release.apk`，附在 `SHA256SUMS.txt` 里；APK 不在线更新范围内（在线更新只挑桌面资产），升级要重新下载安装。包内 `versionName` 仍是三段 semver（Tauri 的限制），分辨具体版本请以 SHA256 为准。
+- 分线之后安卓只发 **`android-*` tag**（如 `android-0.7.5.7`），不再蹭桌面的 `v*`：`v*` 一推就触发桌面 CI，会把同一条 Release 里的 10 个桌面包重刷一遍并覆盖 `SHA256SUMS.txt`。运行层包（`aurora-android-jre-<主版本>-<abi>.zip`）仍以分发站为准，索引 `aurora-android-jre-index.json` 里 append 新条目、不重排旧条目，GitHub / Gitee 的 `aurora-launcher-android` 分支副本与 `android-*` tag 只是兜底。
 - **在线更新**（0.7.1.8 起）：设置 → 关于 → 「检查更新」，自动比对 GitHub Release 四段全量版本，按当前平台、架构与发行变体筛选资产（Windows setup / portable exe，Linux AppImage / deb / rpm，macOS dmg 仅下载手动安装），下载并做 SHA256 校验；安装版（0.7.3.5 起）校验通过后静默就地升级并自动重启，便携版（0.7.4.1 起）自动替换当前程序并重启，旧版本文件自动清除，实例、账户与设置完整保留。下载优先走自建分发站镜像（0.7.4.3 起，5 秒探测不可达自动回退 GitHub，双向兜底）；弱网支持 Range 断点续传，失效的 GitHub 令牌会自动回退匿名请求。
 
 ## 快速上手

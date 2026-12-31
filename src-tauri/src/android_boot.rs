@@ -223,6 +223,26 @@ fn boot_android(
     if let Err(error) = crate::launch::unpack_android_natives(&plan, &|_| {}) {
         out.detail = format!("{} natives 解压失败：{error}", out.detail);
     }
+    // LWJGL 核心那颗 `liblwjgl.so` 与 SDL 那颗 `libSDL3.so` 都是我们自己从上游源码为 bionic
+    // 编的（LWJGL 3.4.3 是 BSD-3-Clause、SDL 3.4.x 是 zlib-LICENSE，两者都与 MIT 线兼容；
+    // 编法与哈希见 `scripts/lwjgl-core-pack.sh`），随 APK 一起装。LWJGL 找它们只看
+    // `org.lwjgl.librarypath` 和 `java.library.path`，这两条的头一项都是 natives 目录，
+    // 所以复制进 natives 目录就命中——真机原样报的是 `Failed to locate library: liblwjgl.so`，
+    // 栈顶在 `org.lwjgl.system.Library.loadSystem`。放在 natives 解压之后：解压会往同一个目录
+    // 写同名文件，我们这颗要压它一头。armv7 目前没有 libSDL3.so，那一条只会写成「没有」。
+    if let Some(dir) = own_native_dir() {
+        for name in ["liblwjgl.so", "libSDL3.so"] {
+            match install_bundled_library(&dir, std::path::Path::new(&plan.natives_dir), name) {
+                Ok(Some(path)) => out.detail = format!("{} 已放好 {path}", out.detail),
+                Ok(None) => out.detail = format!(
+                    "{} APK 的 native 目录 {} 里没有 {name}",
+                    out.detail,
+                    dir.display()
+                ),
+                Err(error) => out.detail = format!("{} {error}", out.detail),
+            }
+        }
+    }
     // 版本要求对运行时：这一步就能预感到结果，比事后猜强。看的是**实际在跑的那个 JVM**，
     // 不是磁盘上选中的目录——一个进程只能有一个 JVM，先前点过「自检」的话这里复用的就是它。
     let java_note = match crate::android_runtime::java_major_of(&out.running_java) {
@@ -623,4 +643,77 @@ fn throwable_frames(env: &mut jni::JNIEnv, throwable: &jni::objects::JObject) ->
     }
     let _ = env.exception_clear();
     out.join(" · ")
+}
+
+/// APK 解出来的 native 库目录。装一次变一次（`/data/app/~~随机=com.aurora.launcher-随机/lib/arm64`），
+/// 从包名拼不出来；最稳的事实是 `libaurora_launcher_lib.so` 一定已经映射进本进程，
+/// 于是从 `/proc/self/maps` 读它所在的那个目录，省掉一次 JNI 往返。
+#[cfg(target_os = "android")]
+fn own_native_dir() -> Option<std::path::PathBuf> {
+    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    maps.lines().find_map(|line| {
+        let path = line.split_whitespace().last()?;
+        path.ends_with("/libaurora_launcher_lib.so")
+            .then(|| std::path::Path::new(path).parent().map(std::path::Path::to_path_buf))?
+    })
+}
+
+/// 把随 APK 装的原生库复制进 natives 目录。源不在返回 `Ok(None)`（那一档没编，不是错误）；
+/// 大小一致就不重写，避免每次启动都刷一遍。
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn install_bundled_library(
+    lib_dir: &std::path::Path,
+    natives_dir: &std::path::Path,
+    name: &str,
+) -> Result<Option<String>, String> {
+    let src = lib_dir.join(name);
+    if !src.is_file() {
+        return Ok(None);
+    }
+    std::fs::create_dir_all(natives_dir).map_err(|e| format!("创建 natives 目录失败：{e}"))?;
+    let dst = natives_dir.join(name);
+    let len = std::fs::metadata(&src).map_err(|e| e.to_string())?.len();
+    if std::fs::metadata(&dst).map(|m| m.len() == len).unwrap_or(false) {
+        return Ok(Some(dst.display().to_string()));
+    }
+    std::fs::copy(&src, &dst).map_err(|e| format!("复制 {name} 失败：{e}"))?;
+    Ok(Some(dst.display().to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::install_bundled_library;
+    use std::fs;
+    use std::path::Path;
+
+    fn temp(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("aurora-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("建临时目录");
+        dir
+    }
+
+    #[test]
+    fn bundled_library_lands_in_natives_and_refreshes_when_size_differs() {
+        let root = temp("bundled");
+        let lib = root.join("lib");
+        let natives = root.join("natives").join("26.4.1");
+        fs::create_dir_all(&lib).unwrap();
+        fs::write(lib.join("liblwjgl.so"), b"ELF").unwrap();
+
+        let dst = install_bundled_library(&lib, &natives, "liblwjgl.so")
+            .unwrap()
+            .expect("源在就该给出落点");
+        assert!(Path::new(&dst).is_file());
+        assert!(dst.ends_with("liblwjgl.so"));
+        // 换过一颗之后必须重刷，不能让旧的那颗留在机上继续顶着头一项搜索路径。
+        fs::write(lib.join("liblwjgl.so"), b"ELF-longer").unwrap();
+        install_bundled_library(&lib, &natives, "liblwjgl.so").unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"ELF-longer");
+        // 这一档没编时是 None，不是错误。
+        assert!(install_bundled_library(&lib, &natives, "libSDL3.so")
+            .unwrap()
+            .is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
 }

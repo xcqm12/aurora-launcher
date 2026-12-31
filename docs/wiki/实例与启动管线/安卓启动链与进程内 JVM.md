@@ -945,6 +945,53 @@ LWJGL 核心是 BSD-3-Clause，与 MIT 自研线兼容，性质和 SDL 的 zlib 
 `<natives>/linux/arm64/org/lwjgl/liblwjgl.so` 这条 `java.library.path` 搜索路径命中，
 或者把同名条目塞进 classpath 里的一颗 jar（LWJGL 报错文案给的两条出路就是这两条）。
 
+### 要编几颗 .so：把 Mojang 的 natives jar 逐个拆开数
+
+这一步不用猜，`libraries.minecraft.net` 上那两个 jar 的文件清单就是答案：
+
+| jar | 里面的唯一 .so |
+| --- | --- |
+| `lwjgl-3.4.3-mojang-natives-linux.jar` (139,879 B) | `linux/x64/org/lwjgl/liblwjgl.so` |
+| `lwjgl-sdl-3.4.3-mojang-natives-linux.jar` (1,670,981 B) | `linux/x64/org/lwjgl/sdl/libSDL3.so` |
+
+关键的一点是**没有** `liblwjgl_sdl.so`：`org/lwjgl/sdl/SDL.class` 里的常量是
+`SDL_LIBRARY_NAME = "SDL3"`，绑定类自己不带原生实现，所有对 SDL 的调用都走 core 那颗
+`liblwjgl.so` 里的 `Java_org_lwjgl_system_JNI_invokeXX/callXX` 跳板。所以要编的只有两颗：
+**LWJGL core（BSD-3-Clause）+ SDL3（zlib-LICENSE）**，都与 MIT 自研线兼容，
+都是从上游源码自己为 bionic 重编，不是别家启动器改过的成品。
+
+core 的量也当场数过：`javap -p` 扫 core jar 的 392 个基线类（`META-INF/versions/11` 的多版本副本不算），
+共 **2,276 个 native 方法**，
+其中 `org.lwjgl.system.JNI` 一个类就占 **1,775**，其余分布在
+`liburing.LibURing` 217、`libffi.LibFFI` 52、`jni.JNINativeInterface` 50、`libc.LibCString` 25，
+以及一批 windows/macosx 家族。这些 C 在 3.4.3 的 tag 里已经是生成好的：`modules/lwjgl/core/src/` 下共 26 个 .c
+（`main/c` 5 个手写 + `generated/c` 11 个跨平台 + `generated/c/linux` 10 个），单文件最大的
+`generated/c/org_lwjgl_system_JNI.c` 有 876,245 B / 8,773 行，不需要跑它们的生成器。
+上游 `config/linux/build.xml` 的 core 目标给的编译行是
+`-O3 -flto=auto -fPIC -pthread -DNDEBUG -DLWJGL_LINUX -DLWJGL_<arch>` 再链 `-ldl` 与 `libffi.a`；
+我们的取舍记在 `scripts/lwjgl-core-pack.sh` 里：**去掉 libffi、liburing、UIO 三块**，只编 20 个 .c——
+前两者要额外的第三方静态库与内核头而 MC 的调用链碰不到，
+`UIO.c` 要的 `process_vm_readv`/`process_vm_writev` 在 bionic 里根本没有。
+
+编出来的结果（NDK 30.0.14904198 clang，`--target=*-android24`，脚本连跑两次哈希一致）：
+
+| 产物 | 大小 | `Java_org_lwjgl_*` | 其中 `system.JNI` | DT_NEEDED |
+| --- | --- | --- | --- | --- |
+| `liblwjgl-arm64-v8a.so` | 410,920 B | 1,926 | **1,775**（与 jar 逐类对齐） | libdl / liblog / libc |
+| `liblwjgl-armeabi-v7a.so` | 325,664 B | 1,926 | 1,775 | libdl / liblog / libc |
+
+`1775 == 1775` 是必看的等式：少一个都会在真机上变成一条懒加载的 `UnsatisfiedLinkError`。
+SHA-256：arm64 `e4c322eace8094eb51eec765bfd0d47879e58ac001b22fbe6844ce0d8c7a2683`、
+armv7 `7abc6ed99a68754e340e1ecd81d152d6255d83c958885a87757ebfddbc2d97a2`。
+SDL3 那颗是 `libSDL3.so` 2,259,712 B（strip 后，soname `libSDL3.so`，
+DT_NEEDED 只有 `libm/libOpenSLES/libdl/liblog/libandroid/libGLESv1_CM/libGLESv2/libc`），
+目前只编了 arm64，armv7 还在编——所以包里 32 位那一档会照实写「APK 的 native 目录里没有 libSDL3.so」。
+
+落盘方式随 APK：两颗 .so 进 `jniLibs/<abi>/`，启动时在 natives 解压之后按
+`/proc/self/maps` 里 `libaurora_launcher_lib.so` 所在目录（APK 解出的 native 目录每次安装都变，
+从包名拼不出来）把它们复制进 `plan.natives_dir`——那正是 `org.lwjgl.librarypath` 与
+`java.library.path` 的头一项，不需要额外的 `-D`。
+
 ## 窗口层自研设计（SDL 路线的量与不量）
 
 「赌 SDL」这个判断要成立，得先承认它的前提是错的。这一轮把前提逐条量了一遍：
